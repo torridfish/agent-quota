@@ -13,7 +13,7 @@ import {
     saveSetting,
     state,
 } from './store.js';
-import {constrainThresholdEdit, isFullPercent, normalizeThresholds} from '../meter-layout.js';
+import {constrainThresholdEdit, gaugeHoverText, isFullPercent, normalizeThresholds} from '../meter-layout.js';
 import {layoutGrid, MAX_LAYOUT_COLUMNS, normalizeLayoutColumns} from '../layout-model.js';
 import {providerHeaderLabels, providerTitleOverflows} from '../provider-header.js';
 import {drawPopupGauge, gaugeColours, popupGeometry} from './gauge-preview.js';
@@ -40,7 +40,7 @@ let activePreview = null;
 const SAMPLE_PLANS = {
     claude: 'Team', codex: 'Business', go: 'Go', zai: 'Pro', gemini: 'Pro', copilot: 'Pro',
 };
-const SAMPLE_PERCENTS = [24, 8, 100, 64, 91, 45];
+const SAMPLE_PERCENTS = [24, 8.4, 100, 64, 91, 45];
 const DEFAULT_LABELS = {
     claude: ['5h', '7d', 'Fable 7d'],
     codex: ['5h', '7d'],
@@ -100,8 +100,35 @@ function liveSampleCard() {
         h('span', {class: 'preview-provider', text: '· Sample data'}),
         h('span', {class: 'preview-hint'}),
         uiIcon('chevron', 'preview-chevron'));
-    const preview = h('div', {class: 'appearance-preview'}, cap, stack, footer);
+    const tooltip = h('div', {class: 'sample-gauge-tooltip', role: 'tooltip', hidden: true});
+    const preview = h('div', {class: 'appearance-preview'}, cap, stack, footer, tooltip);
     const hint = cap.querySelector('.preview-hint');
+    let tooltipAnchor = null;
+    const hideTooltip = () => {
+        tooltipAnchor = null;
+        tooltip.hidden = true;
+    };
+    stack.addEventListener('scroll', hideTooltip);
+    preview.addEventListener('scroll', hideTooltip);
+
+    function positionTooltip() {
+        if (!tooltipAnchor)
+            return;
+        const ring = tooltipAnchor.getBoundingClientRect();
+        const panel = preview.getBoundingClientRect();
+        const left = ring.left - panel.left + (ring.width - tooltip.offsetWidth) / 2;
+        const top = ring.top - panel.top - tooltip.offsetHeight - 6;
+        const rightLimit = preview.clientWidth - tooltip.offsetWidth - 4;
+        tooltip.style.left = `${Math.max(4, Math.min(left, rightLimit))}px`;
+        tooltip.style.top = `${preview.scrollTop + Math.max(4, top)}px`;
+    }
+
+    function showTooltip(ring, text) {
+        tooltipAnchor = ring;
+        tooltip.textContent = text;
+        tooltip.hidden = false;
+        positionTooltip();
+    }
 
     const applyCollapsed = collapsed => {
         preview.classList.toggle('collapsed', collapsed);
@@ -140,6 +167,7 @@ function liveSampleCard() {
         viewport.style.width = `${Math.floor(window_.width * scale)}px`;
         viewport.style.height = `${Math.ceil(window_.height * scale)}px`;
         inner.style.transform = `scale(${scale}) translate(${-window_.x}px, ${-window_.y}px)`;
+        positionTooltip();
     };
     const scaleObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
         const width = stack.clientWidth;
@@ -169,6 +197,7 @@ function liveSampleCard() {
 
     function redraw() {
         cancelRedraw();
+        hideTooltip();
         // Saved settings plus any slider value still being dragged.
         const settings = previewedSettings();
         const geo = popupGeometry(settings);
@@ -225,6 +254,14 @@ function liveSampleCard() {
                 const pct = SAMPLE_PERCENTS[(index * 2 + gaugeIndex) % SAMPLE_PERCENTS.length];
                 const canvas = h('canvas');
                 drawPopupGauge(canvas, geo, settings, pct, colours);
+                const hoverText = gaugeHoverText({pct, is_remaining: true}, settings['gauge-percent']);
+                if (hoverText) {
+                    canvas.addEventListener('pointerenter', event => {
+                        if (event.pointerType !== 'touch')
+                            showTooltip(canvas, hoverText);
+                    });
+                    canvas.addEventListener('pointerleave', hideTooltip);
+                }
                 const resetText = isFullPercent(pct) && !showResetFull ? '' : sampleReset(gauge.label);
                 const cell = h('div', {class: 'sample-gauge'},
                     canvas,
@@ -287,6 +324,7 @@ function liveSampleCard() {
         },
         dispose() {
             cancelRedraw();
+            hideTooltip();
             scaleObserver?.disconnect();
             window.removeEventListener('scroll', updateStuck);
         },
@@ -536,7 +574,7 @@ export function renderAppearance(container) {
             segmentedControl([
                 {value: 'percent', label: 'Percent', title: 'Show “99%” inside each ring'},
                 {value: 'number', label: 'Value', title: 'Show “99” inside each ring'},
-                {value: 'hidden', label: 'None', title: 'Show no number inside the ring'},
+                {value: 'hidden', label: 'None', title: 'Show usage on hover'},
             ], settings['gauge-percent'], value => {
                 saveSetting('gauge-percent', value).catch(() => {});
                 rerender();
@@ -544,7 +582,7 @@ export function renderAppearance(container) {
         numbersHidden
             ? h('div', {class: 'row-note'},
                 uiIcon('hidden'),
-                h('span', {text: 'Number position and size appear when Percent or Value is selected.'}))
+                h('span', {text: 'Hover over a ring to see its usage.'}))
             : null,
         sliderRow('Ring size',
             'Radius of each circular gauge.',
