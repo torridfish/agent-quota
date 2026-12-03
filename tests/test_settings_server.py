@@ -21,6 +21,7 @@ import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
+from xml.etree import ElementTree
 
 REPO = Path(__file__).resolve().parent.parent
 SERVER_PATH = REPO / "gnome-shell-extension" / "settings_server.py"
@@ -1679,6 +1680,61 @@ class FakeGLib:
     Variant = FakeVariant
 
 
+class CardTitleSettingsTests(unittest.TestCase):
+    key = "show-card-title"
+
+    def setUp(self) -> None:
+        extension = SERVER_PATH.parent
+        schema_dir = extension / "schemas"
+        schema_file = schema_dir / f"{server.SCHEMA_ID}.gschema.xml"
+        element = ElementTree.parse(schema_file).find(f"schema/key[@name='{self.key}']")
+        self.assertIsNotNone(element)
+        self.assertEqual(element.attrib["type"], "b")
+        self.assertEqual(element.findtext("default"), "true")
+        self.default = json.loads(element.findtext("default"))
+
+        self.gio = mock.Mock()
+        schema = self.gio.SettingsSchemaSource.new_from_directory.return_value.lookup.return_value
+        schema.list_keys.return_value = [self.key]
+        schema.get_key.return_value = FakeSchemaKey(element.attrib["type"], None, None)
+        self.enterContext(mock.patch.multiple(server, Gio=self.gio, GLib=FakeGLib))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = directory / "config.toml"
+        self.args = server.parse_args([
+            "--schema-dir", str(schema_dir), "--web-dir", str(extension / "web-settings"),
+            "--icons-dir", str(extension / "icons"), "--cache-dir", str(directory),
+            "--config-dir", str(directory),
+        ])
+
+    def start_app(self) -> "server.App":
+        stored = {self.key: self.default}
+        self.gio.Settings.new_full.side_effect = lambda *_: FakeGSettings(stored=stored)
+        return server.App(self.args)
+
+    def test_default_is_mirrored_and_saved_choice_is_restored_at_startup(self) -> None:
+        self.config.write_text('enabled = ["claude"]\n')
+        app = self.start_app()
+        self.assertEqual(app.state()["keys"][self.key], "b")
+        self.assertIs(app.state()["settings"][self.key], True)
+        self.assertIs(server.read_gnome_section(self.config)[self.key], True)
+        self.assertIs(app.set_setting(self.key, False), False)
+        self.assertIs(server.read_gnome_section(self.config)[self.key], False)
+        restarted = self.start_app()
+        self.assertIs(restarted.state()["settings"][self.key], False)
+        self.assertIs(restarted.set_setting(self.key, True), True)
+        self.assertIs(server.read_gnome_section(self.config)[self.key], True)
+
+    def test_non_booleans_do_not_change_state_or_config(self) -> None:
+        self.config.write_text(f"[gnome]\n{self.key} = false\n")
+        app = self.start_app()
+        before = self.config.read_bytes()
+        for value in (0, "true", None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "expects a boolean"):
+                app.set_setting(self.key, value)
+        self.assertIs(app.state()["settings"][self.key], False)
+        self.assertEqual(self.config.read_bytes(), before)
+
+
 class SettingsBackendSetTests(unittest.TestCase):
     def backend(self, accept: bool = True) -> "server.SettingsBackend":
         backend = object.__new__(server.SettingsBackend)
@@ -2713,7 +2769,7 @@ class MalformedRequestTargetTests(unittest.TestCase):
 
 
 class SharedModuleRouteTests(unittest.TestCase):
-    ROUTES = ("/layout-model.js", "/meter-layout.js", "/workspace-selection.js")
+    ROUTES = ("/layout-model.js", "/meter-layout.js", "/provider-header.js", "/workspace-selection.js")
 
     def serve(self, extension_dir: Path):
         import http.client
@@ -2915,7 +2971,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 3)
+        self.assertEqual(server.SERVER_VERSION, 4)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)

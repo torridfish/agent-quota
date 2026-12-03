@@ -80,7 +80,7 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # Bumped whenever the HTTP API changes in a way the bundled page depends on, so
 # that prefs.js (which reads this very line from the installed file) restarts a
 # server that outlived a reinstall.
-SERVER_VERSION = 3
+SERVER_VERSION = 4
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -1398,7 +1398,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(HTTPStatus.OK, self.app.state())
             return
-        if route in {"/layout-model.js", "/meter-layout.js", "/workspace-selection.js"}:
+        if route in {"/layout-model.js", "/meter-layout.js", "/provider-header.js", "/workspace-selection.js"}:
             self._static(self.app.web_dir.parent / route.removeprefix("/"), self.app.web_dir.parent)
             return
         if route.startswith("/icons/"):
