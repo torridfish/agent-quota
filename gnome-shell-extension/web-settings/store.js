@@ -10,6 +10,7 @@ import {
     normalizeMetricOrder,
     packLayout,
     parseLayout,
+    PREVIEW_METRICS_UNAVAILABLE,
     providerGridSpan,
 } from '../layout-model.js';
 import {normalizeProviderOrder, parseMetricOptions} from '../meter-layout.js';
@@ -364,17 +365,18 @@ export function metricMap(data = state.data) {
     const hidden = new Set(data.settings['hidden-metrics'] ?? []);
     const grouped = parseMetricOptions(data.settings['metric-options'] ?? []);
     const result = new Map();
-    for (const [provider, labels] of grouped) {
-        // Keep an empty array for a provider whose gauges are all hidden.
-        // layout-model uses the presence of the key to distinguish that from
-        // "not detected yet", where the saved order should be preserved.
-        result.set(provider, labels.filter(label =>
-            !hidden.has(`${provider}:${label}`)));
+    for (const {id} of data.providers) {
+        const labels = grouped.get(id);
+        // An empty array means that the user hid every remembered gauge.
+        // The placeholder also lets a card retain its saved order before detection.
+        result.set(id, labels
+            ? labels.filter(label => !hidden.has(`${id}:${label}`))
+            : PREVIEW_METRICS_UNAVAILABLE);
     }
-    // Every Codex workspace card shows the provider's gauges.
+    // Every Codex workspace card uses the provider's metric options.
     if (result.has('codex')) {
         for (const option of workspaceOptions(data))
-            result.set(codexLayoutId(option.id), [...result.get('codex')]);
+            result.set(codexLayoutId(option.id), result.get('codex'));
     }
     return result;
 }
@@ -645,7 +647,7 @@ export function addProviderEntry(
     let entry;
     if (saved) {
         entry = {...sanitizeSavedEntry(saved, columns), id: providerId};
-        entry.order = normalizeMetricOrder(entry.order, available ?? []);
+        entry.order = normalizeMetricOrder(entry.order, Array.isArray(available) ? available : []);
         const hasHint = 'col' in entry && 'row' in entry;
         if (hasHint) {
             const span = providerGridSpan(entry, available, columns);
@@ -657,7 +659,7 @@ export function addProviderEntry(
             delete entry.row;
         }
     } else {
-        entry = {id: providerId, gaugeColumns: columns, order: available ?? []};
+        entry = {id: providerId, gaugeColumns: columns, order: Array.isArray(available) ? available : []};
     }
     return {...layout, providers: [...layout.providers, entry]};
 }

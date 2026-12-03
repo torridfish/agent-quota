@@ -74,6 +74,48 @@ function baseData(extra = {}) {
     };
 }
 
+test('providers with no remembered metrics get a preview placeholder without persisting a gauge', async () => {
+    const log = installServer();
+    const data = baseData({
+        providers: ['copilot', 'codex', 'zai', 'claude'],
+        'metric-options': ['claude:5h'],
+        'hidden-metrics': ['claude:5h'],
+    });
+    data.providers.push({id: 'copilot'});
+    data.workspaces = [{id: 'team'}];
+    hydrate(data);
+    const grid = layoutModel.layoutGrid(state.layout, store.metricMap());
+    const cards = new Map(grid.providers.map(card => [card.id, card]));
+    for (const id of ['copilot', 'codex:team', 'zai']) {
+        assert.ok(cards.get(id).placeholder, id);
+        assert.deepEqual(cards.get(id).order, []);
+    }
+    assert.equal(cards.get('claude').placeholder, null);
+    assert.equal(cards.get('claude').h, 1);
+
+    await saveChange({layout: state.layout});
+    const {payload} = log.finished.find(entry => entry.path === '/api/layout');
+    assert.ok(payload.layout.providers.every(card => card.order.length === 0));
+    assert.deepEqual(state.settings['hidden-metrics'], ['claude:5h']);
+
+    hydrate({...state.data, settings: {...state.settings, 'metric-options': ['copilot:Premium requests', 'codex:5h']}});
+    const updated = layoutModel.layoutGrid(state.layout, store.metricMap());
+    assert.deepEqual(updated.providers.find(card => card.id === 'copilot').order, ['Premium requests']);
+    assert.deepEqual(updated.providers.find(card => card.id === 'codex:team').order, ['5h']);
+    assert.equal(updated.providers.find(card => card.id === 'copilot').placeholder, null);
+});
+
+test('saved metric order still seeds a provider with no remembered metrics', () => {
+    const data = baseData({
+        'popup-layout': JSON.stringify({providers: [{id: 'codex', gaugeColumns: 2, order: ['7d', '5h']}]}),
+    });
+    hydrate(data);
+    const [codex] = state.layout.providers;
+    assert.equal(codex.id, 'codex');
+    assert.deepEqual(codex.order, ['7d', '5h']);
+    assert.equal(codex.gaugeColumns, 2);
+});
+
 test('saveSetting rolls back to the confirmed value even after the control pre-mutated', async () => {
     installServer({fail: () => true});
     hydrate(baseData());
