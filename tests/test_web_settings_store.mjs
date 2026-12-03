@@ -97,9 +97,13 @@ class AppearanceElement extends EventTarget {
     checked = false;
     disabled = false;
     hidden = false;
+    focusVisible = false;
     offsetWidth = 90;
     offsetHeight = 24;
     clientWidth = 300;
+    clientHeight = 250;
+    clientTop = 0;
+    clientLeft = 0;
     scrollTop = 0;
     children = [];
     drawnText = [];
@@ -121,7 +125,7 @@ class AppearanceElement extends EventTarget {
     setAttribute(name, value) { this.attributes.set(name, value); }
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
-    getBoundingClientRect() { return {top: 100, left: 25, width: 300}; }
+    getBoundingClientRect() { return {top: 100, bottom: 350, left: 25, width: 300}; }
     getContext() {
         return {
             setTransform() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {},
@@ -130,6 +134,8 @@ class AppearanceElement extends EventTarget {
     }
 
     matches(selector) {
+        if (selector === ':focus-visible')
+            return this.focusVisible;
         return selector.split(', ').some(part => part.startsWith('.')
             ? this.classes.has(part.slice(1)) : this.tag === part);
     }
@@ -225,7 +231,7 @@ test('Appearance keeps hidden rings blank and displays usage on pointer hover', 
     renderAppearance(content);
 
     const [first, second] = content.querySelectorAll('canvas');
-    second.getBoundingClientRect = () => ({top: 160, left: 75, width: 32});
+    second.getBoundingClientRect = () => ({top: 160, bottom: 190, left: 75, width: 32});
     const tooltip = content.querySelector('.sample-gauge-tooltip');
     assert.deepEqual([first.drawnText, second.drawnText], [[], []]);
     assert.equal(tooltip.hidden, true);
@@ -236,7 +242,11 @@ test('Appearance keeps hidden rings blank and displays usage on pointer hover', 
     assert.equal(tooltip.textContent, '8.4% remaining');
     assert.equal(tooltip.style.left, '21px');
     assert.equal(tooltip.style.top, '30px');
+    first.dispatchEvent(new Event('pointerenter'));
     second.dispatchEvent(new Event('pointerleave'));
+    assert.equal(tooltip.textContent, '24% remaining');
+    assert.equal(tooltip.hidden, false);
+    first.dispatchEvent(new Event('pointerleave'));
     assert.equal(tooltip.hidden, true);
 
     first.dispatchEvent(new Event('pointerenter'));
@@ -248,6 +258,46 @@ test('Appearance keeps hidden rings blank and displays usage on pointer hover', 
     content.querySelector('.preview-cap').dispatchEvent(new Event('click'));
     assert.equal(tooltip.hidden, true);
     assert.notEqual(content.querySelector('canvas'), first);
+    const focusable = content.querySelectorAll('canvas').filter(ring => ring.tabIndex === 0);
+    assert.equal(focusable.length, 2, 'only the first card is reachable when collapsed');
+    content.querySelector('.preview-cap').dispatchEvent(new Event('click'));
+});
+
+test('Appearance shows the focused ring usage and dismisses it with Escape or blur', async t => {
+    const {renderAppearance} = await import('../gnome-shell-extension/web-settings/appearance.js');
+    const content = installAppearanceDom(t);
+    hydrate(workspaceData({'gauge-percent': 'hidden'}));
+    renderAppearance(content);
+    const preview = content.querySelector('.appearance-preview');
+    const [first, second] = preview.querySelectorAll('canvas');
+    const tooltip = preview.querySelector('.sample-gauge-tooltip');
+    first.getBoundingClientRect = () => ({top: 103, bottom: 132, left: 25, width: 32});
+    second.getBoundingClientRect = () => ({top: 180, bottom: 209, left: 293, width: 32});
+    assert.equal(first.tabIndex, 0);
+    assert.equal(first.attributes.get('aria-label'), 'Claude, 5h, 24% remaining');
+
+    first.dispatchEvent(new Event('focus'));
+    assert.equal(tooltip.hidden, true, 'pointer focus does not keep usage visible');
+    first.focusVisible = true;
+    first.dispatchEvent(new Event('focus'));
+    assert.equal(tooltip.hidden, false);
+    assert.equal(tooltip.textContent, '24% remaining');
+    assert.equal(tooltip.style.left, '4px');
+    assert.equal(tooltip.style.top, '38px', 'tooltip falls below a ring at the top edge');
+    second.dispatchEvent(new Event('pointerenter'));
+    assert.equal(tooltip.textContent, '8.4% remaining');
+    assert.equal(tooltip.style.left, '206px');
+    second.dispatchEvent(new Event('pointerleave'));
+    assert.equal(tooltip.textContent, '24% remaining');
+
+    preview.dispatchEvent(Object.assign(new Event('keydown'), {key: 'Escape'}));
+    assert.equal(tooltip.hidden, true);
+    first.dispatchEvent(new Event('blur'));
+    second.focusVisible = true;
+    second.dispatchEvent(new Event('focus'));
+    assert.equal(tooltip.hidden, false);
+    second.dispatchEvent(new Event('blur'));
+    assert.equal(tooltip.hidden, true);
 });
 
 test('Appearance draws visible gauge numbers without a hover duplicate', async t => {
@@ -258,6 +308,8 @@ test('Appearance draws visible gauge numbers without a hover duplicate', async t
         renderAppearance(content);
         const [, ring] = content.querySelectorAll('canvas');
         assert.deepEqual(ring.drawnText, [expected]);
+        assert.notEqual(ring.tabIndex, 0);
+        ring.dispatchEvent(new Event('focus'));
         ring.dispatchEvent(new Event('pointerenter'));
         assert.equal(content.querySelector('.sample-gauge-tooltip').hidden, true);
     }

@@ -103,32 +103,49 @@ function liveSampleCard() {
     const tooltip = h('div', {class: 'sample-gauge-tooltip', role: 'tooltip', hidden: true});
     const preview = h('div', {class: 'appearance-preview'}, cap, stack, footer, tooltip);
     const hint = cap.querySelector('.preview-hint');
-    let tooltipAnchor = null;
-    const hideTooltip = () => {
-        tooltipAnchor = null;
+    let hoveredGauge = null;
+    let focusedGauge = null;
+
+    function updateTooltip() {
+        const keyboardGauge = focusedGauge?.canvas.matches(':focus-visible') ? focusedGauge : null;
+        const gauge = hoveredGauge ?? keyboardGauge;
         tooltip.hidden = true;
-    };
-    stack.addEventListener('scroll', hideTooltip);
-    preview.addEventListener('scroll', hideTooltip);
-
-    function positionTooltip() {
-        if (!tooltipAnchor)
+        if (!gauge)
             return;
-        const ring = tooltipAnchor.getBoundingClientRect();
+
+        const ring = gauge.canvas.getBoundingClientRect();
         const panel = preview.getBoundingClientRect();
-        const left = ring.left - panel.left + (ring.width - tooltip.offsetWidth) / 2;
-        const top = ring.top - panel.top - tooltip.offsetHeight - 6;
+        const topEdge = panel.top + preview.clientTop;
+        const bottomEdge = topEdge + preview.clientHeight;
+        const stackTop = stack.getBoundingClientRect().top + stack.clientTop;
+        if (ring.bottom <= Math.max(topEdge, stackTop)
+            || ring.top >= Math.min(bottomEdge, stackTop + stack.clientHeight))
+            return;
+
+        tooltip.textContent = gauge.text;
+        tooltip.hidden = false;
+        const left = ring.left - panel.left - preview.clientLeft + (ring.width - tooltip.offsetWidth) / 2;
+        const above = ring.top - topEdge - tooltip.offsetHeight - 6;
+        const top = above >= 4 ? above : ring.bottom - topEdge + 6;
         const rightLimit = preview.clientWidth - tooltip.offsetWidth - 4;
+        const bottomLimit = preview.clientHeight - tooltip.offsetHeight - 4;
         tooltip.style.left = `${Math.max(4, Math.min(left, rightLimit))}px`;
-        tooltip.style.top = `${preview.scrollTop + Math.max(4, top)}px`;
+        tooltip.style.top = `${preview.scrollTop + Math.max(4, Math.min(top, bottomLimit))}px`;
     }
 
-    function showTooltip(ring, text) {
-        tooltipAnchor = ring;
-        tooltip.textContent = text;
-        tooltip.hidden = false;
-        positionTooltip();
-    }
+    const clearHover = () => {
+        hoveredGauge = null;
+        updateTooltip();
+    };
+    stack.addEventListener('scroll', clearHover);
+    preview.addEventListener('scroll', clearHover);
+    preview.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && !tooltip.hidden) {
+            hoveredGauge = null;
+            focusedGauge = null;
+            updateTooltip();
+        }
+    });
 
     const applyCollapsed = collapsed => {
         preview.classList.toggle('collapsed', collapsed);
@@ -167,7 +184,7 @@ function liveSampleCard() {
         viewport.style.width = `${Math.floor(window_.width * scale)}px`;
         viewport.style.height = `${Math.ceil(window_.height * scale)}px`;
         inner.style.transform = `scale(${scale}) translate(${-window_.x}px, ${-window_.y}px)`;
-        positionTooltip();
+        updateTooltip();
     };
     const scaleObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
         const width = stack.clientWidth;
@@ -197,7 +214,10 @@ function liveSampleCard() {
 
     function redraw() {
         cancelRedraw();
+        hoveredGauge = null;
+        focusedGauge = null;
         hideTooltip();
+        const collapsed = preview.classList.contains('collapsed');
         // Saved settings plus any slider value still being dragged.
         const settings = previewedSettings();
         const geo = popupGeometry(settings);
@@ -255,12 +275,31 @@ function liveSampleCard() {
                 const canvas = h('canvas');
                 drawPopupGauge(canvas, geo, settings, pct, colours);
                 const hoverText = gaugeHoverText({pct, is_remaining: true}, settings['gauge-percent']);
-                if (hoverText) {
+                if (hoverText && (!collapsed || index === 0)) {
+                    const target = {canvas, text: hoverText};
+                    canvas.tabIndex = 0;
+                    canvas.setAttribute('role', 'img');
+                    canvas.setAttribute('aria-label', `${providerTitle(providerId)}, ${gauge.label}, ${hoverText}`);
                     canvas.addEventListener('pointerenter', event => {
-                        if (event.pointerType !== 'touch')
-                            showTooltip(canvas, hoverText);
+                        if (event.pointerType === 'touch')
+                            return;
+                        hoveredGauge = target;
+                        updateTooltip();
                     });
-                    canvas.addEventListener('pointerleave', hideTooltip);
+                    canvas.addEventListener('pointerleave', () => {
+                        if (hoveredGauge === target)
+                            clearHover();
+                    });
+                    canvas.addEventListener('focus', () => {
+                        focusedGauge = target;
+                        updateTooltip();
+                    });
+                    canvas.addEventListener('blur', () => {
+                        if (focusedGauge === target) {
+                            focusedGauge = null;
+                            updateTooltip();
+                        }
+                    });
                 }
                 const resetText = isFullPercent(pct) && !showResetFull ? '' : sampleReset(gauge.label);
                 const cell = h('div', {class: 'sample-gauge'},
@@ -286,7 +325,7 @@ function liveSampleCard() {
 
         // Collapsed = the first card only, at the same scale and spacing.
         const first = grid.providers[0];
-        window_ = preview.classList.contains('collapsed') && first
+        window_ = collapsed && first
             ? {x: first.card.x, y: first.card.y, width: first.card.width, height: first.card.height}
             : {x: 0, y: 0, width: Math.max(1, grid.width), height: Math.max(1, grid.height)};
         viewport = h('div', {class: 'popup-replica'}, inner);
@@ -566,23 +605,27 @@ export function renderAppearance(container) {
         sample.element.classList.remove(`preview-${mode}`);
     };
 
+    const percentControl = segmentedControl([
+        {value: 'percent', label: 'Percent', title: 'Show “99%” inside each ring'},
+        {value: 'number', label: 'Value', title: 'Show “99” inside each ring'},
+        {value: 'hidden', label: 'None', title: 'Show usage on hover or focus'},
+    ], settings['gauge-percent'], value => {
+        saveSetting('gauge-percent', value).catch(() => {});
+        renderAppearance(container);
+        container.querySelector('[data-setting="gauge-percent"] [aria-checked="true"]')?.focus({preventScroll: true});
+    });
+    percentControl.dataset.setting = 'gauge-percent';
+
     const gauge = panel(
         'Gauge & text size',
         'Adjust the size of the rings and the text inside and below them.',
         row('Number inside rings',
             'What to show in the middle of each ring.',
-            segmentedControl([
-                {value: 'percent', label: 'Percent', title: 'Show “99%” inside each ring'},
-                {value: 'number', label: 'Value', title: 'Show “99” inside each ring'},
-                {value: 'hidden', label: 'None', title: 'Show usage on hover'},
-            ], settings['gauge-percent'], value => {
-                saveSetting('gauge-percent', value).catch(() => {});
-                rerender();
-            })),
+            percentControl),
         numbersHidden
             ? h('div', {class: 'row-note'},
                 uiIcon('hidden'),
-                h('span', {text: 'Hover over a ring to see its usage.'}))
+                h('span', {text: 'Hover over a ring or focus it with Tab to see its usage.'}))
             : null,
         sliderRow('Ring size',
             'Radius of each circular gauge.',
