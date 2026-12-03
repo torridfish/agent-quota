@@ -12,7 +12,7 @@ import {
 } from '../layout-model.js';
 import {normalizeProviderOrder} from '../meter-layout.js';
 import {createEditHistory} from './edit-history.js';
-import {gaugeColours, previewGrid, previewHeader, sampleGaugeContent, unavailableGauge} from './gauge-preview.js';
+import {gaugeColours, previewGrid, previewHeader, previewHeaderCompact, sampleGaugeContent, unavailableGauge} from './gauge-preview.js';
 import {
     adaptSavedLayout,
     addProviderEntry,
@@ -178,7 +178,7 @@ function providerHeader(provider, gridProvider, card, onRemove) {
         class: 'layout-header',
         title: 'Drag to move this card on the grid',
     });
-    const compact = gridProvider.w === 1;
+    const compact = previewHeaderCompact(gridProvider);
     header.classList.toggle('preview-header-compact', compact);
     const {x, y, width, height} = previewHeader(gridProvider);
     header.style.left = `${x - gridProvider.card.x}px`;
@@ -986,16 +986,15 @@ export function renderLayout(container) {
             ? 1
             : Math.min(1, Math.max(minScale, availableWidth / Math.max(1, grid.width)));
         canvas.dataset.scale = String(scale);
-        // The popup replica is scaled as a whole; counter-scale its text so the
-        // labels stay legible instead of shrinking with the geometry.
+        // The popup replica is scaled as a whole; counter-scale its text so
+        // the labels stay legible instead of shrinking with the geometry.
+        // Wrapped text balances wrap to the fixed cell height instead, so
+        // only single-line captions and reset countdowns are counter-scaled.
         const labelFloor = scale < 0.9 ? 1 / scale : 1;
-        for (const label of canvas.querySelectorAll('.layout-gauge-label')) {
-            if (label.dataset.fontSize)
-                label.style.fontSize = `${Number(label.dataset.fontSize) * labelFloor}px`;
-        }
-        for (const label of canvas.querySelectorAll('.layout-gauge-reset')) {
-            if (label.dataset.fontSize)
-                label.style.fontSize = `${Number(label.dataset.fontSize) * labelFloor}px`;
+        for (const caption of canvas.querySelectorAll(
+            '.layout-gauge .preview-gauge-label:not(.preview-gauge-wrap),'
+            + ' .layout-gauge .preview-gauge-reset')) {
+            caption.style.fontSize = `${caption.dataset.fontSize * labelFloor}px`;
         }
         stage.style.width = `${Math.round(grid.width * scale)}px`;
         stage.style.height = `${Math.round(Math.max(140, grid.height) * scale)}px`;
