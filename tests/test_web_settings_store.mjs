@@ -22,6 +22,27 @@ const {cardWidthControls} = await import('../gnome-shell-extension/web-settings/
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// sampleGaugeContent and drawPopupGauge build real nodes with ui.js's h(), so
+// give them a minimal document: a canvas stub that records nothing and a div
+// stub that collects the properties the previews set.
+function stubDocument(t) {
+    const previous = globalThis.document;
+    const context = {
+        setTransform() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {}, fillText() {},
+    };
+    globalThis.document = {
+        createElement: tagName => {
+            const element = {
+                tagName, style: {}, dataset: {}, textContent: '', title: '', className: '',
+                setAttribute() {}, getContext: () => context,
+            };
+            element.classList = {contains: name => element.className.split(/\s+/).includes(name)};
+            return element;
+        },
+    };
+    t.after(() => { globalThis.document = previous; });
+}
+
 // A scripted settings server: records the order requests start and finish,
 // how many ran at once, and can delay or reject chosen requests.
 function installServer({
@@ -1469,6 +1490,129 @@ test('planLayoutImport rejects files that are not layouts, without a layout', ()
         ...options, enabledIds: ['codex:w1'], cardIds: ['codex:w1'],
     });
     assert.equal(ok.error, undefined);
+});
+
+test('remembered balance gauges keep their captions and render text without a reset', async t => {
+    const {previewGrid, sampleGaugeContent} = await import('../gnome-shell-extension/web-settings/gauge-preview.js');
+    const {textMetricCellHeight} = await import('../gnome-shell-extension/meter-layout.js');
+    const labels = {deepseek: 'USD', openrouter: 'Credits', moonshot: 'CNY', zen: 'Balance'};
+    const data = baseData({
+        providers: [...Object.keys(labels), 'claude', 'codex', 'zai'],
+        'metric-options': [...Object.entries(labels).map(([id, label]) => `${id}:${label}`),
+            'claude:5h', 'claude:7d', 'codex:5h'],
+        'hidden-metrics': ['codex:5h'],
+        'show-reset-when-full-global': true,
+    });
+    data.providers.push(...Object.keys(labels).map(id => ({id})));
+    hydrate(data);
+    stubDocument(t);
+    const {grid, geometry, samples} = previewGrid(state.layout, store.metricMap(), state.settings);
+    const cards = new Map(grid.providers.map(card => [card.id, card]));
+    for (const [id, label] of Object.entries(labels)) {
+        const card = cards.get(id);
+        assert.equal(card.w, 1, id);
+        assert.equal(card.placeholder, null, id);
+        assert.deepEqual(card.gauges.map(gauge => gauge.label), [label], id);
+        const metric = samples.get(id).get(label);
+        assert.equal(metric.pct, null, id);
+        assert.equal(metric.resetText, '', id);
+        const content = sampleGaugeContent(metric, geometry, state.settings);
+        assert.deepEqual(content.map(node => node.tagName), ['div', 'div'], id);
+        assert.deepEqual(content.slice(0, 2).map(node => node.textContent), [label, metric.value], id);
+        // Wrapped balance text keeps its size: fitCanvas never counter-scales
+        // it, so it wraps inside the fixed cell height instead of overflowing.
+        const [caption, balance] = content;
+        assert.ok(caption.classList.contains('preview-gauge-wrap'), id);
+        assert.equal(balance.dataset.fontSize, undefined, id);
+        const [gauge] = card.gauges;
+        assert.ok(gauge.height >= textMetricCellHeight({...metric, width: gauge.width}), id);
+    }
+    assert.equal(samples.get('claude').get('5h').resetText, '02h30m');
+    assert.equal(samples.get('claude').get('7d').resetText, '04d21h');
+    assert.ok(cards.get('zai').placeholder);
+    assert.deepEqual(cards.get('zai').gauges, []);
+    assert.equal(cards.get('codex').placeholder, null);
+    assert.deepEqual(cards.get('codex').gauges, []);
+});
+
+test('sample gauges expose their font sizes for canvas counter-scaling', async t => {
+    const {previewGrid, sampleGaugeContent} = await import('../gnome-shell-extension/web-settings/gauge-preview.js');
+    stubDocument(t);
+    const metrics = new Map([['claude', ['5h']], ['zen', ['Balance']]]);
+    const layout = {columns: 2, providers: [{id: 'claude'}, {id: 'zen'}]};
+    const {geometry, samples} = previewGrid(layout, metrics, {});
+    const [ring, caption, reset] = sampleGaugeContent(samples.get('claude').get('5h'), geometry, {});
+    assert.equal(ring.tagName, 'canvas');
+    assert.ok(!caption.classList.contains('preview-gauge-wrap'));
+    assert.equal(caption.dataset.fontSize, String(geometry.labelFont));
+    assert.equal(reset.dataset.fontSize, String(geometry.resetFont));
+    // A wrapped balance value carries no font size: fitCanvas never
+    // counter-scales it, so it wraps inside the fixed cell height.
+    const [balanceCaption, balance] = sampleGaugeContent(samples.get('zen').get('Balance'), geometry, {});
+    assert.equal(balanceCaption.dataset.fontSize, String(geometry.labelFont));
+    assert.equal(balance.dataset.fontSize, undefined);
+    assert.ok(balanceCaption.classList.contains('preview-gauge-wrap'));
+});
+
+test('one-column headers turn compact only when the title names the provider', async () => {
+    const {previewHeaderCompact} = await import('../gnome-shell-extension/web-settings/gauge-preview.js');
+    const plans = {copilot: 'Pro'};
+    // A fabricated plan needs its icon, so a healthy subscription card stays full.
+    assert.equal(previewHeaderCompact({id: 'copilot', w: 1}, plans), false);
+    assert.equal(previewHeaderCompact({id: 'copilot:team', w: 1}, plans), false);
+    assert.equal(previewHeaderCompact({id: 'copilot', w: 2}, plans), false);
+    // A balance provider's and a placeholder's title name the provider.
+    assert.equal(previewHeaderCompact({id: 'zen', w: 1}, plans), true);
+    assert.equal(previewHeaderCompact({id: 'zen', w: 2}, plans), false);
+    assert.equal(previewHeaderCompact({id: 'copilot', w: 1, placeholder: {x: 0}}, plans), true);
+    // The Layout editor fabricates no plans, so every narrow title compacts.
+    assert.equal(previewHeaderCompact({id: 'copilot', w: 1}), true);
+    assert.equal(previewHeaderCompact({id: 'copilot', w: 2}), false);
+});
+
+test('preview resets recognise known window labels across providers', async () => {
+    const {previewGrid} = await import('../gnome-shell-extension/web-settings/gauge-preview.js');
+    const windows = {
+        claude: {'5h': '02h30m', '7d': '04d21h', 'Fable 7d': '04d21h', 'Fable 7d 2': '04d21h'},
+        'codex:workspace': {'Daily': '12h00m', 'Daily 2': '12h00m', '1h': '30m', '30m': '15m', '15s': '0′07″'},
+        gemini: {'Gemini 5h': '02h30m', 'C/C 7d': '04d21h', 'Gemini Daily': '12h00m'},
+        go: {'Monthly': '15d', 'Weekly': '04d21h', '30d': '15d'},
+        zai: {'5h': '02h30m', 'MCP': '15d', 'MCP 2': '15d', 'Tokens': ''},
+        copilot: {'Premium': '15d', 'Premium requests': '15d'},
+        other: {'Balance': '', 'Spent': '', 'Extra': '', 'Plan': '', 'Credit': '', 'Credits': ''},
+    };
+    for (const [id, captions] of Object.entries(windows)) {
+        const layout = {columns: 3, providers: [{id}]};
+        const metrics = new Map([[id, Object.keys(captions)]]);
+        const {samples} = previewGrid(layout, metrics, {'show-reset-when-full-global': true});
+        for (const [label, reset] of Object.entries(captions)) {
+            const metric = samples.get(id).get(label);
+            assert.equal(metric.resetText, reset || (metric.pct === 100 ? '-' : ''), `${id}:${label}`);
+        }
+    }
+});
+
+test('preview resets follow the popup global full-gauge preference', async () => {
+    const {previewGrid, popupGeometry} = await import('../gnome-shell-extension/web-settings/gauge-preview.js');
+    const metrics = new Map([
+        ['quota', ['Monthly', 'Extra', '30d', '7d 2']],
+        ['balance', ['Balance', 'Spent', 'Plan', 'Credits']],
+        ['copilot', ['Premium']],
+    ]);
+    const layout = {columns: 4, providers: [...metrics.keys()].map(id => ({id}))};
+    const resets = (samples, id) => [...samples.get(id).values()].map(metric => metric.resetText);
+    const {samples} = previewGrid(layout, metrics, {});
+    assert.deepEqual(resets(samples, 'quota'), ['15d', '', '', '04d21h']);
+    assert.deepEqual(resets(samples, 'balance'), ['', '', '', '']);
+    assert.deepEqual(resets(samples, 'copilot'), ['15d']);
+    const legacy = previewGrid(layout, metrics, {'show-reset-when-full-quota': true}).samples;
+    assert.deepEqual(resets(legacy, 'quota'), resets(samples, 'quota'));
+    const full = previewGrid(layout, metrics, {'show-reset-when-full-global': true}).samples;
+    assert.deepEqual(resets(full, 'quota'), ['15d', '', '15d', '04d21h']);
+    assert.deepEqual(resets(full, 'balance'), ['-', '', '', '']);
+    const balanceOnly = {columns: 1, providers: [{id: 'balance'}]};
+    assert.equal(previewGrid(balanceOnly, metrics, {}).geometry.cellHeight,
+        popupGeometry({}, false).cellHeight);
 });
 
 test('drawPopupGauge takes colours once from the caller instead of resolving per ring', async () => {

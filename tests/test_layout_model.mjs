@@ -635,7 +635,7 @@ test('expandFailedWorkspaceStatuses falls back to the bare card when it cannot e
 
 test('settings preview and popup share one cell-height formula', async () => {
     const {widgetCellHeight} = await import('../gnome-shell-extension/meter-layout.js');
-    const {gridOptions, popupGeometry} = await import(
+    const {popupGeometry} = await import(
         '../gnome-shell-extension/web-settings/gauge-preview.js');
     const samples = [
         {},
@@ -658,13 +658,13 @@ test('settings preview and popup share one cell-height formula', async () => {
             hasReset: true,
         }) + 2 * padding;
         assert.equal(popupGeometry(settings).cellHeight, expected);
-        assert.equal(gridOptions(settings).cellHeight, expected);
     }
     // The reset row is only reserved when a gauge shows a reset.
     const withReset = widgetCellHeight({radius: 16, resetFontSize: 10, hasReset: true});
     const without = widgetCellHeight({radius: 16, resetFontSize: 10, hasReset: false});
     assert.equal(withReset - without, Math.ceil(withReset - without));
     assert.ok(withReset > without);
+    assert.equal(popupGeometry({}, false).cellHeight, without);
     // Lower-arc height, not the full ring diameter.
     assert.ok(without < 2 * 16 + 20);
 });

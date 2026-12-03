@@ -2694,7 +2694,7 @@ class MalformedRequestTargetTests(unittest.TestCase):
 
 
 class SharedModuleRouteTests(unittest.TestCase):
-    ROUTES = ("/layout-model.js", "/meter-layout.js", "/workspace-selection.js")
+    ROUTES = ("/layout-model.js", "/meter-layout.js", "/reset-display.js", "/workspace-selection.js")
 
     def serve(self, extension_dir: Path):
         import http.client
@@ -2895,8 +2895,8 @@ class LogRedactionTests(unittest.TestCase):
 
 
 class ServerVersionTests(unittest.TestCase):
-    def test_version_is_two_and_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 2)
+    def test_version_matches_what_prefs_js_parses(self) -> None:
+        self.assertEqual(server.SERVER_VERSION, 3)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)
