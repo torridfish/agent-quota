@@ -2814,7 +2814,7 @@ class MalformedRequestTargetTests(unittest.TestCase):
 
 
 class SharedModuleRouteTests(unittest.TestCase):
-    ROUTES = ("/layout-model.js", "/meter-layout.js", "/provider-header.js", "/workspace-selection.js")
+    ROUTES = ("/layout-model.js", "/meter-layout.js", "/provider-header.js", "/reset-display.js", "/workspace-selection.js")
 
     def serve(self, extension_dir: Path):
         import http.client
