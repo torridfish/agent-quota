@@ -1687,16 +1687,22 @@ class CardTitleSettingsTests(unittest.TestCase):
         extension = SERVER_PATH.parent
         schema_dir = extension / "schemas"
         schema_file = schema_dir / f"{server.SCHEMA_ID}.gschema.xml"
-        element = ElementTree.parse(schema_file).find(f"schema/key[@name='{self.key}']")
-        self.assertIsNotNone(element)
-        self.assertEqual(element.attrib["type"], "b")
-        self.assertEqual(element.findtext("default"), "true")
-        self.default = json.loads(element.findtext("default"))
+        xml = ElementTree.parse(schema_file)
+        defaults = {}
+        schema_keys = {}
+        for key in (self.key, "show-org-name", "show-user-info"):
+            element = xml.find(f"schema/key[@name='{key}']")
+            self.assertIsNotNone(element)
+            defaults[key] = json.loads(element.findtext("default"))
+            schema_keys[key] = FakeSchemaKey(element.attrib["type"], None, None)
+        self.assertIs(defaults[self.key], True)
+        self.assertEqual(schema_keys[self.key].type_string, "b")
+        self.defaults = defaults
 
         self.gio = mock.Mock()
         schema = self.gio.SettingsSchemaSource.new_from_directory.return_value.lookup.return_value
-        schema.list_keys.return_value = [self.key]
-        schema.get_key.return_value = FakeSchemaKey(element.attrib["type"], None, None)
+        schema.list_keys.return_value = list(schema_keys)
+        schema.get_key.side_effect = schema_keys.__getitem__
         self.enterContext(mock.patch.multiple(server, Gio=self.gio, GLib=FakeGLib))
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = directory / "config.toml"
@@ -1707,7 +1713,7 @@ class CardTitleSettingsTests(unittest.TestCase):
         ])
 
     def start_app(self) -> "server.App":
-        stored = {self.key: self.default}
+        stored = self.defaults.copy()
         self.gio.Settings.new_full.side_effect = lambda *_: FakeGSettings(stored=stored)
         return server.App(self.args)
 
@@ -1723,6 +1729,15 @@ class CardTitleSettingsTests(unittest.TestCase):
         self.assertIs(restarted.state()["settings"][self.key], False)
         self.assertIs(restarted.set_setting(self.key, True), True)
         self.assertIs(server.read_gnome_section(self.config)[self.key], True)
+
+    def test_batch_updates_title_and_organization_without_touching_user_info(self) -> None:
+        self.config.write_text('[gnome]\nshow-user-info = false\n')
+        app = self.start_app()
+        changes = {self.key: False, "show-org-name": False}
+        self.assertEqual(app.set_settings_batch({"settings": changes}), changes)
+        expected = {**changes, "show-user-info": False}
+        self.assertEqual(server.read_gnome_section(self.config), expected)
+        self.assertEqual(self.start_app().state()["settings"], expected)
 
     def test_non_booleans_do_not_change_state_or_config(self) -> None:
         self.config.write_text(f"[gnome]\n{self.key} = false\n")
