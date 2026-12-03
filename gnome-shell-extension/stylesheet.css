@@ -136,12 +136,18 @@
 
 .agent-quota-tooltip {
     background-color: rgba(30, 30, 30, 0.96);
-    color: #f26d6d;
-    border: 1px solid rgba(242, 109, 109, 0.4);
+    color: rgba(255, 255, 255, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.2);
     border-radius: 8px;
-    padding: 8px 10px;
+    padding: 4px 8px;
     font-size: 0.82em;
     max-width: 460px;
+}
+
+.agent-quota-tooltip.error {
+    color: #f26d6d;
+    border-color: rgba(242, 109, 109, 0.4);
+    padding: 8px 10px;
 }
 
 .agent-quota-reset {
