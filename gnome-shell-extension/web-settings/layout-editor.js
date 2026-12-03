@@ -163,7 +163,7 @@ function makeGauge(provider, gauge, content, handlers) {
         },
     }, uiIcon('close'));
 
-    element.append(hideBtn, ...content.filter(Boolean));
+    element.append(hideBtn, ...content);
     element.addEventListener('pointerdown', event => {
         if (event.button !== 0 || event.target.closest('button'))
             return;
