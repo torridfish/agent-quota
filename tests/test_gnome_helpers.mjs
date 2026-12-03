@@ -151,8 +151,11 @@ const extensionDir = new URL('../gnome-shell-extension/', import.meta.url);
 const extensionSource = readFileSync(new URL('extension.js', extensionDir), 'utf8');
 const prefsSource = readFileSync(new URL('prefs.js', extensionDir), 'utf8');
 const webDir = new URL('web-settings/', extensionDir);
-const webSource = ['appearance.js', 'gauge-preview.js', 'layout-editor.js', 'providers.js', 'store.js', 'ui.js']
-    .map(name => readFileSync(new URL(name, webDir), 'utf8')).join('\n');
+const appearanceSource = readFileSync(new URL('appearance.js', webDir), 'utf8');
+const settingsSource = readFileSync(new URL('settings.js', webDir), 'utf8');
+const webSources = ['gauge-preview.js', 'layout-editor.js', 'providers.js', 'store.js', 'ui.js']
+    .map(name => readFileSync(new URL(name, webDir), 'utf8'));
+const webSource = [appearanceSource, ...webSources].join('\n');
 const providersConfig = JSON.parse(readFileSync(new URL('providers.json', webDir), 'utf8'));
 const schema = readFileSync(
     new URL('schemas/org.gnome.shell.extensions.agent-quota.gschema.xml', extensionDir),
@@ -274,10 +277,17 @@ test('the popup applies the overflow rule to titled one-column headers', () => {
 });
 
 test('Appearance measures titled one-column headers before applying the preview scale', () => {
-    assert.match(webSource, /provider\.w === 1 && Boolean\(title\)/);
-    assert.match(webSource, /stack\.replaceChildren\(viewport\);[\s\S]*?header\.getBoundingClientRect\(\)\.width[\s\S]*?applyScale\(\);/);
-    assert.match(webSource, /if \(providerTitleOverflows\(provider\.w, naturalWidths\[index\], width\)\)\s*planLabel\.remove\(\);\s*else if \(userLabel\)/);
-    assert.match(webSource, /icon\(providerId, providerTitle\(providerId\)\)/);
+    assert.match(appearanceSource, /provider\.w === 1 && Boolean\(title\)/);
+    assert.match(appearanceSource, /stack\.replaceChildren\(viewport\);[\s\S]*?header\.getBoundingClientRect\(\)\.width[\s\S]*?applyScale\(previewWidth\);/);
+    assert.match(appearanceSource, /if \(providerTitleOverflows\(provider\.w, naturalWidths\[index\], width\)\)\s*planLabel\.remove\(\);\s*else if \(userLabel\)/);
+    assert.match(appearanceSource, /icon\(providerId, providerTitle\(providerId\)\)/);
+});
+
+test('leaving Appearance disposes the live preview and its pending redraw', () => {
+    assert.match(settingsSource, /if \(activeTab !== 'appearance'\)\s*disposeAppearance\(\);/);
+    assert.match(settingsSource, /function renderError\(error\) \{\s*disposeAppearance\(\);/);
+    assert.match(appearanceSource, /function renderAppearance\(container\) \{\s*disposeAppearance\(\);/);
+    assert.match(appearanceSource, /dispose\(\) \{\s*cancelRedraw\(\);\s*scaleObserver\?\.disconnect\(\);\s*window\.removeEventListener\('scroll', updateStuck\);/);
 });
 
 test('extension rerenders from cached data when header settings change', () => {
