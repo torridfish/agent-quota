@@ -80,7 +80,7 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # Bumped whenever the HTTP API changes in a way the bundled page depends on, so
 # that prefs.js (which reads this very line from the installed file) restarts a
 # server that outlived a reinstall.
-SERVER_VERSION = 2
+SERVER_VERSION = 3
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
