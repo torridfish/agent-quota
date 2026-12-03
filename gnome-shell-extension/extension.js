@@ -135,6 +135,9 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             }
             this._renderCurrent();
         });
+        // The title fit depends on the current Shell font and theme scale.
+        this._themeContext = St.ThemeContext.get_for_stage(global.stage);
+        this._themeSignal = this._themeContext.connect_after('changed', () => this._renderCurrent());
 
         this.menu.connect('open-state-changed', (_menu, open) => {
             if (open)
@@ -1068,6 +1071,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         this._destroyed = true;
         if (this._settingsSignal)
             this._settings.disconnect(this._settingsSignal);
+        this._themeContext.disconnect(this._themeSignal);
         if (this._refreshId)
             GLib.source_remove(this._refreshId);
         for (const timeoutId of this._timeoutIds)
