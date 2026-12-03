@@ -31,6 +31,11 @@ export function providerHeaderLabels(status, {
     return {title: providerPlan(status, showOrgName), user: providerUser(status, showUserInfo)};
 }
 
+/** Compare the natural width of the icon and title with the header width. */
+export function providerTitleOverflows(span, titleRowWidth, headerWidth) {
+    return span === 1 && titleRowWidth > headerWidth;
+}
+
 /** The failure reason that appears when the pointer is over the header. */
 export function providerFailureMessage(status) {
     if (!status || status.state === 'ok' || !status.error)
