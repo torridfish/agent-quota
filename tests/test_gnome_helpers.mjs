@@ -25,6 +25,7 @@ const {
     circlePercentText,
     displayMetricValue,
     gaugeArcAngles,
+    gaugeHoverText,
     GAUGE_END_ANGLE,
     GAUGE_START_ANGLE,
     constrainThresholdEdit,
@@ -392,6 +393,33 @@ test('displayMetricValue floors percentage values but keeps amounts', () => {
     assert.equal(displayMetricValue({label: '7d', value: '100%', pct: 100}), '100%');
     assert.equal(displayMetricValue({label: 'Credits', value: '1.87 / 10', pct: 19}), '1.87 / 10');
     assert.equal(displayMetricValue({label: 'Credits', value: '0 credits', pct: null}), '0 credits');
+});
+
+test('gaugeHoverText reveals precise percentages only in hidden mode', () => {
+    const quota = {pct: 99.75, value: '100%', is_remaining: true};
+    assert.equal(gaugeHoverText(quota, 'hidden'), '99.75% remaining');
+    for (const mode of ['percent', 'number', undefined, 'unknown'])
+        assert.equal(gaugeHoverText(quota, mode), '');
+    assert.equal(gaugeHoverText({pct: 100 - 99.9, is_remaining: true}, 'hidden'), '0.1% remaining');
+    assert.equal(gaugeHoverText({pct: 0, is_remaining: true}, 'hidden'), '0% remaining');
+    assert.equal(gaugeHoverText({pct: 100, is_remaining: true}, 'hidden'), '100% remaining');
+});
+
+test('gaugeHoverText preserves spend, quota, and credit amounts', () => {
+    assert.equal(gaugeHoverText({pct: 24.5, value: '$2.45 / $10'}, 'hidden'),
+        '$2.45 / $10 (24.5% used)');
+    assert.equal(gaugeHoverText({pct: 104.5, value: '105%'}, 'hidden'), '104.5% used');
+    assert.equal(gaugeHoverText({pct: 42, value: '126 / 300', is_remaining: true}, 'hidden'),
+        '126 / 300 (42% remaining)');
+    assert.equal(gaugeHoverText({pct: 18.7, value: '1.87 / 10', is_remaining: true}, 'hidden'),
+        '1.87 / 10 (18.7% remaining)');
+});
+
+test('gaugeHoverText skips text-only balances and unavailable gauge data', () => {
+    const balance = {label: 'Balance', pct: null, value: '$4.20'};
+    assert.equal(displayMetricValue(balance), '$4.20');
+    for (const metric of [balance, {value: ''}, null, {pct: NaN}, {pct: Infinity}])
+        assert.equal(gaugeHoverText(metric, 'hidden'), '');
 });
 
 test('gaugeArcAngles keeps the bottom opening fixed and shrinks the remainder', () => {

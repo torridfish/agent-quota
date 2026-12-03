@@ -46,6 +46,17 @@ export function displayMetricValue(metric) {
     return circlePercentText(metric.pct, 'percent');
 }
 
+export function gaugeHoverText(metric, mode) {
+    const pct = metric?.pct;
+    if (mode !== 'hidden' || !Number.isFinite(pct))
+        return '';
+    // Keep fractional usage and discard noise from floating-point subtraction.
+    const percent = Number(pct.toFixed(9));
+    const usage = `${percent}% ${metric.is_remaining ? 'remaining' : 'used'}`;
+    const amount = String(metric.value ?? '').trim();
+    return amount && !/^-?\d+(?:\.\d+)?\s*%$/.test(amount) ? `${amount} (${usage})` : usage;
+}
+
 export function parseMetricOptions(options = []) {
     const grouped = new Map();
     for (const entry of options ?? []) {
