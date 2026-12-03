@@ -13,10 +13,10 @@ import {
     saveSetting,
     state,
 } from './store.js';
-import {constrainThresholdEdit, isFullPercent, normalizeThresholds} from '../meter-layout.js';
-import {layoutGrid, MAX_LAYOUT_COLUMNS, normalizeLayoutColumns} from '../layout-model.js';
+import {constrainThresholdEdit, normalizeThresholds} from '../meter-layout.js';
+import {MAX_LAYOUT_COLUMNS, normalizeLayoutColumns} from '../layout-model.js';
 import {providerHeaderLabels, providerTitleOverflows} from '../provider-header.js';
-import {drawPopupGauge, gaugeColours, popupGeometry, unavailableGauge} from './gauge-preview.js';
+import {gaugeColours, previewGrid, previewHeader, previewHeaderCompact, sampleGaugeContent, unavailableGauge} from './gauge-preview.js';
 import {
     h,
     icon,
@@ -40,22 +40,11 @@ let activePreview = null;
 const SAMPLE_PLANS = {
     claude: 'Team', codex: 'Business', go: 'Go', zai: 'Pro', gemini: 'Pro', copilot: 'Pro',
 };
-const SAMPLE_PERCENTS = [24, 8, 100, 64, 91, 45];
+const SAMPLE_USERS = new Set(['claude', 'codex', 'copilot', 'gemini', 'go']);
 const SAMPLE_METRICS = new Map([
     ['claude', ['5h', '7d', 'Fable 7d']],
     ['codex', ['5h', '7d']],
 ]);
-
-// Same zero-padded shape the backend produces (`_pad_reset`).
-function sampleReset(label) {
-    if (/\d+h$/i.test(label))
-        return '02h30m';
-    if (/\b30d$/i.test(label))
-        return '15d';
-    if (/\d+d$/i.test(label))
-        return '04d21h';
-    return '06d08h';
-}
 
 // The saved layout with the store's metric map, so both previews resolve
 // gauges through one rule: remembered gauges minus hidden ones, or a saved
@@ -163,31 +152,20 @@ function liveSampleCard() {
         cancelRedraw();
         // Saved settings plus any slider value still being dragged.
         const settings = previewedSettings();
-        const geo = popupGeometry(settings);
         const headerOptions = {
             showCardTitle: settings['show-card-title'] ?? true,
             showOrgName: Boolean(settings['show-org-name']),
             showUserInfo: Boolean(settings['show-user-info']),
         };
-        const showResetFull = Boolean(settings['show-reset-when-full-global']);
         const colours = gaugeColours();
         const {layout, metrics} = previewModel(settings);
-        const grid = layoutGrid(layout, metrics, {
-            cellWidth: geo.cellWidth,
-            columnGap: geo.gaugeSpacing,
-            rowGap: geo.gaugeSpacing,
-            headerHeight: geo.headerHeight,
-            cellHeight: geo.cellHeight,
-            padding: geo.padding,
-            cardGap: geo.cardGap,
-        });
+        const {grid, geometry, samples} = previewGrid(layout, metrics, settings);
 
         inner = h('div', {class: 'popup-replica-grid'});
         inner.style.width = `${grid.width}px`;
         inner.style.height = `${grid.height}px`;
 
         const narrowHeaders = [];
-        let index = 0;
         for (const provider of grid.providers) {
             const card = h('div', {class: 'popup-replica-card'});
             card.style.cssText = `left:${provider.card.x}px;top:${provider.card.y}px;`
@@ -204,45 +182,30 @@ function liveSampleCard() {
             const singleColumnTitle = provider.w === 1 && Boolean(title);
             const planLabel = title
                 ? h('span', {class: 'sample-plan', text: title, title}) : null;
-            const userLabel = user && !provider.placeholder
+            const userLabel = user && provider.w !== 1 && !provider.placeholder && SAMPLE_USERS.has(providerId)
                 ? h('span', {class: 'sample-user', text: user}) : null;
+            const compact = previewHeaderCompact(provider, SAMPLE_PLANS);
             const header = h('div', {
                 class: singleColumnTitle ? 'sample-header single-column' : 'sample-header',
             }, icon(providerId, providerTitle(providerId)), planLabel, singleColumnTitle ? null : userLabel);
-            header.classList.toggle('preview-header-compact', Boolean(provider.placeholder) && provider.w === 1);
-            const {x, y, width, height} = provider.header;
+            header.classList.toggle('preview-header-compact', compact);
+            const {x, y, width, height} = previewHeader(provider);
             header.style.cssText = `left:${x}px;top:${y}px;height:${height}px;`;
-            header.style.width = singleColumnTitle && !provider.placeholder ? 'max-content' : `${width}px`;
+            header.style.width = singleColumnTitle && !compact ? 'max-content' : `${width}px`;
             inner.append(header);
             if (provider.placeholder)
-                inner.append(unavailableGauge(provider.placeholder, geo, settings));
-            else if (singleColumnTitle)
-                narrowHeaders.push({provider, header, planLabel, userLabel});
+                inner.append(unavailableGauge(provider.placeholder, geometry, settings));
+            else if (singleColumnTitle && !compact)
+                narrowHeaders.push({provider, header, planLabel, userLabel, width});
 
-            provider.gauges.forEach((gauge, gaugeIndex) => {
-                const pct = SAMPLE_PERCENTS[(index * 2 + gaugeIndex) % SAMPLE_PERCENTS.length];
-                const canvas = h('canvas');
-                drawPopupGauge(canvas, geo, settings, pct, colours);
-                const resetText = isFullPercent(pct) && !showResetFull ? '' : sampleReset(gauge.label);
+            for (const gauge of provider.gauges) {
+                const metric = samples.get(provider.id).get(gauge.label);
                 const cell = h('div', {class: 'sample-gauge'},
-                    canvas,
-                    h('div', {
-                        class: 'sample-gauge-label',
-                        style: `font-size:${geo.labelFont}px;margin-top:${geo.metricSpacing}px;`,
-                        text: gauge.label,
-                    }),
-                    resetText
-                        ? h('div', {
-                            class: 'sample-gauge-reset',
-                            style: `font-size:${geo.resetFont}px;`,
-                            text: resetText,
-                        })
-                        : null);
-                cell.style.cssText += `left:${gauge.x}px;top:${gauge.y}px;`
+                    sampleGaugeContent(metric, geometry, settings, colours));
+                cell.style.cssText = `left:${gauge.x}px;top:${gauge.y}px;`
                     + `width:${gauge.width}px;height:${gauge.height}px;`;
                 inner.append(cell);
-            });
-            index++;
+            }
         }
 
         // Collapsed = the first card only, at the same scale and spacing.
@@ -256,8 +219,7 @@ function liveSampleCard() {
         // the header or applying the preview scale.
         const previewWidth = stack.clientWidth;
         const naturalWidths = narrowHeaders.map(({header}) => header.getBoundingClientRect().width);
-        narrowHeaders.forEach(({provider, header, planLabel, userLabel}, index) => {
-            const width = provider.header.width;
+        narrowHeaders.forEach(({provider, header, planLabel, userLabel, width}, index) => {
             header.style.width = `${width}px`;
             if (providerTitleOverflows(provider.w, naturalWidths[index], width))
                 planLabel.remove();
