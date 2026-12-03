@@ -34,6 +34,8 @@ class Metric:
     is_credit: bool = False
     # Balance is zero: the bar keeps its percentage but renders neutral gray.
     insufficient: bool = False
+    # Metrics with no explicit group share the default provider pool.
+    constraint_group: int | None = None
 
     def __post_init__(self) -> None:
         # A non-finite percentage (NaN or inf from bad API data) is unknown, not
