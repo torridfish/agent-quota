@@ -94,8 +94,10 @@ class ParseSummaryTests(unittest.TestCase):
                     "displayName": "Gemini Models",
                     "buckets": [
                         {"bucketId": "gemini-weekly", "remainingFraction": 0.583},
-                        {"bucketId": "gemini-ARGON-weekly", "remainingFraction": 0.9},
+                        {"bucketId": "gemini-jargon-5h", "remainingFraction": 0.5},
+                        {"bucketId": "gemini_ARGON_weekly", "remainingFraction": 0.9},
                         {"displayName": "Argon Weekly Limit", "remainingFraction": 0.8},
+                        {"window": "ARGON.weekly", "remainingFraction": 0.7},
                     ],
                 },
             ],
@@ -105,10 +107,12 @@ class ParseSummaryTests(unittest.TestCase):
         metrics = _adapt_gemini({"groups": groups})
 
         self.assertEqual(
-            [bucket["bucket_id"] for bucket in groups[0]["buckets"]], ["gemini-weekly"]
+            [bucket["bucket_id"] for bucket in groups[0]["buckets"]],
+            ["gemini-weekly", "gemini-jargon-5h"],
         )
         self.assertEqual(
-            [(metric.label, metric.value) for metric in metrics], [("Gemini 7d", "58%")]
+            [(metric.label, metric.value) for metric in metrics],
+            [("Gemini 5h", "50%"), ("Gemini 7d", "58%")],
         )
 
     def test_missing_fraction_and_malformed_entries_are_skipped(self) -> None:
@@ -196,15 +200,17 @@ class WindowLabelTests(unittest.TestCase):
         usage = {
             "groups": [
                 {
-                    "name": "Gemini 4 Argon",
+                    "name": "Gemini 4 aRgOn",
                     "buckets": [{"window": "weekly", "usage_percent": 2.3}],
                 },
+                {"name": "Claude and GPT models", "buckets": 1},
                 {
                     "name": "Gemini Models",
                     "buckets": [
                         {"bucket_id": "gemini-weekly", "usage_percent": 41.7},
                         {"bucket_id": "gemini-argon-weekly", "usage_percent": 2.3},
                         {"display_name": "ARGON Weekly Limit", "usage_percent": 2.3},
+                        {"window": "Argon_weekly", "usage_percent": 2.3},
                     ],
                 },
             ],
@@ -277,7 +283,10 @@ class GeminiPoolFallbackTests(unittest.TestCase):
         self.assertEqual(bucket["reset_at"], "2026-10-22T12:01:06Z")
 
     def test_worst_bucket_returns_none_without_gemini_data(self) -> None:
-        models = {"claude-opus": {"quotaInfo": {"remainingFraction": 1}}}
+        models = {
+            "claude-opus": {"quotaInfo": {"remainingFraction": 1}},
+            "gemini_4_ARGON": {"quotaInfo": {"remainingFraction": 0.1}},
+        }
         self.assertIsNone(_worst_gemini_bucket(models))
         self.assertIsNone(_worst_gemini_bucket({}))
 

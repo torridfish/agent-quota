@@ -773,8 +773,12 @@ def _normalize_plan_id(tier_id: str) -> str:
 # ==================== Normalization ====================
 
 
+# Group names and bucket IDs use spaces, hyphens, or underscores as separators.
+_ARGON_TOKEN = re.compile(r"(?<![a-z0-9])argon(?![a-z0-9])", re.IGNORECASE | re.ASCII)
+
+
 def _is_argon_quota(*identifiers: str) -> bool:
-    return any("argon" in identifier.lower() for identifier in identifiers)
+    return any(_ARGON_TOKEN.search(identifier) for identifier in identifiers)
 
 
 def _short_group_name(display_name: str) -> str:
@@ -824,7 +828,8 @@ def _parse_summary(payload: dict) -> list[dict]:
                     continue
                 bucket_id = str(raw_bucket.get("bucketId") or "")
                 display_name = str(raw_bucket.get("displayName") or "")
-                if _is_argon_quota(bucket_id, display_name):
+                window = str(raw_bucket.get("window") or "")
+                if _is_argon_quota(bucket_id, display_name, window):
                     continue
                 fraction = raw_bucket.get("remainingFraction")
                 if fraction is None:
@@ -837,7 +842,7 @@ def _parse_summary(payload: dict) -> list[dict]:
                     {
                         "bucket_id": bucket_id,
                         "display_name": display_name,
-                        "window": str(raw_bucket.get("window") or ""),
+                        "window": window,
                         "reset_at": str(raw_bucket.get("resetTime") or ""),
                         "usage_percent": round((1.0 - remaining) * 100.0, 2),
                     }
@@ -853,8 +858,8 @@ _WINDOW_ORDER = {"5h": 0, "7d": 1}
 def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
     """Return supported windows as ``(label, window)`` rows for renderers.
 
-    The group name distinguishes quota pools. The first rows are
-    ``Gemini 5h``, ``C/C 5h``, ``Gemini 7d``, and ``C/C 7d`` when available.
+    Sort 5h windows before 7d windows. Within each window, put Gemini
+    first, C/C second, and any other pools after them.
     """
     groups = usage.get("groups") if isinstance(usage, dict) else None
     if not isinstance(groups, list):
@@ -869,11 +874,16 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
             continue
         prefix = _short_group_name(name)
         group_rank = _GROUP_ORDER.get(prefix, len(_GROUP_ORDER))
-        for bucket_idx, bucket in enumerate(group.get("buckets") or []):
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        for bucket_idx, bucket in enumerate(buckets):
             if not isinstance(bucket, dict) or "usage_percent" not in bucket:
                 continue
             if _is_argon_quota(
-                str(bucket.get("bucket_id") or ""), str(bucket.get("display_name") or "")
+                str(bucket.get("bucket_id") or ""),
+                str(bucket.get("display_name") or ""),
+                str(bucket.get("window") or ""),
             ):
                 continue
             win = _window_label(bucket)
