@@ -9,6 +9,8 @@
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_LAYOUT_COLUMNS = 3;
 export const MAX_LAYOUT_COLUMNS = 5;
+// Only the settings previews use this value in their metric map.
+export const PREVIEW_METRICS_UNAVAILABLE = Symbol('preview metrics unavailable');
 // The one row bound.  Saved coordinates come from dconf, which a user can
 // hand-edit, so the packer never trusts a row past it (a huge row would make
 // it allocate that many grid rows and freeze the Shell).  It is also the
@@ -337,12 +339,16 @@ export function normalizeMetricOrder(order, available = []) {
  */
 export function providerGridSpan(provider, availableMetrics = null, columns = DEFAULT_LAYOUT_COLUMNS) {
     const gridColumns = normalizeLayoutColumns(columns);
-    const detected = availableMetrics !== null && availableMetrics !== undefined;
+    const detected = Array.isArray(availableMetrics);
     const order = detected && !availableMetrics.length
         ? []
-        : normalizeMetricOrder(provider?.order, availableMetrics ?? []);
+        : normalizeMetricOrder(provider?.order, detected ? availableMetrics : []);
     const count = order.length;
     const requested = normalizeLayoutColumns(provider?.gaugeColumns, gridColumns);
+    if (!count && availableMetrics === PREVIEW_METRICS_UNAVAILABLE) {
+        // Reserve a row for the placeholder and room for the provider title.
+        return {order, gaugeColumns: requested, gaugeRows: 1, w: Math.min(2, gridColumns), h: 2};
+    }
     const gaugeColumns = count
         ? Math.min(requested, gridColumns, count)
         : 1;
@@ -484,11 +490,7 @@ export function defaultLayout(providerIds = [], metricsByProvider = new Map(), o
     for (const id of providerIds ?? []) {
         if (typeof id !== 'string' || !id)
             continue;
-        providers.push({
-            id,
-            gaugeColumns,
-            order: metricsByProvider.has(id) ? (metricsByProvider.get(id) ?? []) : [],
-        });
+        providers.push({id, gaugeColumns});
     }
     return packLayout({version: LAYOUT_VERSION, columns, providers}, metricsByProvider, options);
 }
@@ -585,13 +587,10 @@ function resolveParsedLayout(parsed, providerIds, metricsByProvider, options) {
 
     const providers = ordered.map(id => {
         const entry = byId.get(id) ?? {};
-        const available = metricsByProvider.get(id) ?? [];
         const provider = {
             id,
             gaugeColumns: normalizeLayoutColumns(entry.gaugeColumns ?? gaugeDefault, columns),
-            order: metricsByProvider.has(id) && !available.length
-                ? []
-                : normalizeMetricOrder(entry.order, available),
+            order: entry.order,
         };
         const col = clampGridCoordinate(entry.col, columns - 1);
         const row = clampGridCoordinate(entry.row, MAX_LAYOUT_ROW);
@@ -692,6 +691,15 @@ export function layoutGrid(layout, metricsByProvider = new Map(), options = {}) 
                 height: Math.max(1, snap((rowHeights[gaugeRow] ?? cellHeight) - 2 * padding)),
             };
         });
+        const hasPlaceholder = provider.gaugeRows > 0 && !gauges.length;
+        // Leave more room for the provider title on a narrow placeholder card.
+        const horizontalPadding = hasPlaceholder ? Math.min(padding, 6) : padding;
+        const placeholder = hasPlaceholder ? {
+            x: snap(contentX + horizontalPadding),
+            y: snap((rowOffsets[provider.row + 1] ?? 0) + cardGap / 2 + padding),
+            width: Math.max(1, snap(cardWidth - 2 * horizontalPadding)),
+            height: Math.max(1, snap(rowHeights[provider.row + 1] - 2 * padding)),
+        } : null;
         return {
             ...provider,
             x,
@@ -705,12 +713,13 @@ export function layoutGrid(layout, metricsByProvider = new Map(), options = {}) 
                 height: cardHeight,
             },
             header: {
-                x: snap(contentX + padding),
+                x: snap(contentX + horizontalPadding),
                 y: snap(y + cardGap / 2 + padding),
-                width: Math.max(1, snap(cardWidth - 2 * padding)),
+                width: Math.max(1, snap(cardWidth - 2 * horizontalPadding)),
                 height: Math.max(1, snap((rowHeights[provider.row] ?? headerHeight) - 2 * padding)),
             },
             gauges,
+            placeholder,
         };
     });
 
@@ -756,7 +765,6 @@ export function placeProvider(layout, id, col, row, metricsByProvider = new Map(
         : {
             id,
             gaugeColumns: normalizeLayoutColumns(options.gaugeColumns ?? columns, columns),
-            order: metricsByProvider.get(id) ?? [],
         };
     providers.unshift({...entry, col: Math.max(0, Math.trunc(col)), row: Math.max(0, Math.trunc(row))});
     return packLayout({...layout, columns, providers}, metricsByProvider, {...options, columns});
