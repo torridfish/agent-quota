@@ -55,6 +55,8 @@ export function parseMetricOptions(options = []) {
             continue;
         const key = text.slice(0, separator);
         const label = text.slice(separator + 1);
+        if (isRetiredMetricLabel(key, label))
+            continue;
         if (!grouped.has(key))
             grouped.set(key, []);
         const labels = grouped.get(key);
@@ -69,6 +71,7 @@ export function filterVisibleMetrics(statuses, hidden = []) {
     return (statuses ?? []).map(status => ({
         ...status,
         metrics: (status.metrics ?? []).filter(metric =>
+            !isRetiredMetricLabel(status.key, metric.label) &&
             !hiddenSet.has(`${status.key}:${metric.label}`)),
     }));
 }
@@ -339,7 +342,8 @@ export function meterFillColor(state, isRemaining = true, muted = false, insuffi
  *
  * LEGACY_LABEL_ALIASES: exact old label -> current label, per provider key.
  * LEGACY_LABEL_PATTERNS: for labels built from dynamic text such as a model
- * name; each rule is [RegExp, replacement] applied with String.replace.
+ * name. Each rule is [RegExp, replacement] applied with String.replace.
+ * isRetiredMetricLabel identifies labels to remove from saved settings.
  */
 export const LEGACY_LABEL_ALIASES = {
     gemini: {
@@ -359,6 +363,12 @@ export const LEGACY_LABEL_PATTERNS = {
     // the bare window's own dedup label, not a model name, and stays as is.
     claude: [[/^7d (?!\d+$)(.+)$/, '$1 7d']],
 };
+
+/** Whether a previously displayed label belongs to a retired Gemini quota. */
+export function isRetiredMetricLabel(provider, label) {
+    return provider === 'gemini' && typeof label === 'string' &&
+        /(^|[^a-z0-9])argon($|[^a-z0-9])/i.test(label);
+}
 
 /** Current spelling of a (possibly legacy) gauge label for a provider. */
 export function migrateMetricLabel(provider, label) {
@@ -381,9 +391,11 @@ export function migrateMetricEntries(entries) {
     for (const entry of entries ?? []) {
         const text = String(entry);
         const separator = text.indexOf(':');
-        const migrated = separator > 0
-            ? `${text.slice(0, separator)}:${migrateMetricLabel(text.slice(0, separator), text.slice(separator + 1))}`
-            : text;
+        const provider = text.slice(0, separator);
+        const label = text.slice(separator + 1);
+        if (separator > 0 && isRetiredMetricLabel(provider, label))
+            continue;
+        const migrated = separator > 0 ? `${provider}:${migrateMetricLabel(provider, label)}` : text;
         if (!seen.has(migrated)) {
             seen.add(migrated);
             result.push(migrated);
@@ -395,8 +407,8 @@ export function migrateMetricEntries(entries) {
 /**
  * Build an idempotent, re-entrancy-safe label migrator for a GSettings-like
  * object (`get_strv`/`set_strv`/`get_string`/`set_string`).  The returned
- * function rewrites the given keys to the current label spelling and returns
- * how many keys it wrote.  Writing a key emits `changed`, so a handler that
+ * function updates renamed labels, removes retired labels, and returns how
+ * many keys it wrote.  Writing a key emits `changed`, so a handler that
  * calls it from `changed::hidden-metrics` would otherwise re-enter itself:
  * calls made while a migration is running are ignored, and a second call on
  * up-to-date values writes nothing, so late echoes of our own write end there.
@@ -454,7 +466,9 @@ export function migrateLayoutJson(raw) {
     for (const entry of parsed.providers) {
         if (!entry || typeof entry.id !== 'string' || !Array.isArray(entry.order))
             continue;
-        const order = [...new Set(entry.order.map(label => migrateMetricLabel(entry.id, label)))];
+        const order = [...new Set(entry.order
+            .filter(label => !isRetiredMetricLabel(entry.id, label))
+            .map(label => migrateMetricLabel(entry.id, label)))];
         if (order.length !== entry.order.length || order.some((label, index) => label !== entry.order[index])) {
             entry.order = order;
             changed = true;
@@ -485,7 +499,7 @@ export function mergeMetricOptions(current, statuses, knownKeys = null) {
         if (status.state !== 'ok')
             continue;
         for (const metric of status.metrics ?? []) {
-            if (!metric.label)
+            if (!metric.label || isRetiredMetricLabel(status.key, metric.label))
                 continue;
             if (!fresh.has(status.key))
                 fresh.set(status.key, []);

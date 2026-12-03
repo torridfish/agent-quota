@@ -37,6 +37,7 @@ import {
     GAUGE_END_ANGLE,
     GAUGE_START_ANGLE,
     isPercentageMetric,
+    isRetiredMetricLabel,
     meterFillColor,
     mergeMetricOptions,
     mergeWorkspaceOptions,
@@ -531,7 +532,8 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                     ?? [];
                 metricsByProvider.set(
                     id,
-                    saved.filter(label => !hiddenMetrics.has(`${status.key}:${label}`)),
+                    saved.filter(label => !isRetiredMetricLabel(status.key, label) &&
+                        !hiddenMetrics.has(`${status.key}:${label}`)),
                 );
             }
         });
@@ -1097,10 +1099,8 @@ export default class AgentQuotaExtension extends Extension {
             error => log(`agent-quota: label migration failed: ${error}`),
         );
         this._migrateLegacyMetricLabels();
-        // The settings server pushes hidden-metrics from config.toml, whose
-        // copy can still use old label spellings.  Migrating writes the key
-        // again; the migrator ignores re-entrant calls and is a no-op once the
-        // value is current, so this cannot loop.
+        // The settings server can restore old hidden labels from config.toml.
+        // The migrator ignores its own writes and skips current values.
         this._hiddenMetricsSignal = this._settings.connect('changed::hidden-metrics', () => {
             this._migrateLegacyMetricLabels(['hidden-metrics']);
         });
@@ -1113,9 +1113,8 @@ export default class AgentQuotaExtension extends Extension {
     }
 
     /**
-     * Gauge labels were renamed (old and new spellings live in meter-layout.js).  Settings
-     * key on raw labels, so rewrite the saved values once to the new spelling
-     * (see LEGACY_LABEL_ALIASES in meter-layout.js).  No-op when up to date.
+     * Update renamed gauge labels and remove retired labels from saved settings.
+     * See the migration rules in meter-layout.js.
      */
     _migrateLegacyMetricLabels(keys) {
         this._labelMigrator?.(keys);
