@@ -50,8 +50,11 @@ export function gaugeHoverText(metric, mode) {
     const pct = metric?.pct;
     if (mode !== 'hidden' || !Number.isFinite(pct))
         return '';
-    // Keep fractional usage and discard noise from floating-point subtraction.
-    const percent = Number(pct.toFixed(9));
+    // Most quota percentages come from 100 - used. Ignore subtraction noise
+    // near a decimal, while preserving values between 0 and 100 at the ends.
+    const rounded = Number(pct.toFixed(12));
+    const percent = rounded !== 0 && rounded !== 100 && Math.abs(pct - rounded) <= 100 * Number.EPSILON
+        ? rounded : pct;
     const usage = `${percent}% ${metric.is_remaining ? 'remaining' : 'used'}`;
     const amount = String(metric.value ?? '').trim();
     return amount && !/^-?\d+(?:\.\d+)?\s*%$/.test(amount) ? `${amount} (${usage})` : usage;

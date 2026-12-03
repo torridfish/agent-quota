@@ -462,16 +462,9 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         titleRow.width = width;
         // The whole header remains a tooltip target, including in icon-only mode.
         const failure = providerFailureMessage(status);
-        if (failure) {
-            titleRow.reactive = true;
-            titleRow.track_hover = true;
-            titleRow.connect('notify::hover', () => {
-                if (titleRow.hover)
-                    this._showErrorTooltip(titleRow, failure);
-                else
-                    this._hideTooltip(titleRow);
-            });
-        }
+        if (failure)
+            this._trackTooltip(titleRow, failure, true);
+        return titleRow;
     }
 
     _widgetCellHeight(statuses, spacing, radius) {
@@ -754,11 +747,19 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         label.destroy();
     }
 
-    _showErrorTooltip(anchor, message) {
-        this._showTooltip(anchor, String(message).trim() || 'Unknown provider error', true);
+    _trackTooltip(anchor, text, error = false) {
+        anchor.reactive = true;
+        anchor.track_hover = true;
+        anchor.connect('notify::hover', () => {
+            if (anchor.hover)
+                this._showTooltip(anchor, text, error);
+            else
+                this._hideTooltip(anchor);
+        });
+        anchor.connect('destroy', () => this._hideTooltip(anchor));
     }
 
-    _showTooltip(anchor, text, error = false) {
+    _showTooltip(anchor, text, error) {
         if (this._destroyed || !this.menu.isOpen)
             return;
         this._hideTooltip();
@@ -768,22 +769,28 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             reactive: false,
         });
         label.clutter_text.line_wrap = true;
+        label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
         global.stage.add_child(label);
         this._tooltip = {anchor, label};
 
         const monitor = Main.layoutManager.findMonitorForActor(anchor) ?? global.stage;
+        const minX = Math.max(0, monitor.x) + 4;
+        const minY = Math.max(0, monitor.y) + 4;
+        const right = Math.min(global.stage.width, monitor.x + monitor.width) - 4;
+        const bottom = Math.min(global.stage.height, monitor.y + monitor.height) - 4;
+        const [, naturalWidth] = label.get_preferred_width(-1);
+        const labelWidth = Math.min(Math.ceil(naturalWidth), right - minX);
+        label.set_width(labelWidth);
+        const [, naturalHeight] = label.get_preferred_height(labelWidth);
+        const labelHeight = Math.ceil(naturalHeight);
         const [x, y] = anchor.get_transformed_position();
         const [width, height] = anchor.get_transformed_size();
-        const [, , labelWidth, labelHeight] = label.get_preferred_size();
         const left = error ? x : x + (width - labelWidth) / 2;
-        const top = y - labelHeight - 6;
-        const minX = monitor.x + 4;
-        const maxX = monitor.x + monitor.width - labelWidth - 4;
-        const minY = monitor.y + 4;
-        const maxY = monitor.y + monitor.height - labelHeight - 4;
+        const above = y - labelHeight - 6;
+        const top = above >= minY ? above : y + height + 6;
         label.set_position(
-            Math.round(Math.max(minX, Math.min(left, maxX))),
-            Math.round(Math.max(minY, Math.min(top >= minY ? top : y + height + 6, maxY))),
+            Math.max(minX, Math.min(Math.round(left), right - labelWidth)),
+            Math.max(minY, Math.min(Math.round(top), bottom - labelHeight)),
         );
     }
 
@@ -948,16 +955,8 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         cell.style = `spacing: ${spacing}px;`;
         const ring = this._circleMeter(metric.pct, metric.is_remaining, metric.muted, circleRadius, metric.insufficient, gaugePercentMode, failed, metric.state);
         const hoverText = failed ? '' : gaugeHoverText(metric, gaugePercentMode);
-        if (hoverText) {
-            ring.reactive = true;
-            ring.track_hover = true;
-            ring.connect('notify::hover', () => {
-                if (ring.hover)
-                    this._showTooltip(ring, hoverText);
-                else
-                    this._hideTooltip(ring);
-            });
-        }
+        if (hoverText)
+            this._trackTooltip(ring, hoverText);
         if (below)
             ring.x_align = Clutter.ActorAlign.CENTER;
         cell.add_child(ring);
