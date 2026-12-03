@@ -18,7 +18,7 @@ import {
     shouldShowReset,
     shouldShowResetGlobal,
 } from './reset-display.js';
-import {providerFailureMessage, providerPlan, providerUser} from './provider-header.js';
+import {providerFailureMessage, providerHeaderLabels} from './provider-header.js';
 import {
     assignLayoutIds,
     expandFailedWorkspaceStatuses,
@@ -372,14 +372,13 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             return;
         }
 
-        const showUserInfo = this._settings.get_boolean('show-user-info');
-        const showOrgName = this._settings.get_boolean('show-org-name');
         // Failed providers keep their card shape with grey placeholder
         // gauges, so one broken fetch never reflows the whole popup.
         try {
             this._renderWidgetPopup(statuses, {
-                showUserInfo,
-                showOrgName,
+                showCardTitle: this._settings.get_boolean('show-card-title'),
+                showUserInfo: this._settings.get_boolean('show-user-info'),
+                showOrgName: this._settings.get_boolean('show-org-name'),
                 spacing: this._settings.get_int('circle-metric-spacing'),
                 circleRadius: this._settings.get_int('circle-radius'),
                 gaugePercentMode: normalizeGaugePercentMode(this._settings.get_string('gauge-percent')),
@@ -393,29 +392,27 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         }
     }
 
-    _providerHeader(status, showUserInfo, showOrgName) {
+    _providerHeader(status, options) {
         const titleRow = new St.BoxLayout({x_expand: true});
         const providerIcon = this._providerIcon(status.key);
         if (providerIcon)
             titleRow.add_child(providerIcon);
-        // The icon already identifies the provider, so the plan takes the
-        // provider name's bold slot and the name is no longer shown.
-        const providerLabel = new St.Label({
-            text: providerPlan(status, showOrgName),
-            style_class: status.state === 'ok' ? 'agent-quota-provider' : 'agent-quota-error',
-            x_expand: true,
-            y_expand: true,
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        providerLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
-        providerLabel.clutter_text.single_line_mode = true;
-        titleRow.add_child(providerLabel);
-        // Presentation only: the user stays on the right and is dropped
-        // entirely when the switch is off.
-        const userText = providerUser(status, showUserInfo);
-        if (userText) {
+        const {title, user} = providerHeaderLabels(status, options);
+        if (title) {
+            const providerLabel = new St.Label({
+                text: title,
+                style_class: status.state === 'ok' ? 'agent-quota-provider' : 'agent-quota-error',
+                x_expand: true,
+                y_expand: true,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            providerLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+            providerLabel.clutter_text.single_line_mode = true;
+            titleRow.add_child(providerLabel);
+        }
+        if (user) {
             const sourceLabel = new St.Label({
-                text: userText,
+                text: user,
                 style_class: 'agent-quota-source',
                 y_expand: true,
                 y_align: Clutter.ActorAlign.CENTER,
@@ -424,10 +421,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             sourceLabel.clutter_text.single_line_mode = true;
             titleRow.add_child(sourceLabel);
         }
-        // Widget layout: the failure reason appears in a hover tooltip over
-        // the whole header row (name and user label alike), so the card shape
-        // never changes and the long message stays reachable even when the
-        // user label is shown.
+        // The whole header remains a tooltip target, including in icon-only mode.
         const failure = providerFailureMessage(status);
         if (failure) {
             titleRow.reactive = true;
@@ -486,8 +480,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     }
 
     _renderWidgetPopup(shownStatuses, options) {
-        const {showUserInfo, showOrgName, spacing, circleRadius,
-            gaugePercentMode} = options;
+        const {spacing, circleRadius, gaugePercentMode} = options;
         // A failed Codex fetch has no workspace id.  Expand it into one
         // placeholder per remembered (and selected) workspace that did not
         // respond, so every card keeps its saved id, position and shape.
@@ -603,7 +596,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             });
             container.add_child(card);
 
-            const header = this._providerHeader(status, showUserInfo, showOrgName);
+            const header = this._providerHeader(status, options);
             header.x = provider.header.x;
             header.y = provider.header.y;
             header.width = provider.header.width;
