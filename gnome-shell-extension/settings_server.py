@@ -83,8 +83,9 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # Bumped whenever the HTTP API changes in a way the bundled page depends on, so
 # that prefs.js (which reads this very line from the installed file) restarts a
 # server that outlived a reinstall.  Bumped for the [display] threshold keys in
-# state()'s settings and the topbarMetricOptions list the Appearance page uses.
-SERVER_VERSION = 5
+# state()'s settings, the topbarMetricOptions list the Appearance page uses, and
+# the shared /reset-display.js preview asset.
+SERVER_VERSION = 6
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
