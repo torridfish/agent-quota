@@ -1,7 +1,6 @@
 import {
     defaultLayout,
     insertGauge,
-    layoutGrid,
     layoutReadingOrder,
     moveGauge,
     normalizeLayoutColumns,
@@ -13,7 +12,7 @@ import {
 } from '../layout-model.js';
 import {normalizeProviderOrder} from '../meter-layout.js';
 import {createEditHistory} from './edit-history.js';
-import {drawGauge, gridOptions, unavailableGauge} from './gauge-preview.js';
+import {gaugeColours, previewGrid, previewHeader, sampleGaugeContent, unavailableGauge} from './gauge-preview.js';
 import {
     adaptSavedLayout,
     addProviderEntry,
@@ -41,7 +40,6 @@ import {
     uiIcon,
 } from './ui.js';
 
-const SAMPLE_PERCENT = 72;
 // Module level, so it survives re-renders; edit-history.js drops it as soon as
 // the settings it covers change outside the editor, and a server reload
 // (hydrate) starts it over.
@@ -143,7 +141,7 @@ function isInsideRect(clientX, clientY, rect, margin = 0) {
         && clientY <= rect.bottom + margin;
 }
 
-function makeGauge(provider, gauge, options, handlers) {
+function makeGauge(provider, gauge, content, handlers) {
     const element = h('div', {
         class: 'layout-gauge',
         dataset: {provider: provider.id, label: gauge.label},
@@ -155,8 +153,6 @@ function makeGauge(provider, gauge, options, handlers) {
     element.style.width = `${gauge.width}px`;
     element.style.height = `${gauge.height}px`;
 
-    const canvas = h('canvas');
-    drawGauge(canvas, options, state.settings, SAMPLE_PERCENT);
     const hideBtn = h('button', {
         class: 'gauge-hide-btn',
         type: 'button',
@@ -167,23 +163,7 @@ function makeGauge(provider, gauge, options, handlers) {
         },
     }, uiIcon('close'));
 
-    element.append(
-        hideBtn,
-        canvas,
-        h('div', {
-            class: 'layout-gauge-label',
-            style: `font-size:${options.labelFont}px;margin-top:${options.metricSpacing}px;`,
-            'data-font-size': String(options.labelFont),
-            text: gauge.label,
-            title: gauge.label,
-        }),
-        h('div', {
-            class: 'layout-gauge-reset',
-            style: `font-size:${options.resetFont}px;`,
-            'data-font-size': String(options.resetFont),
-            text: '2h',
-        }),
-    );
+    element.append(hideBtn, ...content.filter(Boolean));
     element.addEventListener('pointerdown', event => {
         if (event.button !== 0 || event.target.closest('button'))
             return;
@@ -192,21 +172,19 @@ function makeGauge(provider, gauge, options, handlers) {
     return element;
 }
 
-/**
- * Build the card header and mount it on `card`.  A placeholder card keeps the
- * remove button on the card itself, so the compact header stays a centred
- * title with no clipped controls.
- */
+// Compact headers keep the remove button outside the title row.
 function providerHeader(provider, gridProvider, card, onRemove) {
     const header = h('div', {
         class: 'layout-header',
         title: 'Drag to move this card on the grid',
     });
-    header.classList.toggle('preview-header-compact', Boolean(gridProvider.placeholder) && gridProvider.w === 1);
-    header.style.left = `${gridProvider.header.x - gridProvider.card.x}px`;
-    header.style.top = `${gridProvider.header.y - gridProvider.card.y}px`;
-    header.style.width = `${gridProvider.header.width}px`;
-    header.style.height = `${gridProvider.header.height}px`;
+    const compact = gridProvider.w === 1;
+    header.classList.toggle('preview-header-compact', compact);
+    const {x, y, width, height} = previewHeader(gridProvider);
+    header.style.left = `${x - gridProvider.card.x}px`;
+    header.style.top = `${y - gridProvider.card.y}px`;
+    header.style.width = `${width}px`;
+    header.style.height = `${height}px`;
     header.append(icon(provider.providerId));
     const text = h('div', {class: 'layout-header-copy'});
     text.append(h('div', {class: 'layout-provider-title', text: provider.title, title: provider.title}));
@@ -221,7 +199,7 @@ function providerHeader(provider, gridProvider, card, onRemove) {
         },
     }, uiIcon('close'));
     card.append(header);
-    if (gridProvider.placeholder)
+    if (gridProvider.placeholder || compact)
         card.append(remove);
     else
         header.append(remove);
@@ -293,17 +271,8 @@ export function renderLayout(container) {
     const layout = fitLayoutToColumns(state.layout, metrics, maxColumns);
     const info = id => cardInfo(id, data);
 
-    const options = gridOptions(settings);
-    const grid = layoutGrid(layout, metrics, {
-        cellWidth: options.cellWidth,
-        columnGap: options.gaugeSpacing,
-        rowGap: options.gaugeSpacing,
-        headerHeight: options.headerHeight,
-        cellHeight: options.cellHeight,
-        padding: options.padding,
-        cardGap: options.cardGap,
-    });
-
+    const {grid, geometry: options, samples} = previewGrid(layout, metrics, settings);
+    const colours = gaugeColours();
 
     const commit = (nextLayout, extraSettings = {}) => {
         const before = snapshot();
@@ -791,7 +760,9 @@ export function renderLayout(container) {
             card.append(unavailableGauge(gridProvider.placeholder, options, settings, gridProvider.card));
 
         for (const gauge of gridProvider.gauges) {
-            card.append(makeGauge(gridProvider, gauge, options, {
+            const metric = samples.get(gridProvider.id).get(gauge.label);
+            const content = sampleGaugeContent(metric, options, settings, colours);
+            card.append(makeGauge(gridProvider, gauge, content, {
                 startGaugeDrag,
                 hideGauge,
             }));
