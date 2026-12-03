@@ -53,6 +53,17 @@ class ProviderConstraintTests(unittest.TestCase):
             [False, True, False, False, False, False],
         )
 
+    def test_default_weekly_metric_leaves_named_groups_unmuted(self) -> None:
+        default_weekly = Metric("7d", "0%", 0, is_blocking_period=True)
+        default_short = Metric("5h", "80%", 80)
+        named_short = Metric("5h", "80%", 80, constraint_group="separate")
+
+        _apply_provider_constraints([default_weekly, default_short, named_short])
+
+        self.assertFalse(default_weekly.muted)
+        self.assertTrue(default_short.muted)
+        self.assertFalse(named_short.muted)
+
     def test_available_weekly_metric_does_not_mute_short_window(self) -> None:
         short = Metric("5h", "80%", 80, is_remaining=True)
         weekly = Metric(
