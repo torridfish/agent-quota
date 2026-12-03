@@ -325,7 +325,8 @@ def _adapt_gemini(raw: dict) -> list[Metric]:
                 pct,
                 _pad_reset(format_eta(reset_at)) if reset_at else "—",
                 is_remaining=True,
-                is_blocking_period=window.get("window") == "weekly",
+                is_blocking_period=window["is_blocking_period"],
+                constraint_group=window["constraint_group"],
             )
         )
     return metrics

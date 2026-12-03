@@ -859,7 +859,8 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
     """Return supported windows as ``(label, window)`` rows for renderers.
 
     Sort 5h windows before 7d windows. Within each window, put Gemini
-    first, C/C second, and any other pools after them.
+    first, C/C second, and any other pools after them. Each window
+    includes its source group index and whether it blocks that group.
     """
     groups = usage.get("groups") if isinstance(usage, dict) else None
     if not isinstance(groups, list):
@@ -892,7 +893,11 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
                 (
                     (win_rank, group_rank, group_idx, bucket_idx),
                     f"{prefix} {win}",
-                    bucket,
+                    {
+                        **bucket,
+                        "constraint_group": group_idx,
+                        "is_blocking_period": win == "7d",
+                    },
                 )
             )
     sortable.sort(key=lambda item: item[0])

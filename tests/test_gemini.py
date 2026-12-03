@@ -11,7 +11,9 @@ from agent_quota import (
     _build_providers,
     _classify,
     _plan_gemini,
+    _status_json,
     _user_gemini,
+    fetch_one,
 )
 from providers import antigravity
 from providers.antigravity import (
@@ -233,6 +235,51 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual([m.is_blocking_period for m in metrics], [False, True, True])
         # resetTime carries a trailing Z; format_eta handles the ISO form.
         self.assertNotEqual(metrics[0].reset, "—")
+
+    def test_fetch_and_json_mute_only_pools_with_exhausted_weekly_windows(self) -> None:
+        provider = _build_providers()["gemini"]
+        for gemini_exhausted, cc_exhausted in (
+            (False, False),
+            (False, True),
+            (True, False),
+            (True, True),
+        ):
+            with self.subTest(gemini=gemini_exhausted, cc=cc_exhausted):
+                # The source groups are in a different order from the gauges.
+                # The weekly bucket IDs identify the week for both groups.
+                groups = [
+                    {
+                        "displayName": name,
+                        "buckets": [
+                            {"window": "5h", "remainingFraction": 0.85},
+                            {
+                                "bucketId": f"{bucket_prefix}-weekly",
+                                "remainingFraction": 0 if exhausted else 0.25,
+                            },
+                        ],
+                    }
+                    for name, bucket_prefix, exhausted in (
+                        ("Claude and GPT models", "3p", cc_exhausted),
+                        ("Gemini Models", "gemini", gemini_exhausted),
+                    )
+                ]
+                raw = {"groups": _parse_summary({"groups": groups})}
+                with mock.patch.object(provider, "fetch", return_value=raw):
+                    statuses = fetch_one("gemini", provider, None)
+
+                self.assertEqual(statuses[0].state, "ok")
+                metrics = _status_json(statuses)["statuses"][0]["metrics"]
+                self.assertEqual(
+                    {metric["label"]: metric["muted"] for metric in metrics},
+                    {
+                        "Gemini 5h": gemini_exhausted,
+                        "C/C 5h": cc_exhausted,
+                        "Gemini 7d": False,
+                        "C/C 7d": False,
+                    },
+                )
+                for metric in metrics:
+                    self.assertNotIn("constraint_group", metric)
 
     def test_empty_payload_yields_no_metrics(self) -> None:
         self.assertEqual(_adapt_gemini({}), [])
