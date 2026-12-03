@@ -1488,8 +1488,7 @@ test('remembered balance gauges keep their captions and render text without a re
     const cards = new Map(grid.providers.map(card => [card.id, card]));
     const oldDocument = globalThis.document;
     globalThis.document = {createElement: tagName => ({
-        tagName, get style() { return {}; }, set style(_value) {},
-        textContent: '', title: '', classList: {add() {}}, setAttribute() {},
+        tagName, style: '', textContent: '', title: '', setAttribute() {},
     })};
     t.after(() => { globalThis.document = oldDocument; });
     for (const [id, label] of Object.entries(labels)) {
@@ -1501,7 +1500,7 @@ test('remembered balance gauges keep their captions and render text without a re
         assert.equal(metric.pct, null, id);
         assert.equal(metric.resetText, '', id);
         const content = sampleGaugeContent(metric, geometry, state.settings);
-        assert.deepEqual(content.map(node => node?.tagName), ['div', 'div', undefined], id);
+        assert.deepEqual(content.map(node => node.tagName), ['div', 'div'], id);
         assert.deepEqual(content.slice(0, 2).map(node => node.textContent), [label, metric.value], id);
         const [gauge] = card.gauges;
         assert.ok(gauge.height >= textMetricCellHeight({...metric, width: gauge.width}), id);
@@ -1514,7 +1513,29 @@ test('remembered balance gauges keep their captions and render text without a re
     assert.deepEqual(cards.get('codex').gauges, []);
 });
 
-test('preview resets follow recognised windows and the popup full-gauge preference', async () => {
+test('preview resets recognise known window labels across providers', async () => {
+    const {previewGrid} = await import('../gnome-shell-extension/web-settings/gauge-preview.js');
+    const windows = {
+        claude: {'5h': '02h30m', '7d': '04d21h', 'Fable 7d': '04d21h', 'Fable 7d 2': '04d21h'},
+        'codex:workspace': {'Daily': '12h00m', 'Daily 2': '12h00m', '1h': '30m', '30m': '15m', '15s': '0′07″'},
+        gemini: {'Gemini 5h': '02h30m', 'C/C 7d': '04d21h', 'Gemini Daily': '12h00m'},
+        go: {'Monthly': '15d', 'Weekly': '04d21h', '30d': '15d'},
+        zai: {'5h': '02h30m', 'MCP': '15d', 'MCP 2': '15d', 'Tokens': ''},
+        copilot: {'Premium': '15d', 'Premium requests': '15d'},
+        other: {'Balance': '', 'Spent': '', 'Extra': '', 'Plan': '', 'Credit': '', 'Credits': ''},
+    };
+    for (const [id, captions] of Object.entries(windows)) {
+        const layout = {columns: 3, providers: [{id}]};
+        const metrics = new Map([[id, Object.keys(captions)]]);
+        const {samples} = previewGrid(layout, metrics, {'show-reset-when-full-global': true});
+        for (const [label, reset] of Object.entries(captions)) {
+            const metric = samples.get(id).get(label);
+            assert.equal(metric.resetText, reset || (metric.pct === 100 ? '-' : ''), `${id}:${label}`);
+        }
+    }
+});
+
+test('preview resets follow the popup global full-gauge preference', async () => {
     const {previewGrid, popupGeometry} = await import('../gnome-shell-extension/web-settings/gauge-preview.js');
     const metrics = new Map([
         ['quota', ['Monthly', 'Extra', '30d', '7d 2']],
@@ -1527,6 +1548,8 @@ test('preview resets follow recognised windows and the popup full-gauge preferen
     assert.deepEqual(resets(samples, 'quota'), ['15d', '', '', '04d21h']);
     assert.deepEqual(resets(samples, 'balance'), ['', '', '', '']);
     assert.deepEqual(resets(samples, 'copilot'), ['15d']);
+    const legacy = previewGrid(layout, metrics, {'show-reset-when-full-quota': true}).samples;
+    assert.deepEqual(resets(legacy, 'quota'), resets(samples, 'quota'));
     const full = previewGrid(layout, metrics, {'show-reset-when-full-global': true}).samples;
     assert.deepEqual(resets(full, 'quota'), ['15d', '', '15d', '04d21h']);
     assert.deepEqual(resets(full, 'balance'), ['-', '', '', '']);

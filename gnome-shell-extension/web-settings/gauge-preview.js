@@ -61,14 +61,35 @@ const TEXT_SAMPLES = new Map([
 ]);
 
 function sampleReset(provider, label) {
-    if (/\b\d+h(?: \d+)?$/i.test(label))
-        return '02h30m';
-    if (/\b30d(?: \d+)?$|^monthly$/i.test(label)
-        || (provider === 'copilot' && /^premium(?: requests)?$/i.test(label)))
+    // A deduplicated window may end in a counter after the duration or name.
+    const window = label.trim().toLowerCase().replace(/ \d+$/, '');
+    if (/\b(?:30d|monthly)$/.test(window)
+        || (provider === 'copilot' && /^premium(?: requests)?$/.test(window))
+        || (provider === 'zai' && window === 'mcp'))
         return '15d';
-    if (/\b\d+d(?: \d+)?$|^weekly$/i.test(label))
+    if (/\bweekly$/.test(window))
         return '04d21h';
-    return '—';
+    if (/\bdaily$/.test(window))
+        return '12h00m';
+
+    const duration = /\b([1-9]\d*)([dhms])$/.exec(window);
+    if (!duration)
+        return '—';
+    const [, amount, unit] = duration;
+    const count = Number(amount);
+    const pad = number => String(number).padStart(2, '0');
+    switch (unit) {
+    case 'd':
+        if (count >= 5)
+            return '04d21h';
+        return count === 1 ? '12h00m' : `${pad(Math.floor(count / 2))}d`;
+    case 'h':
+        return count >= 3 ? '02h30m' : count === 2 ? '01h00m' : '30m';
+    case 'm':
+        return count > 1 ? `${pad(Math.min(15, Math.floor(count / 2)))}m` : '0′30″';
+    default: // Seconds use the backend's sub-minute format.
+        return `0′${pad(Math.min(30, Math.max(1, Math.floor(count / 2))))}″`;
+    }
 }
 
 const SAMPLE_PERCENTS = [24, 8, 100, 64, 91, 45];
@@ -133,33 +154,26 @@ export function previewHeader({header, card, w}) {
 export function sampleGaugeContent(metric, geometry, settings, colours) {
     const {label, value, pct, resetText} = metric;
     const {labelFont, resetFont, metricSpacing} = geometry;
-    const labelNode = h('div', {
-        class: 'preview-gauge-label',
-        style: `font-size:${labelFont}px;`,
+    const ring = isPercentageMetric(metric) ? h('canvas') : null;
+    if (ring)
+        drawPopupGauge(ring, geometry, settings, pct, colours);
+    const caption = h('div', {
+        class: ring ? 'preview-gauge-label' : 'preview-gauge-label preview-gauge-wrap',
+        style: `font-size:${labelFont}px;margin-top:${ring ? metricSpacing : 0}px;`,
         text: label,
         title: label,
     });
-    let first, second;
-    if (isPercentageMetric(metric)) {
-        first = h('canvas');
-        drawPopupGauge(first, geometry, settings, pct, colours);
-        second = labelNode;
-    } else {
-        labelNode.classList.add('preview-gauge-wrap');
-        first = labelNode;
-        second = h('div', {
-            class: 'preview-gauge-value preview-gauge-wrap',
-            style: `font-size:${labelFont}px;`,
-            text: value,
-        });
-    }
-    second.style.marginTop = `${metricSpacing}px`;
+    const balance = ring ? null : h('div', {
+        class: 'preview-gauge-value preview-gauge-wrap',
+        style: `font-size:${labelFont}px;margin-top:${metricSpacing}px;`,
+        text: value,
+    });
     const reset = resetText ? h('div', {
         class: 'preview-gauge-reset',
         style: `font-size:${resetFont}px;`,
         text: resetText,
     }) : null;
-    return [first, second, reset];
+    return [ring, caption, balance, reset].filter(Boolean);
 }
 
 export function unavailableGauge(placeholder, geometry, settings, origin = {x: 0, y: 0}) {
