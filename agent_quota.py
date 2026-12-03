@@ -110,11 +110,6 @@ PROVIDER_META: dict[str, ProviderMeta] = {
         Path("~/.config/agent-quota/moonshot.conf").expanduser(),
         "Moonshot API key",
     ),
-    "colab": ProviderMeta(
-        "Colab",
-        "Google Colab compute-unit balance (colab-cli OAuth)",
-        "usage",
-    ),
 }
 
 
@@ -620,44 +615,6 @@ def _adapt_moonshot(raw: dict) -> list[Metric]:
     return [Metric(currency, value, None, "—")]
 
 
-# Colab's ccu-info endpoint reports a raw CU balance with no upper bound, so a
-# usage bar needs a full-scale reference. 200 CU is the Google AI plan allowance
-# the bar is drawn against; balances above it keep their real value and simply
-# pin the bar at 100%.
-COLAB_BAR_CAP_CU = 200.0
-COLAB_PLAN = "Google AI Plans"
-
-
-def _plan_colab(raw: dict) -> str:
-    # ccu-info carries no subscription/tier field, so the plan label is static.
-    return COLAB_PLAN
-
-
-def _adapt_colab(raw: dict) -> list[Metric]:
-    def number(field: str) -> float:
-        # Strict on purpose: a malformed cache entry must surface as an error
-        # row rather than a confident "0.00 CU remaining".
-        value = raw.get(field)
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            raise RuntimeError(f"non-numeric {field} ({value!r})")
-        return float(value)
-
-    balance = number("balance")
-    # Only the remaining CU balance is a meaningful normalized metric. Rate and
-    # active-machine counts are point-in-time facts, not quota, and the API
-    # exposes no reliable subscription reset, so the reset column stays "—".
-    pct = max(0.0, min(100.0, balance / COLAB_BAR_CAP_CU * 100.0))
-    return [
-        Metric(
-            "Balance",
-            f"{balance:.2f} CU remaining",
-            pct,
-            "—",
-            is_remaining=True,
-        )
-    ]
-
-
 def _fetch_openrouter(browsers):
     from providers.openrouter import get_openrouter_balance, load_openrouter_config
 
@@ -694,12 +651,6 @@ def _fetch_moonshot(browsers):
     return get_moonshot_balance(token, cfg.get("MOONSHOT_BASE_URL"))
 
 
-def _fetch_colab(browsers):
-    from providers.colab import get_colab_usage
-
-    return get_colab_usage(browsers)
-
-
 @dataclass
 class _Provider:
     name: str
@@ -722,7 +673,6 @@ def _build_providers() -> dict[str, _Provider]:
         "openrouter": _adapt_openrouter,
         "deepseek": _adapt_deepseek,
         "moonshot": _adapt_moonshot,
-        "colab": _adapt_colab,
     }
     plans = {
         "claude": _plan_claude,
@@ -735,7 +685,6 @@ def _build_providers() -> dict[str, _Provider]:
         "openrouter": None,
         "deepseek": None,
         "moonshot": None,
-        "colab": _plan_colab,
     }
     users = {
         "claude": _user_claude,
@@ -748,7 +697,6 @@ def _build_providers() -> dict[str, _Provider]:
         "openrouter": None,
         "deepseek": None,
         "moonshot": None,
-        "colab": None,
     }
     fetchers = {
         "claude": _fetch_claude,
@@ -761,7 +709,6 @@ def _build_providers() -> dict[str, _Provider]:
         "openrouter": _fetch_openrouter,
         "deepseek": _fetch_deepseek,
         "moonshot": _fetch_moonshot,
-        "colab": _fetch_colab,
     }
     return {
         key: _Provider(
@@ -1310,7 +1257,6 @@ def fetch_one(
                         "zen": "browser",
                         "openrouter": "api",
                         "deepseek": "api",
-                        "colab": "colab-cli oauth",
                     }.get(key, "")
                 )
             if prov.plan:
@@ -1869,7 +1815,7 @@ def main() -> int:
     parser.add_argument(
         "--only",
         metavar="LIST",
-        help="Comma-separated providers (overrides config). Known: claude,codex,copilot,zai,gemini,zen,go,openrouter,deepseek,moonshot,colab",
+        help=f"Comma-separated providers (overrides config). Known: {','.join(PROVIDER_META)}",
     )
     parser.add_argument(
         "--view",

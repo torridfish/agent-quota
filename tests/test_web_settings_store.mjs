@@ -74,6 +74,24 @@ function baseData(extra = {}) {
     };
 }
 
+test('the layout ignores removed providers in old selections, cards, and hidden metrics', () => {
+    hydrate(baseData({
+        providers: ['claude', 'removed-provider'],
+        'provider-order': ['removed-provider', 'claude'],
+        'popup-layout': JSON.stringify({
+            columns: 3,
+            providers: [
+                {id: 'removed-provider', order: ['Balance']},
+                {id: 'claude', order: ['7d', '5h']},
+            ],
+        }),
+        'metric-options': ['claude:5h', 'claude:7d', 'removed-provider:Balance'],
+        'hidden-metrics': ['removed-provider:Balance', 'claude:7d'],
+    }));
+    assert.deepEqual(enabledProviderIds(), ['claude']);
+    assert.deepEqual(state.layout.providers.map(card => [card.id, card.order]), [['claude', ['5h']]]);
+});
+
 test('saveSetting rolls back to the confirmed value even after the control pre-mutated', async () => {
     installServer({fail: () => true});
     hydrate(baseData());

@@ -14,13 +14,13 @@
   <sub><strong>CLI</strong> — scriptable terminal tables &nbsp;&nbsp;·&nbsp;&nbsp; <strong>GNOME popup</strong> — a shared gauge grid in the top panel</sub>
 </p>
 
-`agent-quota` keeps subscription windows, rate limits, credits, and prepaid balances visible for **Claude**, **OpenAI Codex**, **GitHub Copilot**, **Z.ai**, **Gemini (Antigravity)**, **OpenCode**, **OpenRouter**, **DeepSeek**, **Kimi (Moonshot AI)**, and **Google Colab**. It reuses the sessions and credentials you already have — browser cookies, OAuth, API keys, or local CLI files — and never stores passwords.
+`agent-quota` displays subscription windows, rate limits, credits, and prepaid balances. The supported providers are **Claude**, **OpenAI Codex**, **GitHub Copilot**, **Z.ai**, **Gemini (Antigravity)**, **OpenCode**, **OpenRouter**, **DeepSeek**, and **Kimi (Moonshot AI)**. It reuses browser cookies, OAuth tokens, API keys, and local CLI credentials. It never stores passwords.
 
 ## Why
 
 - **Plan around resets, not guesses.** See the remaining percentage, the reset countdown, and which window is actually blocking you.
 - **Two surfaces, one backend.** The terminal table and the GNOME popup use the same provider adapters, cache, and credential handling, so they never disagree.
-- **Credits are not rate limits.** Codex workspace credits, OpenCode Zen balances, OpenRouter credits, DeepSeek, Kimi, and Colab compute units are shown as balances instead of pretending to be rolling windows.
+- **Credit balances.** The CLI and popup show balances for Codex workspace credits, OpenCode Zen, OpenRouter, DeepSeek, and Kimi.
 - **Make the popup yours.** Arrange provider cards on a shared grid, reorder gauges, and tune spacing, padding, gauge size, and percentage display.
 - **Privacy-first.** Credentials stay in local config files or browser sessions. The GNOME settings page runs on localhost and writes API keys write-only.
 
@@ -106,7 +106,6 @@ Open **Settings** at the bottom of the popup, or run `gnome-extensions prefs age
 | **OpenRouter** | Management API key | Credit balance |
 | **DeepSeek** | API key | Prepaid credit balance |
 | **Kimi (Moonshot AI)** | API key | Available balance, including cash/voucher split |
-| **Google Colab** | `colab` CLI OAuth token | Remaining compute units (CU) against a 200 CU display cap |
 
 Pay-as-you-go balances are secondary to subscription windows, but remain first-class rows. Usage-based bars show the **remaining** allowance; colour shifts to yellow below 30% and red below 10%. When a provider-wide 7-day window is exhausted, its other percentage bars turn muted gray-green because they are no longer actionable. Rows without a percentage render as plain text. A zero Codex workspace credit balance keeps its percentage but renders neutral gray because the seat cannot spend it.
 
@@ -124,7 +123,6 @@ Pay-as-you-go balances are secondary to subscription windows, but remain first-c
 | OpenRouter | Put a management key in `~/.config/agent-quota/openrouter.conf`. |
 | DeepSeek | Put an API key in `~/.config/agent-quota/deepseek.conf`. |
 | Kimi | Put an API key in `~/.config/agent-quota/moonshot.conf`. |
-| Colab | Run `colab usage` (or any `colab` command) once; the token in `~/.config/colab-cli/token.json` is reused read-only. |
 
 Supported cookie sources: `chrome`, `chromium`, `brave`, `edge`, `firefox`, `helium`. The first one with a valid session wins. Override the order with `--browser <name>` (repeatable), or for one provider with `--provider-browser KEY=NAME` (repeatable), for example:
 
@@ -206,12 +204,6 @@ GEMINI_CLIENT_SECRET=your-oauth-client-secret
 
 The credentials are intentionally not shipped with `agent-quota`; publishing an installed-app client secret would be rejected by GitHub secret scanning. Both keys must be set together.
 
-### Google Colab
-
-Colab needs no agent-quota config file. It reuses the OAuth token written by [google-colab-cli](https://github.com/googlecolab/google-colab-cli) to `~/.config/colab-cli/token.json`. If you have never signed in, run any colab command once (for example `colab usage`) and complete Google's sign-in flow.
-
-The row reports one metric: remaining compute units from the same session endpoint as `colab usage` (`/tun/m/ccu-info`). It does not show runtime, active machine assignments, or estimated hours. The CU bar is scaled against a fixed 200 CU display cap for Google AI Plans; that cap is a display boundary, not a detected plan or proof of the grant's size. A balance above 200 CU keeps its real value in the row while the bar stays at 100%. Colab has no reliable reset date, so it is shown as unknown. The token is refreshed in memory and never written back, keeping `colab` as the owner of the token file.
-
 ### Codex workspaces and seats
 
 Standard-seat Codex reports its included 5-hour and 7-day windows. When workspace spend controls expose one, it also shows the monthly credit allowance used after included usage is exhausted. Legacy usage-based Codex seats have no included windows, so the workspace credit allowance replaces them. Both seat types use `Business (<workspace name>)` for the plan label.
@@ -258,7 +250,7 @@ If the widget layout ever throws while rendering, the popup shows a plain "Canno
 
 ## Caching
 
-Results are cached in `~/.cache/agent-quota/<provider>.json` with a 60-second TTL for most providers, including Colab and Kimi; Z.ai uses 120 seconds. Concurrent runs (for example `--watch` plus a one-shot) coordinate through `.updating` marker files. `gemini-token.json` is the exception: it stores a refreshed Antigravity access token rather than a provider result, and remains usable until the token itself expires.
+Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai. Concurrent runs coordinate through `.updating` marker files. `gemini-token.json` stores a refreshed Antigravity access token that remains usable until it expires.
 
 ## Privacy
 
@@ -291,7 +283,6 @@ uv run python -m providers.go
 uv run python -m providers.openrouter
 uv run python -m providers.deepseek
 uv run python -m providers.moonshot
-uv run python -m providers.colab
 ```
 
 ## Credits
