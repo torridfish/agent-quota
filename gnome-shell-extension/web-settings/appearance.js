@@ -14,7 +14,7 @@ import {
 } from './store.js';
 import {constrainThresholdEdit, normalizeThresholds} from '../meter-layout.js';
 import {MAX_LAYOUT_COLUMNS, normalizeLayoutColumns} from '../layout-model.js';
-import {gaugeColours, previewGrid, previewHeader, sampleGaugeContent, unavailableGauge} from './gauge-preview.js';
+import {gaugeColours, previewGrid, previewHeader, previewHeaderCompact, sampleGaugeContent, unavailableGauge} from './gauge-preview.js';
 import {
     h,
     icon,
@@ -158,13 +158,13 @@ function liveSampleCard() {
                 plan = title;
             else if (showOrg && (providerId === 'claude' || providerId === 'codex'))
                 plan = `${plan} (Acme)`;
-            const user = showUser && !provider.placeholder && SAMPLE_USERS.has(providerId)
+            const user = showUser && provider.w !== 1 && !provider.placeholder && SAMPLE_USERS.has(providerId)
                 ? 'you@example.com' : '';
             const header = h('div', {class: 'sample-header', title: [plan, user].filter(Boolean).join(' · ')},
                 icon(providerId),
                 h('span', {class: 'sample-plan', text: plan}),
                 user ? h('span', {class: 'sample-user', text: user}) : null);
-            header.classList.toggle('preview-header-compact', provider.w === 1);
+            header.classList.toggle('preview-header-compact', previewHeaderCompact(provider, SAMPLE_PLANS));
             const {x, y, width, height} = previewHeader(provider);
             header.style.cssText = `left:${x}px;top:${y}px;width:${width}px;height:${height}px;`;
             inner.append(header);
