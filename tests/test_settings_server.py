@@ -936,9 +936,26 @@ class ApplyCliConfigTests(unittest.TestCase):
             self.assertEqual(app.backend.values["providers"], ["codex"])
             self.assertEqual(app.backend.values["provider-order"], ["codex", "claude"])
 
-    def test_unknown_provider_ids_in_file_are_rejected_and_left_alone(self) -> None:
+    def test_removed_provider_references_in_file_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(
+                'enabled = ["claude", "removed-provider"]\n[gnome]\n'
+                'providers = ["removed-provider", "codex"]\n'
+                'provider-order = ["codex", "removed-provider", "claude"]\n'
+                'hidden-metrics = ["removed-provider:Balance", "codex:5h"]\n'
+                'show-reset-when-full-removed-provider = true\n'
+            )
+            app = self.app(path)
+            app._apply_cli_config()
+            self.assertEqual(app.backend.values["providers"], ["codex"])
+            self.assertEqual(app.backend.values["provider-order"], ["codex", "claude"])
+            self.assertEqual(app.backend.values["hidden-metrics"], ["codex:5h"])
+            self.assertNotIn("show-reset-when-full-removed-provider", path.read_text())
+
+    def test_invalid_provider_lists_in_file_are_rejected_and_left_alone(self) -> None:
         for key in ("providers", "provider-order"):
-            for bad in ('["bogus"]', '["claude", "../x"]', '["codex:ws-1"]', '[""]', '"claude"', "[1]"):
+            for bad in ('"claude"', "[1]"):
                 with self.subTest(key=key, bad=bad), tempfile.TemporaryDirectory() as temporary:
                     path = Path(temporary) / "config.toml"
                     path.write_text(f'enabled = ["claude"]\n[gnome]\n{key} = {bad}\n')
@@ -2233,6 +2250,24 @@ class ConfigErrorReportingTests(unittest.TestCase):
             self.assertIsNone(app.state()["configError"])
             self.assertFalse(path.exists())
 
+    def test_state_ignores_removed_providers_in_saved_lists(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["removed-provider", "claude"]\n')
+            app = self.app(path)
+            app.backend.values.update({
+                "providers": ["removed-provider", "claude"],
+                "provider-order": ["removed-provider"],
+                "hidden-metrics": ["removed-provider:Balance", "claude:7d"],
+                "metric-options": ["removed-provider:Balance", "claude:7d"],
+            })
+            state = app.state()
+            self.assertEqual(state["cliEnabled"], ["claude"])
+            self.assertEqual(state["settings"]["providers"], ["claude"])
+            self.assertEqual(state["settings"]["provider-order"], [])
+            self.assertEqual(state["settings"]["hidden-metrics"], ["claude:7d"])
+            self.assertEqual(state["metricOptions"], {"claude": ["7d"]})
+
     def test_state_parses_config_once_for_both_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "config.toml"
@@ -2879,8 +2914,8 @@ class LogRedactionTests(unittest.TestCase):
 
 
 class ServerVersionTests(unittest.TestCase):
-    def test_version_is_two_and_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 2)
+    def test_version_matches_what_prefs_js_parses(self) -> None:
+        self.assertEqual(server.SERVER_VERSION, 3)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)

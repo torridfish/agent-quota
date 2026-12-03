@@ -80,7 +80,7 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # Bumped whenever the HTTP API changes in a way the bundled page depends on, so
 # that prefs.js (which reads this very line from the installed file) restarts a
 # server that outlived a reinstall.
-SERVER_VERSION = 2
+SERVER_VERSION = 3
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -482,10 +482,14 @@ def _is_layout_id(identifier: object, provider_ids: set[str]) -> bool:
     return bool(separator) and provider in provider_ids and _LAYOUT_ID_SUFFIX.fullmatch(suffix) is not None
 
 
-def check_provider_ids(key: str, value: object, provider_ids: set[str]) -> None:
-    """Reject a `providers` / `provider-order` value that is not a list of known provider ids."""
+def check_string_array(key: str, value: object) -> None:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ValueError(f"{key} expects a string array")
+
+
+def check_provider_ids(key: str, value: object, provider_ids: set[str]) -> None:
+    """Reject a `providers` / `provider-order` value that is not a list of known provider ids."""
+    check_string_array(key, value)
     unknown_ids = [item for item in value if item not in provider_ids]
     if unknown_ids:
         raise ValueError(f"unknown provider: {unknown_ids[0]}")
@@ -801,12 +805,12 @@ def read_gnome_section(path: Path) -> dict[str, object] | None:
     return section if isinstance(section, dict) else {}
 
 
-def cli_enabled_from(data: dict[str, object] | None) -> list[str] | None:
-    """The top-level ``enabled`` list of parsed config.toml data, or None when unset."""
+def cli_enabled_from(data: dict[str, object] | None, provider_ids: set[str]) -> list[str] | None:
+    """Known provider ids from the top-level ``enabled`` list, or None when unset."""
     enabled = data.get("enabled") if data else None
     if not isinstance(enabled, list):
         return None
-    return [item for item in enabled if isinstance(item, str)]
+    return [item for item in enabled if isinstance(item, str) and item in provider_ids]
 
 
 def write_private_json(path: Path, payload: dict[str, object]) -> None:
@@ -889,6 +893,16 @@ class App:
         self._idle_thread: threading.Thread | None = None
         self._apply_cli_config()
 
+    def _filter_saved_setting(self, key: str, value: object) -> object:
+        """Keep entries for providers in the current registry."""
+        if not isinstance(value, list):
+            return value
+        if key in PROVIDER_ID_LIST_SETTINGS:
+            return [item for item in value if item in self.provider_ids]
+        if key in {"hidden-metrics", "metric-options"}:
+            return [item for item in value if item.partition(":")[0] in self.provider_ids]
+        return value
+
     def _apply_cli_config(self) -> None:
         """Push the user-facing config.toml [gnome] preferences into GSettings.
 
@@ -898,18 +912,15 @@ class App:
         this server (``gsettings set``).  Each key whose pushed value differs
         from dconf is logged to stderr as "config.toml sets <key> = <value>
         (was <old>)"; behaviour is otherwise unchanged.  The value is validated
-        first, exactly as the API does (type, range, choices).
+        first (type, range, choices). Saved provider and metric lists may
+        contain ids from an older release. Ignore those ids on load.
         Keys in EXTENSION_OWNED_KEYS are never pushed: the extension rewrites
         them in dconf, so the file copy may be stale (and popup-layout would
         bypass validate_layout).  They are refreshed from dconf below instead.
-        hidden-metrics is pushed like any preference after check_hidden_metrics,
-        and providers / provider-order after check_provider_ids (the checks the
-        API applies; an unknown provider id would make the extension run
-        ``--only <bogus>``);
-        the extension's legacy-label migration runs on enable() and the file
-        copy is refreshed from dconf on every save, so it stays current.  Keys the schema does not know are warned about
-        and left in the file: the table also carries settings this mirror does
-        not manage, and dropping them would be destructive.  A key that is in
+        The extension's legacy-label migration runs on enable(). The file
+        copy is refreshed from dconf on every save. The server removes retired
+        settings, including reset preferences for providers the schema dropped.
+        It warns about other unknown settings and leaves them in the file. A key that is in
         the file but rejected by validation is likewise left untouched (with a
         warning) so a hand edit is never silently replaced; dconf keeps its
         current value meanwhile.  Only keys absent from the file are topped up
@@ -933,6 +944,11 @@ class App:
         applied: set[str] = set()
         rejected: set[str] = set()
         retired = self._retired_keys() & section.keys()
+        # The schema owns the per-provider reset settings in this namespace.
+        retired |= {
+            key for key in section.keys() - self.backend.keys
+            if key.startswith("show-reset-when-full-")
+        }
         # One batch: the extension sees the whole startup push as one change,
         # not one notification per key.  A rejected key is caught inside it;
         # validation and set_value() refusals write nothing, so they do not
@@ -949,9 +965,9 @@ class App:
                     if key == "hidden-metrics":
                         check_hidden_metrics(value)
                     elif key in PROVIDER_ID_LIST_SETTINGS:
-                        check_provider_ids(key, value, self.provider_ids)
+                        check_string_array(key, value)
                     previous = self.backend.get(key)
-                    pushed = self.backend.set(key, value)
+                    pushed = self.backend.set(key, self._filter_saved_setting(key, value))
                 except (ValueError, TypeError, OverflowError) as error:
                     sys.stderr.write(
                         f"warning: ignoring invalid {key!r} in {self.cli_config_path}: {error}; "
@@ -981,8 +997,8 @@ class App:
         try:
             write_gnome_section(
                 self.cli_config_path,
-                {key: self.backend.get(key) for key in missing},
-                remove=EXTENSION_OWNED_KEYS | self._retired_keys(),
+                {key: self._filter_saved_setting(key, self.backend.get(key)) for key in missing},
+                remove=EXTENSION_OWNED_KEYS | retired,
             )
         except Exception as error:
             sys.stderr.write(f"could not update {self.cli_config_path}: {error}\n")
@@ -1074,7 +1090,7 @@ class App:
         alone.
         """
         values = {
-            key: value for key, value in self.backend.all().items()
+            key: self._filter_saved_setting(key, value) for key, value in self.backend.all().items()
             if key not in self._rejected_file_keys and key not in EXTENSION_OWNED_KEYS
         }
         try:
@@ -1096,7 +1112,10 @@ class App:
         self.last_activity = time.monotonic()
 
     def state(self) -> dict[str, object]:
-        values = self.backend.all()
+        values = {
+            key: self._filter_saved_setting(key, value)
+            for key, value in self.backend.all().items()
+        }
         # One parse of config.toml feeds both fields, inside the error lock so
         # configError keeps the semantics documented on config_error.
         with self._error_lock:
@@ -1115,7 +1134,7 @@ class App:
             },
             "metricOptions": metric_options(values.get("metric-options", [])),
             "workspaces": workspace_options(values.get("codex-workspace-options", [])),
-            "cliEnabled": cli_enabled_from(data),
+            "cliEnabled": cli_enabled_from(data, self.provider_ids),
             "configError": config_error,  # fresh read, see config_error
         }
 
