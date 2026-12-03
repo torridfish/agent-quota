@@ -16,6 +16,9 @@ const {parseLayout, parseLayoutAtColumns} = layoutModel;
 const {state, hydrate, saveSetting, saveChange, subscribe, enabledProviderIds} = store;
 const {toggleWorkspace} = store;
 const {previewSetting, previewedSettings, clearPreview, hasPreview} = store;
+// The editor module runs its module-level bookkeeping on import and only
+// touches the DOM inside its render functions, so its pure helpers load here.
+const {cardWidthControls} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -223,6 +226,9 @@ test('providers with no remembered metrics get a preview placeholder without per
     await saveChange({layout: state.layout});
     const {payload} = log.finished.find(entry => entry.path === '/api/layout');
     assert.ok(payload.layout.providers.every(card => card.order.length === 0));
+    // The placeholder never narrows a card: the saved gauge columns stay at
+    // their default width until real gauges arrive.
+    assert.ok(payload.layout.providers.find(card => card.id === 'copilot').gaugeColumns > 1);
     assert.deepEqual(state.settings['hidden-metrics'], ['claude:5h']);
 
     hydrate({...state.data, settings: {...state.settings, 'metric-options': ['copilot:Premium requests', 'codex:5h']}});
@@ -230,6 +236,35 @@ test('providers with no remembered metrics get a preview placeholder without per
     assert.deepEqual(updated.providers.find(card => card.id === 'copilot').order, ['Premium requests']);
     assert.deepEqual(updated.providers.find(card => card.id === 'codex:team').order, ['5h']);
     assert.equal(updated.providers.find(card => card.id === 'copilot').placeholder, null);
+});
+
+test('placeholder cards offer no width controls and keep their gauge columns', () => {
+    const placeholder = {
+        id: 'copilot', w: 2, h: 2, gaugeColumns: 3, order: [],
+        placeholder: {x: 0, y: 0, width: 100, height: 60},
+    };
+    const controls = cardWidthControls(placeholder, 4);
+    assert.equal(controls.placeholder, true);
+    assert.equal(controls.showResizeHandle, false);
+    assert.equal(controls.width, 2);
+    // The fixed span is both the current and the widest value: neither the
+    // narrow-screen buttons nor the desktop handle can change it, and the
+    // saved gauge columns are never offered as a resize target.
+    assert.equal(controls.maxWidth, controls.width);
+    assert.notEqual(controls.maxWidth, placeholder.gaugeColumns);
+});
+
+test('real cards keep their resize range and the maximum never reads zero', () => {
+    const twoGauges = cardWidthControls({id: 'claude', w: 2, gaugeColumns: 2, order: ['5h', '7d']}, 4);
+    assert.equal(twoGauges.placeholder, false);
+    assert.equal(twoGauges.showResizeHandle, true);
+    assert.equal(twoGauges.width, 2);
+    assert.equal(twoGauges.maxWidth, 2);
+    // A card whose gauges are all hidden stays header-only, clamped to one.
+    const headerOnly = cardWidthControls({id: 'claude', w: 1, gaugeColumns: 1, order: []}, 3);
+    assert.equal(headerOnly.showResizeHandle, false);
+    assert.equal(headerOnly.width, 1);
+    assert.equal(headerOnly.maxWidth, 1);
 });
 
 test('saved metric order still seeds a provider with no remembered metrics', () => {
@@ -1585,8 +1620,10 @@ test('drawPopupGauge takes colours once from the caller instead of resolving per
     const {drawPopupGauge, gaugeColours} = await import(
         '../gnome-shell-extension/web-settings/gauge-preview.js');
     const strokes = [];
+    const labels = [];
     const context = {
-        setTransform() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {}, fillText() {},
+        setTransform() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {},
+        fillText(text) { labels.push(text); },
         set strokeStyle(value) { strokes.push(value); },
     };
     const canvas = () => ({style: {}, getContext: () => context});
@@ -1601,4 +1638,9 @@ test('drawPopupGauge takes colours once from the caller instead of resolving per
     strokes.length = 0;
     drawPopupGauge(canvas(), geometry, settings, 90);
     assert.deepEqual(strokes, [gaugeColours().track, gaugeColours().ok]);
+    strokes.length = 0;
+    labels.length = 0;
+    drawPopupGauge(canvas(), geometry, settings, null, colours);
+    assert.deepEqual(strokes, ['TRACK']);
+    assert.deepEqual(labels, []);
 });

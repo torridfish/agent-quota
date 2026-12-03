@@ -955,6 +955,11 @@ select { min-width: 160px; cursor: pointer; }
   opacity: 0.6;
   transition: opacity 0.12s, background 0.12s, color 0.12s;
 }
+.layout-card > .card-remove-btn {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+}
 .card-remove-btn .ui-icon,
 .gauge-hide-btn .ui-icon { width: 12px; height: 12px; }
 .layout-card:hover .card-remove-btn,
@@ -1064,6 +1069,17 @@ select { min-width: 160px; cursor: pointer; }
   z-index: 2;
 }
 .layout-gauge canvas { display: block; flex: 0 0 auto; }
+.preview-gauge-unavailable {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  line-height: 1.25;
+  color: rgba(255, 255, 255, 0.68);
+  pointer-events: none;
+}
+.preview-gauge-unavailable canvas { display: block; flex: 0 0 auto; }
 .layout-gauge-label {
   flex: 0 0 auto;
   line-height: 1.25;
@@ -1385,6 +1401,19 @@ select { min-width: 160px; cursor: pointer; }
   font-size: 0.78em;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.preview-header-compact {
+  justify-content: center;
+  padding-right: 0;
+  text-align: center;
+}
+.preview-header-compact img { display: none; }
+.preview-header-compact .layout-provider-title,
+.preview-header-compact .sample-plan {
+  font-size: 11px;
+  line-height: 14px;
+  max-height: 28px;
+  white-space: normal;
 }
 .sample-gauge {
   position: absolute;

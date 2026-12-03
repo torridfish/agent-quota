@@ -16,7 +16,7 @@ import {
 import {constrainThresholdEdit, isFullPercent, normalizeThresholds} from '../meter-layout.js';
 import {layoutGrid, MAX_LAYOUT_COLUMNS, normalizeLayoutColumns} from '../layout-model.js';
 import {providerHeaderLabels, providerTitleOverflows} from '../provider-header.js';
-import {drawPopupGauge, gaugeColours, popupGeometry} from './gauge-preview.js';
+import {drawPopupGauge, gaugeColours, popupGeometry, unavailableGauge} from './gauge-preview.js';
 import {
     h,
     icon,
@@ -41,10 +41,10 @@ const SAMPLE_PLANS = {
     claude: 'Team', codex: 'Business', go: 'Go', zai: 'Pro', gemini: 'Pro', copilot: 'Pro',
 };
 const SAMPLE_PERCENTS = [24, 8, 100, 64, 91, 45];
-const DEFAULT_LABELS = {
-    claude: ['5h', '7d', 'Fable 7d'],
-    codex: ['5h', '7d'],
-};
+const SAMPLE_METRICS = new Map([
+    ['claude', ['5h', '7d', 'Fable 7d']],
+    ['codex', ['5h', '7d']],
+]);
 
 // Same zero-padded shape the backend produces (`_pad_reset`).
 function sampleReset(label) {
@@ -57,33 +57,25 @@ function sampleReset(label) {
     return '06d08h';
 }
 
-// The saved layout, with every provider's gauge list resolved the way the
-// popup does (saved order minus hidden gauges).  Returns the layout and the
-// metric map that `layoutGrid` needs.
+// The saved layout with the store's metric map, so both previews resolve
+// gauges through one rule: remembered gauges minus hidden ones, or a saved
+// gauge order when a provider has none remembered (the placeholder case).
+// The popup width is the saved (or, while its slider is dragged, the
+// previewed) maximum, not what the cards need.
 function previewModel(settings) {
-    const hidden = new Set(settings['hidden-metrics'] ?? []);
-    const known = metricMap();
-    // The popup width is the saved (or, while its slider is dragged, the
-    // previewed) maximum, not what the cards need.
     const columns = normalizeLayoutColumns(settings['layout-columns']);
-    const base = state.layout?.providers?.length
-        ? state.layout
-        : {
-            columns,
-            providers: Object.keys(DEFAULT_LABELS).map(id => ({id, order: [], gaugeColumns: 3})),
-        };
+    if (state.layout?.providers?.length) {
+        const metrics = metricMap();
+        return {layout: fitLayoutToColumns(state.layout, metrics, columns), metrics};
+    }
+    const hidden = new Set(settings['hidden-metrics'] ?? []);
     const metrics = new Map();
-    const providers = base.providers.map(entry => {
-        // A Codex workspace card (`codex:<id>`) shows the provider's gauges.
-        const providerId = cardProviderId(entry.id);
-        let labels = entry.order?.length ? entry.order : (known.get(entry.id) ?? []);
-        if (!labels.length && !known.has(entry.id))
-            labels = DEFAULT_LABELS[providerId] ?? ['5h', '7d'];
-        labels = labels.filter(label => !hidden.has(`${providerId}:${label}`));
-        metrics.set(entry.id, labels);
-        return {...entry, order: labels};
-    });
-    return {layout: fitLayoutToColumns({...base, providers}, metrics, columns), metrics};
+    const providers = [];
+    for (const [id, labels] of SAMPLE_METRICS) {
+        metrics.set(id, labels.filter(label => !hidden.has(`${id}:${label}`)));
+        providers.push({id, gaugeColumns: 3});
+    }
+    return {layout: {columns, providers}, metrics};
 }
 
 function liveSampleCard() {
@@ -203,22 +195,28 @@ function liveSampleCard() {
             inner.append(card);
 
             const providerId = cardProviderId(provider.id);
-            let plan = SAMPLE_PLANS[providerId] ?? cardInfo(provider.id).title;
-            if (providerId === 'claude' || providerId === 'codex')
+            const title = cardInfo(provider.id).title;
+            let plan = provider.placeholder ? title : (SAMPLE_PLANS[providerId] ?? title);
+            if (!provider.placeholder && (providerId === 'claude' || providerId === 'codex'))
                 plan = `${plan} (Acme)`;
-            const {title, user} = providerHeaderLabels(
+            const {title: headerTitle, user} = providerHeaderLabels(
                 {key: providerId, plan, user: 'you@example.com'}, headerOptions);
-            const singleColumnTitle = provider.w === 1 && Boolean(title);
-            const planLabel = title ? h('span', {class: 'sample-plan', text: title}) : null;
-            const userLabel = user ? h('span', {class: 'sample-user', text: user}) : null;
+            const singleColumnTitle = provider.w === 1 && Boolean(headerTitle);
+            const planLabel = headerTitle
+                ? h('span', {class: 'sample-plan', text: headerTitle, title: headerTitle}) : null;
+            const userLabel = user && !provider.placeholder
+                ? h('span', {class: 'sample-user', text: user}) : null;
             const header = h('div', {
                 class: singleColumnTitle ? 'sample-header single-column' : 'sample-header',
             }, icon(providerId, providerTitle(providerId)), planLabel, singleColumnTitle ? null : userLabel);
+            header.classList.toggle('preview-header-compact', Boolean(provider.placeholder) && provider.w === 1);
             const {x, y, width, height} = provider.header;
             header.style.cssText = `left:${x}px;top:${y}px;height:${height}px;`;
-            header.style.width = singleColumnTitle ? 'max-content' : `${width}px`;
+            header.style.width = singleColumnTitle && !provider.placeholder ? 'max-content' : `${width}px`;
             inner.append(header);
-            if (singleColumnTitle)
+            if (provider.placeholder)
+                inner.append(unavailableGauge(provider.placeholder, geo, settings));
+            else if (singleColumnTitle)
                 narrowHeaders.push({provider, header, planLabel, userLabel});
 
             provider.gauges.forEach((gauge, gaugeIndex) => {
