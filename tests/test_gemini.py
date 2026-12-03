@@ -6,8 +6,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+from rich.console import Console
+
 from agent_quota import (
+    _WindowUsageLine,
     _adapt_gemini,
+    _apply_provider_constraints,
     _build_providers,
     _classify,
     _plan_gemini,
@@ -281,6 +285,71 @@ class AdapterTests(unittest.TestCase):
                 for metric in metrics:
                     self.assertNotIn("constraint_group", metric)
 
+    def test_split_groups_use_the_same_pool_after_reordering(self) -> None:
+        groups = [
+            {"name": name, "buckets": [{"window": window, "usage_percent": used}]}
+            for name, window, used in (
+                ("Claude and GPT", "5h", 20),
+                ("Gemini Models", "weekly", 25),
+                ("Claude and GPT models", "weekly", 100),
+                (" gemini ", "5h", 20),
+            )
+        ]
+        console = Console(width=30, color_system="truecolor")
+        for ordered_groups in (groups, list(reversed(groups))):
+            with self.subTest(groups=ordered_groups):
+                metrics = _apply_provider_constraints(
+                    _adapt_gemini({"groups": ordered_groups})
+                )
+                self.assertEqual(
+                    {metric.label: metric.muted for metric in metrics},
+                    {
+                        "Gemini 5h": False,
+                        "C/C 5h": True,
+                        "Gemini 7d": False,
+                        "C/C 7d": False,
+                    },
+                )
+                short_bars = {}
+                for metric in metrics[:2]:
+                    segments = console.render(_WindowUsageLine(metric, len(metric.label)))
+                    short_bars[metric.label] = next(
+                        segment.style.bgcolor.name
+                        for segment in segments
+                        if segment.style and segment.style.bgcolor
+                    )
+                self.assertEqual(short_bars, {"Gemini 5h": "green", "C/C 5h": "#6f8f78"})
+
+    def test_exhausted_short_window_leaves_both_pools_unmuted(self) -> None:
+        raw = {"groups": _parse_summary(SAMPLE_PAYLOAD)}
+        raw["groups"][0]["buckets"][1]["usage_percent"] = 100
+        raw["groups"][1]["buckets"].append({"window": "5h", "usage_percent": 20})
+
+        metrics = _apply_provider_constraints(_adapt_gemini(raw))
+
+        self.assertEqual(len(metrics), 4)
+        self.assertEqual(metrics[0].pct, 0)
+        self.assertFalse(any(metric.muted for metric in metrics))
+
+    def test_unrecognized_group_with_a_matching_label_stays_separate(self) -> None:
+        raw = {
+            "groups": [
+                {
+                    "name": "Gemini Research",
+                    "buckets": [{"window": "5h", "usage_percent": 30}],
+                },
+                {
+                    "name": "Gemini Models",
+                    "buckets": [{"window": "weekly", "usage_percent": 100}],
+                },
+            ]
+        }
+
+        metrics = _apply_provider_constraints(_adapt_gemini(raw))
+
+        self.assertEqual([metric.label for metric in metrics], ["Gemini 5h", "Gemini 7d"])
+        self.assertFalse(any(metric.muted for metric in metrics))
+
     def test_empty_payload_yields_no_metrics(self) -> None:
         self.assertEqual(_adapt_gemini({}), [])
 
@@ -383,6 +452,28 @@ class GeminiPoolFallbackTests(unittest.TestCase):
 
         self.assertEqual(len(merged), 1)
         self.assertEqual(len(merged[0]["buckets"]), 1)
+
+    def test_backfilled_short_window_follows_weekly_window_in_another_group(self) -> None:
+        groups = [
+            {"name": "Gemini", "buckets": []},
+            {
+                "name": "Gemini Models",
+                "buckets": [{"window": "weekly", "usage_percent": 100}],
+            },
+        ]
+        merged = _ensure_gemini_pool(
+            groups,
+            "token",
+            "project",
+            fetch_model_fractions=lambda token, project: self.PER_MODEL,
+        )
+
+        metrics = _apply_provider_constraints(_adapt_gemini({"groups": merged}))
+
+        self.assertEqual(
+            [(metric.label, metric.muted) for metric in metrics],
+            [("Gemini 5h", True), ("Gemini 7d", False)],
+        )
 
     def test_fetch_failure_leaves_groups_untouched(self) -> None:
         merged = _ensure_gemini_pool(
