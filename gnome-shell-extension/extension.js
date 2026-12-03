@@ -770,6 +770,9 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         });
         label.clutter_text.line_wrap = true;
         label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        // St.Label ellipsizes by default; a wrapped tooltip must not lose its
+        // tail when the width is clamped to the monitor or the CSS max-width.
+        label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
         global.stage.add_child(label);
         this._tooltip = {anchor, label};
 
@@ -779,7 +782,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         const right = Math.min(global.stage.width, monitor.x + monitor.width) - 4;
         const bottom = Math.min(global.stage.height, monitor.y + monitor.height) - 4;
         const [, naturalWidth] = label.get_preferred_width(-1);
-        const labelWidth = Math.min(Math.ceil(naturalWidth), right - minX);
+        const labelWidth = Math.min(Math.ceil(naturalWidth), Math.max(1, right - minX));
         label.set_width(labelWidth);
         const [, naturalHeight] = label.get_preferred_height(labelWidth);
         const labelHeight = Math.ceil(naturalHeight);

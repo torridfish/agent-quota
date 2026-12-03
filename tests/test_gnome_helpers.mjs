@@ -267,6 +267,12 @@ test('icon-only failed headers still offer the failure reason on hover', () => {
     assert.match(extensionSource, /this\._trackTooltip\(titleRow, failure, true\)/);
 });
 
+test('floating tooltips wrap long text instead of ellipsizing it', () => {
+    assert.match(extensionSource,
+        /label\.clutter_text\.ellipsize = Pango\.EllipsizeMode\.NONE;\s*\n\s*global\.stage\.add_child\(label\)/);
+    assert.match(extensionSource, /Math\.max\(1, right - minX\)/);
+});
+
 test('the popup applies the overflow rule to titled one-column headers', () => {
     assert.match(extensionSource, /providerHeaderLabels\(status, options\)/);
     assert.match(extensionSource, /_addProviderHeader\(container, provider, status, options\)/);
