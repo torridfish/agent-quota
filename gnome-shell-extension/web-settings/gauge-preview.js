@@ -7,9 +7,13 @@ import {
     flooredPercent,
     GAUGE_START_ANGLE,
     circleGaugeLayout,
+    isPercentageMetric,
+    textMetricCellHeight,
     thresholdState,
     widgetCellHeight,
 } from '../meter-layout.js';
+import {layoutGrid, providerGridSpan} from '../layout-model.js';
+import {resetTextGlobal, shouldShowResetGlobal} from '../reset-display.js';
 import {h} from './ui.js';
 
 // Same colours as stylesheet.css (.agent-quota-meter-fill.ok/warning/critical),
@@ -47,17 +51,123 @@ export function gaugeTone(percent, settings) {
     return thresholdState(percent, settings['warning-threshold'], settings['critical-threshold']);
 }
 
-/**
- * Geometry for the Layout canvas.  It is the popup geometry, so the canvas
- * cells are exactly as tall as the real popup's cells.
- */
 export function gridOptions(settings) {
     return popupGeometry(settings);
 }
 
-/** Draw one gauge on the Layout canvas: the popup ring, cropped like the popup. */
 export function drawGauge(canvas, options, settings, percent = 72, colours = undefined) {
     drawPopupGauge(canvas, options, settings, percent, colours);
+}
+
+// Remembered metrics contain labels only. These adapters always emit text
+// values, including DeepSeek and Moonshot labels that are currency codes.
+const TEXT_SAMPLES = new Map([
+    ['deepseek', '12.50 total (2.50 granted, 10.00 topped up)'],
+    ['moonshot', '12.50 available (10.00 cash, 2.50 voucher)'],
+    ['openrouter', '$12.50'],
+    ['zen', '$12.50'],
+]);
+
+function sampleReset(provider, label) {
+    if (/\b\d+h(?: \d+)?$/i.test(label))
+        return '02h30m';
+    if (/\b30d(?: \d+)?$|^monthly$/i.test(label)
+        || (provider === 'copilot' && /^premium(?: requests)?$/i.test(label)))
+        return '15d';
+    if (/\b\d+d(?: \d+)?$|^weekly$/i.test(label))
+        return '04d21h';
+    return '—';
+}
+
+const SAMPLE_PERCENTS = [24, 8, 100, 64, 91, 45];
+
+export function previewGrid(layout, metrics, settings) {
+    const prefs = {has: key => key in settings, getBoolean: key => Boolean(settings[key])};
+    const samples = new Map();
+    let hasReset = false;
+    layout.providers.forEach((entry, providerIndex) => {
+        const {id} = entry;
+        const {order} = providerGridSpan(entry, metrics.get(id), layout.columns);
+        const provider = id.split(':', 1)[0];
+        const value = TEXT_SAMPLES.get(provider);
+        const gauges = new Map();
+        order.forEach((label, gaugeIndex) => {
+            const pct = SAMPLE_PERCENTS[(providerIndex * 2 + gaugeIndex) % SAMPLE_PERCENTS.length];
+            const metric = {
+                label,
+                value,
+                pct: value === undefined ? pct : null,
+                reset: value === undefined ? sampleReset(provider, label) : '—',
+            };
+            const resetText = shouldShowResetGlobal(prefs, metric) ? resetTextGlobal(prefs, metric) : '';
+            hasReset ||= Boolean(resetText);
+            gauges.set(label, {...metric, resetText});
+        });
+        samples.set(id, gauges);
+    });
+    const geometry = popupGeometry(settings, hasReset);
+    const {cellWidth, padding, gaugeSpacing, metricSpacing, labelFont, resetFont, cardGap} = geometry;
+    const grid = layoutGrid(layout, metrics, {
+        cellWidth,
+        columnGap: gaugeSpacing,
+        rowGap: gaugeSpacing,
+        headerHeight: geometry.headerHeight,
+        cellHeight: geometry.cellHeight,
+        padding,
+        cardGap,
+        cellHeightFor: (id, label) => {
+            const metric = samples.get(id)?.get(label);
+            if (!metric || isPercentageMetric(metric))
+                return 0;
+            return textMetricCellHeight({
+                ...metric,
+                width: cellWidth - 2 * padding,
+                spacing: metricSpacing,
+                labelFontSize: labelFont,
+                resetFontSize: resetFont,
+            });
+        },
+    });
+    return {grid, geometry, samples};
+}
+
+export function previewHeader({header, card, w}) {
+    if (w !== 1)
+        return header;
+    const inset = Math.min(header.x - card.x, 3);
+    return {...header, x: card.x + inset, width: card.width - 2 * inset};
+}
+
+export function sampleGaugeContent(metric, geometry, settings, colours) {
+    const {label, value, pct, resetText} = metric;
+    const {labelFont, resetFont, metricSpacing} = geometry;
+    const labelNode = h('div', {
+        class: 'preview-gauge-label',
+        style: `font-size:${labelFont}px;`,
+        text: label,
+        title: label,
+    });
+    let first, second;
+    if (isPercentageMetric(metric)) {
+        first = h('canvas');
+        drawPopupGauge(first, geometry, settings, pct, colours);
+        second = labelNode;
+    } else {
+        labelNode.classList.add('preview-gauge-wrap');
+        first = labelNode;
+        second = h('div', {
+            class: 'preview-gauge-value preview-gauge-wrap',
+            style: `font-size:${labelFont}px;`,
+            text: value,
+        });
+    }
+    second.style.marginTop = `${metricSpacing}px`;
+    const reset = resetText ? h('div', {
+        class: 'preview-gauge-reset',
+        style: `font-size:${resetFont}px;`,
+        text: resetText,
+    }) : null;
+    return [first, second, reset];
 }
 
 export function unavailableGauge(placeholder, geometry, settings, origin = {x: 0, y: 0}) {
@@ -77,7 +187,7 @@ export function unavailableGauge(placeholder, geometry, settings, origin = {x: 0
  * lays out the saved popup layout with these numbers at 1:1 and then scales the
  * whole thing, so spacing behaves like the real popup.
  */
-export function popupGeometry(settings) {
+export function popupGeometry(settings, hasReset = true) {
     const radius = Math.max(10, Math.min(32, Number(settings['circle-radius']) || 16));
     const padding = Math.max(0, Number(settings['layout-padding']) || 0);
     const gaugeSpacing = Math.max(0, Number(settings['layout-gauge-spacing']) || 0);
@@ -108,8 +218,6 @@ export function popupGeometry(settings) {
         cardGap: Math.max(0, Number(settings['layout-gap']) || 0),
         cellWidth: Math.max(56, Math.ceil(2 * radius + 24)) + 2 * padding,
         headerHeight: 24 + 2 * padding,
-        // The preview's sample gauges always show a reset countdown, so the
-        // reset row is reserved (the popup only does when a gauge shows one).
         cellHeight: widgetCellHeight({
             radius,
             spacing: metricSpacing,
@@ -117,7 +225,7 @@ export function popupGeometry(settings) {
             percentOffsetPct: settings['gauge-percent-offset'],
             labelFontSize: labelFont,
             resetFontSize: resetFont,
-            hasReset: true,
+            hasReset,
         }) + 2 * padding,
     };
 }
