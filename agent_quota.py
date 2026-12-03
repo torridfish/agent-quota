@@ -325,7 +325,8 @@ def _adapt_gemini(raw: dict) -> list[Metric]:
                 pct,
                 _pad_reset(format_eta(reset_at)) if reset_at else "—",
                 is_remaining=True,
-                is_blocking_period=window.get("window") == "weekly",
+                is_blocking_period=window["is_blocking_period"],
+                constraint_group=window["constraint_group"],
             )
         )
     return metrics
@@ -389,16 +390,15 @@ def _adapt_go(raw: dict) -> list[Metric]:
 
 
 def _apply_provider_constraints(metrics: list[Metric]) -> list[Metric]:
-    """Mute metrics that cannot be used while a provider-wide week is empty."""
-    exhausted = any(
-        metric.is_blocking_period
-        and metric.pct is not None
-        and metric.pct <= 0.0
+    """Mute metrics in pools with an exhausted blocking window."""
+    exhausted_groups = {
+        metric.constraint_group
         for metric in metrics
-    )
+        if metric.is_blocking_period and metric.pct is not None and metric.pct <= 0.0
+    }
     for metric in metrics:
         metric.muted = (
-            exhausted
+            metric.constraint_group in exhausted_groups
             and metric.pct is not None
             and not metric.is_blocking_period
             and not metric.is_credit

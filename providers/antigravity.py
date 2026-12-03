@@ -683,7 +683,7 @@ def _ensure_gemini_pool(
     def is_gemini_group(group: object) -> bool:
         return (
             isinstance(group, dict)
-            and _short_group_name(str(group.get("name") or "")) == "Gemini"
+            and _known_quota_pool(str(group.get("name") or "")) == "Gemini"
         )
 
     for group in groups:
@@ -781,20 +781,23 @@ def _is_argon_quota(*identifiers: str) -> bool:
     return any(_ARGON_TOKEN.search(identifier) for identifier in identifiers)
 
 
-def _short_group_name(display_name: str) -> str:
-    """Map a quota group title to a compact label fragment.
+_QUOTA_POOL_ALIASES = {
+    "gemini": "Gemini",
+    "gemini models": "Gemini",
+    "c/c": "C/C",
+    "claude and gpt": "C/C",
+    "claude and gpt models": "C/C",
+}
 
-    Shorten ``Gemini Models`` to ``Gemini`` and ``Claude and GPT models``
-    to ``C/C``. Use the first word for other group titles.
-    """
-    known = {
-        "gemini models": "Gemini",
-        "claude and gpt models": "C/C",
-        "claude and gpt": "C/C",
-    }
-    lowered = display_name.strip().lower()
-    if lowered in known:
-        return known[lowered]
+
+def _known_quota_pool(name: str) -> str | None:
+    return _QUOTA_POOL_ALIASES.get(" ".join(name.casefold().split()))
+
+
+def _short_group_name(display_name: str) -> str:
+    """Use the canonical pool name or the first word of the group title."""
+    if pool := _known_quota_pool(display_name):
+        return pool
     return display_name.strip().split()[0] if display_name.strip() else "Quota"
 
 
@@ -859,7 +862,10 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
     """Return supported windows as ``(label, window)`` rows for renderers.
 
     Sort 5h windows before 7d windows. Within each window, put Gemini
-    first, C/C second, and any other pools after them.
+    first, C/C second, and any other pools after them. Each window has
+    a constraint group and a flag that marks weekly windows as blocking.
+    Known pool aliases share one group. Each unknown source group has
+    its own index as its constraint group.
     """
     groups = usage.get("groups") if isinstance(usage, dict) else None
     if not isinstance(groups, list):
@@ -872,7 +878,8 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
         name = str(group.get("name") or "")
         if _is_argon_quota(name):
             continue
-        prefix = _short_group_name(name)
+        pool = _known_quota_pool(name)
+        prefix = pool or _short_group_name(name)
         group_rank = _GROUP_ORDER.get(prefix, len(_GROUP_ORDER))
         buckets = group.get("buckets")
         if not isinstance(buckets, list):
@@ -892,7 +899,11 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
                 (
                     (win_rank, group_rank, group_idx, bucket_idx),
                     f"{prefix} {win}",
-                    bucket,
+                    {
+                        **bucket,
+                        "constraint_group": pool if pool is not None else group_idx,
+                        "is_blocking_period": win == "7d",
+                    },
                 )
             )
     sortable.sort(key=lambda item: item[0])
