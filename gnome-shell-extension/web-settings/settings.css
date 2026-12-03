@@ -1348,6 +1348,7 @@ select { min-width: 160px; cursor: pointer; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.sample-header.single-column .sample-plan { flex-shrink: 0; }
 .sample-user {
   margin-left: 8px;
   color: rgba(255, 255, 255, 0.45);

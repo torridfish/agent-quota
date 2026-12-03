@@ -273,6 +273,13 @@ test('the popup applies the overflow rule to titled one-column headers', () => {
     assert.match(extensionSource, /accessible_name: accessibleName/);
 });
 
+test('Appearance measures titled one-column headers before applying the preview scale', () => {
+    assert.match(webSource, /provider\.w === 1 && Boolean\(title\)/);
+    assert.match(webSource, /stack\.replaceChildren\(viewport\);[\s\S]*?header\.getBoundingClientRect\(\)\.width[\s\S]*?applyScale\(\);/);
+    assert.match(webSource, /if \(providerTitleOverflows\(provider\.w, naturalWidths\[index\], width\)\)\s*planLabel\.remove\(\);\s*else if \(userLabel\)/);
+    assert.match(webSource, /icon\(providerId, providerTitle\(providerId\)\)/);
+});
+
 test('extension rerenders from cached data when header settings change', () => {
     // The generic `changed` fallback rerenders from the cached payload.
     assert.match(extensionSource, /this\._settings\.connect\('changed', [^\n]*\n[\s\S]*?this\._renderCurrent\(\);\n        \}\);/);

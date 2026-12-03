@@ -15,7 +15,7 @@ import {
 } from './store.js';
 import {constrainThresholdEdit, isFullPercent, normalizeThresholds} from '../meter-layout.js';
 import {layoutGrid, MAX_LAYOUT_COLUMNS, normalizeLayoutColumns} from '../layout-model.js';
-import {providerHeaderLabels} from '../provider-header.js';
+import {providerHeaderLabels, providerTitleOverflows} from '../provider-header.js';
 import {drawPopupGauge, gaugeColours, popupGeometry} from './gauge-preview.js';
 import {
     h,
@@ -179,6 +179,7 @@ function liveSampleCard() {
         inner.style.width = `${grid.width}px`;
         inner.style.height = `${grid.height}px`;
 
+        const narrowHeaders = [];
         let index = 0;
         for (const provider of grid.providers) {
             const card = h('div', {class: 'popup-replica-card'});
@@ -192,13 +193,18 @@ function liveSampleCard() {
                 plan = `${plan} (Acme)`;
             const {title, user} = providerHeaderLabels(
                 {key: providerId, plan, user: 'you@example.com'}, headerOptions);
-            const header = h('div', {class: 'sample-header'},
-                icon(providerId, providerTitle(providerId)),
-                title ? h('span', {class: 'sample-plan', text: title}) : null,
-                user ? h('span', {class: 'sample-user', text: user}) : null);
-            header.style.cssText = `left:${provider.header.x}px;top:${provider.header.y}px;`
-                + `width:${provider.header.width}px;height:${provider.header.height}px;`;
+            const singleColumnTitle = provider.w === 1 && Boolean(title);
+            const planLabel = title ? h('span', {class: 'sample-plan', text: title}) : null;
+            const userLabel = user ? h('span', {class: 'sample-user', text: user}) : null;
+            const header = h('div', {
+                class: singleColumnTitle ? 'sample-header single-column' : 'sample-header',
+            }, icon(providerId, providerTitle(providerId)), planLabel, singleColumnTitle ? null : userLabel);
+            const {x, y, width, height} = provider.header;
+            header.style.cssText = `left:${x}px;top:${y}px;height:${height}px;`;
+            header.style.width = singleColumnTitle ? 'max-content' : `${width}px`;
             inner.append(header);
+            if (singleColumnTitle)
+                narrowHeaders.push({provider, header, planLabel, userLabel});
 
             provider.gauges.forEach((gauge, gaugeIndex) => {
                 const pct = SAMPLE_PERCENTS[(index * 2 + gaugeIndex) % SAMPLE_PERCENTS.length];
@@ -233,6 +239,17 @@ function liveSampleCard() {
             : {x: 0, y: 0, width: Math.max(1, grid.width), height: Math.max(1, grid.height)};
         viewport = h('div', {class: 'popup-replica'}, inner);
         stack.replaceChildren(viewport);
+        // Measure the icon and title in the rendered font before constraining
+        // the header or applying the preview scale.
+        const naturalWidths = narrowHeaders.map(({header}) => header.getBoundingClientRect().width);
+        narrowHeaders.forEach(({provider, header, planLabel, userLabel}, index) => {
+            const width = provider.header.width;
+            header.style.width = `${width}px`;
+            if (providerTitleOverflows(provider.w, naturalWidths[index], width))
+                planLabel.remove();
+            else if (userLabel)
+                header.append(userLabel);
+        });
         applyScale();
 
         if (settings['show-settings-action'])
@@ -242,7 +259,6 @@ function liveSampleCard() {
         footer.hidden = !settings['show-settings-action'];
     }
 
-    redraw();
     return {element: preview, redraw};
 }
 
@@ -509,6 +525,7 @@ export function renderAppearance(container) {
             h('div', {class: 'appearance-controls'}, colors, gauge, width, spacing, popup),
             sample.element),
     );
+    sample.redraw();
 
     // Square top edge and gap fill only while the compact bar is actually pinned.
     if (stuckHandler)
