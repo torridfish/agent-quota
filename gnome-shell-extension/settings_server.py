@@ -1379,7 +1379,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(HTTPStatus.OK, self.app.state())
             return
-        if route in {"/layout-model.js", "/meter-layout.js", "/workspace-selection.js"}:
+        if route in {"/layout-model.js", "/meter-layout.js", "/reset-display.js", "/workspace-selection.js"}:
             self._static(self.app.web_dir.parent / route.removeprefix("/"), self.app.web_dir.parent)
             return
         if route.startswith("/icons/"):
