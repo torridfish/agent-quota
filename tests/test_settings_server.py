@@ -3232,6 +3232,20 @@ class DisplayThresholdTests(unittest.TestCase):
             {"warning-threshold": 99, "critical-threshold": 0},
         )
 
+    def test_an_inverted_pair_is_normalized(self) -> None:
+        # The CLI normalizes what it reads; the server must not report a pair
+        # that differs from what the CLI will actually use.
+        self.assertEqual(
+            self.read('[display]\nwarning-threshold = 5\ncritical-threshold = 20\n'),
+            {"warning-threshold": 20, "critical-threshold": 5},
+        )
+
+    def test_an_equal_pair_is_normalized(self) -> None:
+        self.assertEqual(
+            self.read('[display]\nwarning-threshold = 10\ncritical-threshold = 10\n'),
+            {"warning-threshold": 10, "critical-threshold": 9},
+        )
+
     def test_an_unreadable_file_falls_back_to_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "config.toml"
@@ -3257,6 +3271,14 @@ class DisplayThresholdTests(unittest.TestCase):
             self.assertEqual(server.write_display_threshold(path, "warning-threshold", 45), 45)
             parsed = tomllib.loads(path.read_text())
             self.assertEqual(parsed["display"], {"warning-threshold": 45, "critical-threshold": 10})
+
+    def test_write_creates_a_missing_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "nested" / "config.toml"
+            self.assertEqual(server.write_display_threshold(path, "warning-threshold", 45), 45)
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"]["warning-threshold"], 45
+            )
 
     def test_write_updates_one_key_and_keeps_the_other(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -3292,7 +3314,40 @@ class DisplayThresholdTests(unittest.TestCase):
     def test_write_clamps(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "config.toml"
+            # The saved pair starts at 30/10; clamping critical to 98 pushes
+            # warning just above it, like the page's sliders do.
             self.assertEqual(server.write_display_threshold(path, "critical-threshold", 999), 98)
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 99, "critical-threshold": 98},
+            )
+
+    def test_write_pushes_the_sibling_to_keep_red_below_amber(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("[display]\nwarning-threshold = 30\ncritical-threshold = 10\n")
+            self.assertEqual(server.write_display_threshold(path, "critical-threshold", 35), 35)
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 36, "critical-threshold": 35},
+            )
+            # Dragging back restores, because the push always starts from the
+            # file's current pair.
+            server.write_display_threshold(path, "critical-threshold", 10)
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 36, "critical-threshold": 10},
+            )
+
+    def test_write_pushes_critical_when_warning_drops_below_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("[display]\nwarning-threshold = 30\ncritical-threshold = 10\n")
+            server.write_display_threshold(path, "warning-threshold", 5)
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 5, "critical-threshold": 4},
+            )
 
     def test_write_refuses_an_ambiguous_file(self) -> None:
         for text in ('display = {a = 1}\n', "[[display]]\na = 1\n", "[display]\na = 1\n[display]\nb = 2\n"):
@@ -3426,3 +3481,39 @@ class DisplayRoutingTests(unittest.TestCase):
         self.assertNotIn('name="critical-threshold"', schema)
         for key in ("topbar-icon-mode", "topbar-metrics", "topbar-metric-options"):
             self.assertIn(f'name="{key}"', schema)
+
+
+class TopbarMetricsFilterTests(unittest.TestCase):
+    """Saved top bar pins follow the provider registry, like hidden-metrics."""
+
+    def app(self, path: Path) -> "server.App":
+        app = object.__new__(server.App)
+        app.backend = FakeBackend()
+        app.cli_config_path = path
+        app.provider_ids = {"claude", "codex"}
+        app.providers = []
+        app.browsers = [""]
+        app.secrets = mock.Mock()
+        app.secrets.configured.return_value = False
+        return app
+
+    def test_pins_of_removed_providers_are_pruned_failing_ones_survive(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(
+                "[gnome]\n"
+                "topbar-metrics = ["
+                '"claude:Team:5h", "moonshot:Credits", "codex:ws_1:5h"\n]\n'
+            )
+            app = self.app(path)
+            # The fake backend models the live schema, which now has the key.
+            app.backend.keys = app.backend.keys | {"topbar-metrics"}
+            app.backend.values["topbar-metrics"] = []
+            with mock.patch.object(server.sys, "stderr", io.StringIO()):
+                app._apply_cli_config()
+            # moonshot left the registry: its pin is noise. codex is known:
+            # a failing fetch keeps its pin.
+            self.assertEqual(
+                app.backend.values["topbar-metrics"],
+                ["claude:Team:5h", "codex:ws_1:5h"],
+            )

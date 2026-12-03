@@ -544,4 +544,7 @@ def replace_tables(path: Path, tables: dict[str, dict[str, object]]) -> None:
                 raise ValueError(
                     f"refusing to write {path}: the [{name}] table did not round-trip"
                 )
+        # A first write into a config directory that does not exist yet (the
+        # user tuned thresholds before ever running `agent-quota setup`).
+        path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(path, updated, 0o644, preserve_mode=True)

@@ -463,12 +463,29 @@ class SecretStore:
         return bool(value.strip())
 
 
+def _normalize_display_pair(warning: int, critical: int) -> tuple[int, int]:
+    """Keep critical strictly below warning (mirror of agent_quota's rule).
+
+    The CLI normalizes the pair it reads (agent_quota._normalize_threshold_pair)
+    and the page normalizes what it shows (normalizeThresholds in
+    meter-layout.js); the server normalizes too so state() never reports a
+    pair that differs from what the CLI will actually use. Keep all three in
+    sync.
+    """
+    if critical > warning:
+        warning, critical = critical, warning
+    elif critical == warning:
+        critical = warning - 1
+    return max(1, min(99, warning)), max(0, min(98, critical))
+
+
 def display_thresholds(path: Path) -> dict[str, int]:
     """Read the shared thresholds from config.toml's [display] table.
 
-    Clamped into the accepted ranges, with defaults for anything missing,
-    non-integer, or unreadable (the page reports a parse problem separately
-    through configError; the UI stays usable).
+    Clamped into the accepted ranges and normalized (critical strictly below
+    warning), with defaults for anything missing, non-integer, or unreadable
+    (the page reports a parse problem separately through configError; the UI
+    stays usable).
     """
     try:
         with open(path, "rb") as handle:
@@ -482,17 +499,20 @@ def display_thresholds(path: Path) -> dict[str, int]:
         document = {}
     table = document.get(DISPLAY_TABLE)
     table = table if isinstance(table, dict) else {}
-    result: dict[str, int] = {}
+    resolved: dict[str, int] = {}
     for key, default in DISPLAY_DEFAULTS.items():
         raw = table.get(key, table.get(key.replace("-", "_")))
         # TOML integers only: a float, a bool, or a string must not be read
         # two ways by the page and the CLI.
         if isinstance(raw, bool) or not isinstance(raw, int):
-            result[key] = default
+            resolved[key] = default
             continue
         lower, upper = DISPLAY_LIMITS[key]
-        result[key] = max(lower, min(upper, raw))
-    return result
+        resolved[key] = max(lower, min(upper, raw))
+    warning, critical = _normalize_display_pair(
+        resolved["warning-threshold"], resolved["critical-threshold"]
+    )
+    return {"warning-threshold": warning, "critical-threshold": critical}
 
 
 def check_display_threshold(key: str, value: object) -> int:
@@ -511,15 +531,33 @@ def write_display_threshold(path: Path, key: str, value: object) -> int:
     The whole table is rewritten (it has exactly two keys, both written),
     through toml_edit.replace_tables: locked against the CLI and the [gnome]
     mirror, re-parsed before the atomic rename, and preserving everything the
-    table does not own.  Unlike the [gnome] mirror a missing file is created:
-    dropping the user's threshold choice would silently desync the surfaces
-    again, which is the bug this table exists to fix.
+    table does not own.  A single-key write starts from the file's normalized
+    pair and pushes the sibling just far enough to keep critical strictly
+    below warning (the same rule constrainThresholdEdit applies to the page's
+    sliders), so no write can leave an inverted pair behind.  Unlike the
+    [gnome] mirror a missing file (and its directory) is created: dropping the
+    user's threshold choice would silently desync the surfaces again, which is
+    the bug this table exists to fix.
     """
     clamped = check_display_threshold(key, value)
     table = display_thresholds(path)
-    table[key] = clamped
+    warning = table["warning-threshold"]
+    critical = table["critical-threshold"]
+    if key == "warning-threshold":
+        warning = clamped
+        if critical >= warning:
+            critical = warning - 1
+    else:
+        critical = clamped
+        if warning <= critical:
+            warning = critical + 1
+    warning = max(1, min(99, warning))
+    critical = max(0, min(98, critical))
     try:
-        replace_tables(path, {DISPLAY_TABLE: table})
+        replace_tables(path, {DISPLAY_TABLE: {
+            "warning-threshold": warning,
+            "critical-threshold": critical,
+        }})
     except (OSError, ValueError) as error:
         raise DisplayConfigError(f"{path} could not be updated: {error}") from error
     return clamped
@@ -967,7 +1005,10 @@ class App:
             return value
         if key in PROVIDER_ID_LIST_SETTINGS:
             return [item for item in value if item in self.provider_ids]
-        if key in {"hidden-metrics", "metric-options"}:
+        if key in {"hidden-metrics", "metric-options", "topbar-metrics"}:
+            # Pins for a provider the registry no longer knows are noise; a
+            # provider that is merely failing keeps its pin (the prefix is
+            # still a known id).
             return [item for item in value if item.partition(":")[0] in self.provider_ids]
         return value
 

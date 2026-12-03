@@ -43,6 +43,7 @@ import {
     parseWorkspaceOptions,
     normalizeGaugePercentMode,
     orderProviderStatuses,
+    stateFromRemaining,
     textMetricCellHeight,
     topbarIconState,
     topbarMetricKey,
@@ -1085,16 +1086,9 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         if (pct === null || pct === undefined)
             return 'ok';
         // Fallback for backends that predate per-metric state: mirror the
-        // backend rule, including the polarity flip for spend metrics.
+        // backend rule through the same helper, polarity flip included.
         const remaining = isRemaining ? Number(pct) : 100 - Number(pct);
-        const display = this._lastPayload?.display ?? {};
-        const critical = Number(display.critical_threshold ?? 10);
-        const warning = Number(display.warning_threshold ?? 30);
-        if (remaining <= critical)
-            return 'critical';
-        if (remaining <= warning)
-            return 'warning';
-        return 'ok';
+        return stateFromRemaining(remaining, this._lastPayload?.display ?? null);
     }
 
     _iconState(statuses) {

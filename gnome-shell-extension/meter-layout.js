@@ -335,11 +335,15 @@ export function stateFromRemaining(remaining, thresholds = null) {
     const value = Number(remaining);
     if (!Number.isFinite(value))
         return 'ok';
-    const critical = Number(thresholds?.critical_threshold ?? 10);
-    const warning = Number(thresholds?.warning_threshold ?? 30);
-    if (value <= critical)
+    // normalizeThresholds keeps the rule identical to the CLI's
+    // _normalize_threshold_pair (agent_quota.py): an inverted or equal pair,
+    // from a hand-edited file or a strange payload, can never let red swallow
+    // every amber value.
+    const limits = normalizeThresholds(
+        thresholds?.warning_threshold, thresholds?.critical_threshold);
+    if (value <= limits.critical)
         return 'critical';
-    if (value <= warning)
+    if (value <= limits.warning)
         return 'warning';
     return 'ok';
 }

@@ -118,6 +118,24 @@ class GnomeTableTest(unittest.TestCase):
                 f"{raw!r} should fall back to the default",
             )
 
+    def test_an_inverted_pair_is_swapped(self):
+        # A hand-edited critical above warning would otherwise let red swallow
+        # every amber value; both readers normalize instead.
+        config = {"display": {"warning-threshold": 5, "critical-threshold": 20}}
+        self.assertEqual(agent_quota.load_display_thresholds(config), (20, 5))
+
+    def test_an_equal_pair_lowers_critical(self):
+        config = {"display": {"warning-threshold": 10, "critical-threshold": 10}}
+        self.assertEqual(agent_quota.load_display_thresholds(config), (10, 9))
+
+    def test_metric_state_normalizes_an_explicit_pair(self):
+        self.assertEqual(agent_quota.metric_state(15, True, (5, 20)), "warning")
+        self.assertEqual(agent_quota.metric_state(3, True, (5, 20)), "critical")
+        self.assertEqual(agent_quota.metric_state(25, True, (5, 20)), "ok")
+        # Equal pair: critical lowered to warning - 1.
+        self.assertEqual(agent_quota.metric_state(10, True, (10, 10)), "warning")
+        self.assertEqual(agent_quota.metric_state(9, True, (10, 10)), "critical")
+
     def test_thresholds_come_from_the_file_and_are_cached(self):
         self.path.write_text('[display]\nwarning-threshold = 55\n')
         self.assertEqual(agent_quota.display_thresholds(), (55, 10))
@@ -189,6 +207,39 @@ class StatusJsonTest(unittest.TestCase):
         with mock.patch.object(agent_quota, "display_thresholds", return_value=(30, 10)):
             payload = agent_quota._status_json([status])
         self.assertEqual(payload["statuses"][0]["metrics"][0]["state"], "critical")
+
+    def test_zero_balance_credit_gauge_is_critical_not_healthy(self):
+        # An exhausted balance (is_credit, insufficient) is the worst state
+        # there is: the bar renders grey in the popup, but the severity must
+        # not read as healthy.
+        credit = agent_quota.Metric(
+            "Credits", "$0.00", pct=100.0, is_remaining=False,
+            is_credit=True, insufficient=True,
+        )
+        status = agent_quota.ProviderStatus("codex", "Codex", "usage")
+        status.metrics = [credit]
+        with mock.patch.object(agent_quota, "display_thresholds", return_value=(30, 10)):
+            payload = agent_quota._status_json([status])
+        self.assertEqual(payload["statuses"][0]["metrics"][0]["state"], "critical")
+
+    def test_the_payload_pair_is_always_normalized(self):
+        # Even with an inverted pair hand-edited into the file, --json must
+        # never ship thresholds that let red swallow amber.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(
+                "[display]\nwarning-threshold = 5\ncritical-threshold = 20\n"
+            )
+            with mock.patch.object(agent_quota, "CONFIG_PATH", path):
+                agent_quota.reset_display_thresholds()
+                try:
+                    status = agent_quota.ProviderStatus("claude", "Claude", "usage")
+                    payload = agent_quota._status_json([status])
+                finally:
+                    agent_quota.reset_display_thresholds()
+        self.assertEqual(
+            payload["display"], {"warning_threshold": 20, "critical_threshold": 5}
+        )
 
 
 if __name__ == "__main__":

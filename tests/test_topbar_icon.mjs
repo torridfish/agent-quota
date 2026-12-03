@@ -161,6 +161,28 @@ test('stateFromRemaining honours custom thresholds', () => {
     assert.equal(stateFromRemaining('not-a-number', THRESHOLDS), 'ok');
 });
 
+test('an inverted or equal payload pair cannot let red swallow amber', () => {
+    // Same rule as the CLI's _normalize_threshold_pair: the payload is
+    // normalized by the backend, but a strange one must stay safe.
+    const inverted = {warning_threshold: 5, critical_threshold: 20};
+    assert.equal(stateFromRemaining(15, inverted), 'warning');
+    assert.equal(stateFromRemaining(3, inverted), 'critical');
+    assert.equal(stateFromRemaining(25, inverted), 'ok');
+    const equal = {warning_threshold: 10, critical_threshold: 10};
+    assert.equal(stateFromRemaining(10, equal), 'warning');
+    assert.equal(stateFromRemaining(9, equal), 'critical');
+    // Missing keys fall back to 30/10.
+    assert.equal(stateFromRemaining(25, {}), 'warning');
+    assert.equal(stateFromRemaining(5, null), 'critical');
+});
+
+test('a zero-balance credit gauge drives the icon critical', () => {
+    const statuses = [status('codex', 'Business', [
+        {label: 'Credits', pct: 100, is_remaining: false, is_credit: true, insufficient: true},
+    ])];
+    assert.equal(topbarIconState(statuses, {mode: 'worst', thresholds: THRESHOLDS}), 'critical');
+});
+
 test('empty status list leaves the icon uncoloured', () => {
     assert.equal(topbarIconState([], {mode: 'worst', thresholds: THRESHOLDS}), 'ok');
     assert.equal(topbarIconState(undefined, {mode: 'average', thresholds: THRESHOLDS}), 'ok');

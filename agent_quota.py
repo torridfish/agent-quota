@@ -144,12 +144,29 @@ def _clamp_int(raw: object, key: str) -> int | None:
     return max(lower, min(upper, raw))
 
 
+def _normalize_threshold_pair(warning: int, critical: int) -> tuple[int, int]:
+    """Return (warning, critical) with critical strictly below warning.
+
+    A hand-edited inverted pair is swapped; an equal pair keeps the warning
+    value and lowers critical by one, so red can never swallow every amber
+    value. This is the same rule the GNOME helpers apply (normalizeThresholds
+    in gnome-shell-extension/meter-layout.js); keep the two in sync.
+    """
+    if critical > warning:
+        warning, critical = critical, warning
+    elif critical == warning:
+        critical = warning - 1
+    return max(1, min(99, warning)), max(0, min(98, critical))
+
+
 def load_display_thresholds(config: dict | None = None) -> tuple[int, int]:
     """Return (warning, critical) remaining-percent thresholds from [display].
 
     The settings page writes dashed keys (warning-threshold); accept the
     underscore spelling too, since that is what hand edits tend to use. The
-    dashed key wins when both are present.
+    dashed key wins when both are present. The pair comes back normalized
+    (critical strictly below warning), so every consumer compares against the
+    same sane pair no matter what the file said.
     """
     table = (config or {}).get("display")
     table = table if isinstance(table, dict) else {}
@@ -158,7 +175,9 @@ def load_display_thresholds(config: dict | None = None) -> tuple[int, int]:
         raw = table.get(DISPLAY_KEYS[key], table.get(key))
         value = _clamp_int(raw, key)
         resolved[key] = default if value is None else value
-    return resolved["warning_threshold"], resolved["critical_threshold"]
+    return _normalize_threshold_pair(
+        resolved["warning_threshold"], resolved["critical_threshold"]
+    )
 
 
 def display_thresholds() -> tuple[int, int]:
@@ -201,6 +220,9 @@ def metric_state(
     if remaining is None:
         return "ok"
     warning, critical = thresholds or display_thresholds()
+    # Normalize here too: callers may hand an explicit pair (tests, older
+    # integrations), and an inverted pair must never let red swallow amber.
+    warning, critical = _normalize_threshold_pair(warning, critical)
     if remaining <= critical:
         return "critical"
     if remaining <= warning:
