@@ -51,14 +51,6 @@ export function gaugeTone(percent, settings) {
     return thresholdState(percent, settings['warning-threshold'], settings['critical-threshold']);
 }
 
-export function gridOptions(settings) {
-    return popupGeometry(settings);
-}
-
-export function drawGauge(canvas, options, settings, percent = 72, colours = undefined) {
-    drawPopupGauge(canvas, options, settings, percent, colours);
-}
-
 // Remembered metrics contain labels only. These adapters always emit text
 // values, including DeepSeek and Moonshot labels that are currency codes.
 const TEXT_SAMPLES = new Map([
