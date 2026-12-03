@@ -2233,6 +2233,22 @@ class ConfigErrorReportingTests(unittest.TestCase):
             self.assertIsNone(app.state()["configError"])
             self.assertFalse(path.exists())
 
+    def test_state_includes_enabled_providers_without_remembered_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["copilot", "codex", "claude"]\n')
+            app = self.app(path)
+            app.providers = [{"id": provider} for provider in ("copilot", "codex", "claude")]
+            app.backend.values["codex-workspace-options"] = ['{"id": "team", "label": "Codex Team"}']
+
+            state = app.state()
+
+        self.assertEqual(state["cliEnabled"], ["copilot", "codex", "claude"])
+        self.assertEqual(state["providers"], app.providers)
+        self.assertEqual(state["metricOptions"], {"claude": ["5h"]})
+        self.assertEqual(state["settings"]["metric-options"], ["claude:5h"])
+        self.assertEqual(state["workspaces"], [{"id": "team", "label": "Codex Team"}])
+
     def test_state_parses_config_once_for_both_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "config.toml"

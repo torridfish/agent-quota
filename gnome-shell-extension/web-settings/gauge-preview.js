@@ -10,6 +10,7 @@ import {
     thresholdState,
     widgetCellHeight,
 } from '../meter-layout.js';
+import {h} from './ui.js';
 
 // Same colours as stylesheet.css (.agent-quota-meter-fill.ok/warning/critical),
 // but read from the CSS tokens so a preview ring and the slider that configures
@@ -57,6 +58,17 @@ export function gridOptions(settings) {
 /** Draw one gauge on the Layout canvas: the popup ring, cropped like the popup. */
 export function drawGauge(canvas, options, settings, percent = 72, colours = undefined) {
     drawPopupGauge(canvas, options, settings, percent, colours);
+}
+
+export function unavailableGauge(placeholder, geometry, settings, origin = {x: 0, y: 0}) {
+    const canvas = h('canvas', {'aria-hidden': 'true'});
+    drawPopupGauge(canvas, geometry, settings, null);
+    return h('div', {
+        class: 'preview-gauge-unavailable',
+        style: `left:${placeholder.x - origin.x}px;top:${placeholder.y - origin.y}px;`
+            + `width:${placeholder.width}px;height:${placeholder.height}px;`
+            + `font-size:${geometry.labelFont}px;gap:${geometry.metricSpacing}px;`,
+    }, canvas, h('span', {text: 'No gauge data'}));
 }
 
 /**
@@ -134,6 +146,8 @@ export function drawPopupGauge(canvas, geometry, settings, percent, colours = ga
     context.beginPath();
     context.arc(cx, centerY, radius, GAUGE_START_ANGLE, GAUGE_END_ANGLE);
     context.stroke();
+    if (percent === null)
+        return;
     const shown = flooredPercent(percent);
     const arc = gaugeArcAngles(shown, stroke, radius);
     if (arc) {
