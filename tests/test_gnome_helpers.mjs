@@ -251,7 +251,11 @@ test('extension renders headers through provider-header.js and the settings', ()
     assert.match(extensionSource, /import \{providerFailureMessage, providerHeaderLabels\} from '\.\/provider-header\.js';/);
     assert.match(extensionSource, /providerHeaderLabels\(status, options\)/);
     assert.match(extensionSource, /_providerHeader\(status, options\)/);
+    assert.match(extensionSource, /accessible_name: accessibleName/);
+    assert.match(extensionSource, /title \|\| user \? 'agent-quota-header-with-label' : ''/);
     // The generic `changed` fallback rerenders from the cached payload.
+    assert.match(extensionSource, /this\._settings\.connect\('changed', [^\n]*\n[\s\S]*?this\._renderCurrent\(\);\n        \}\);/);
+    assert.match(extensionSource, /_renderCurrent\(\) \{\n        if \(this\._lastPayload\)\n            this\._renderPayload\(this\._lastPayload\);/);
     for (const key of ['show-card-title', 'show-user-info', 'show-org-name']) {
         assert.ok(extensionSource.includes(`get_boolean('${key}')`));
         assert.ok(!extensionSource.includes(`key === '${key}'`));

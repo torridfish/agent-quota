@@ -393,11 +393,14 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     }
 
     _providerHeader(status, options) {
-        const titleRow = new St.BoxLayout({x_expand: true});
-        const providerIcon = this._providerIcon(status.key);
+        const {title, user} = providerHeaderLabels(status, options);
+        const titleRow = new St.BoxLayout({
+            x_expand: true,
+            style_class: title || user ? 'agent-quota-header-with-label' : '',
+        });
+        const providerIcon = this._providerIcon(status.key, status.name || PROVIDER_NAMES[status.key]);
         if (providerIcon)
             titleRow.add_child(providerIcon);
-        const {title, user} = providerHeaderLabels(status, options);
         if (title) {
             const providerLabel = new St.Label({
                 text: title,
@@ -792,7 +795,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         }
     }
 
-    _providerIcon(provider) {
+    _providerIcon(provider, accessibleName) {
         const file = this._extensionDir.get_child('icons')
             .get_child(`provider-${provider}-symbolic.svg`);
         if (!file.query_exists(null))
@@ -810,6 +813,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         });
         box.add_child(new St.Icon({
             gicon: Gio.FileIcon.new(file),
+            accessible_name: accessibleName,
             icon_size: 18,
             style_class: 'agent-quota-provider-icon',
             x_align: Clutter.ActorAlign.CENTER,

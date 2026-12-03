@@ -84,6 +84,9 @@
 .agent-quota-provider-icon-box {
     width: 18px;
     height: 18px;
+}
+
+.agent-quota-header-with-label .agent-quota-provider-icon-box {
     margin-right: 2px;
 }
 
