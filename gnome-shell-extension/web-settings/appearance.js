@@ -7,6 +7,7 @@ import {
     metricMap,
     previewedSettings,
     previewSetting,
+    providerTitle,
     saveChange,
     saveLayoutColumns,
     saveSetting,
@@ -157,7 +158,7 @@ function liveSampleCard() {
         const settings = previewedSettings();
         const geo = popupGeometry(settings);
         const headerOptions = {
-            showCardTitle: settings['show-card-title'],
+            showCardTitle: settings['show-card-title'] ?? true,
             showOrgName: Boolean(settings['show-org-name']),
             showUserInfo: Boolean(settings['show-user-info']),
         };
@@ -192,7 +193,7 @@ function liveSampleCard() {
             const {title, user} = providerHeaderLabels(
                 {key: providerId, plan, user: 'you@example.com'}, headerOptions);
             const header = h('div', {class: 'sample-header'},
-                icon(providerId),
+                icon(providerId, providerTitle(providerId)),
                 title ? h('span', {class: 'sample-plan', text: title}) : null,
                 user ? h('span', {class: 'sample-user', text: user}) : null);
             header.style.cssText = `left:${provider.header.x}px;top:${provider.header.y}px;`

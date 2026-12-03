@@ -27,10 +27,10 @@ export function h(tag, props = {}, ...children) {
     return element;
 }
 
-export function icon(provider) {
+export function icon(provider, alt = '') {
     return h('img', {
         src: `/icons/provider-${provider}-symbolic.svg`,
-        alt: '',
+        alt,
         loading: 'lazy',
     });
 }

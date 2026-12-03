@@ -147,7 +147,7 @@ test('Appearance renders and saves icon-only headers and restores dependent choi
         createTextNode: text => Object.assign(new AppearanceElement('#text'), {textContent: text}),
     };
     const log = installServer();
-    hydrate(baseData({'show-org-name': false}));
+    hydrate(workspaceData({'show-org-name': false}));
     const content = new AppearanceElement('main');
     renderAppearance(content);
 
@@ -172,23 +172,30 @@ test('Appearance renders and saves icon-only headers and restores dependent choi
     };
 
     assert.equal(title.checked, true, 'older settings snapshots show titles by default');
-    assert.deepEqual(plans(), ['Team', 'Business']);
-    assert.equal(content.querySelectorAll('.sample-user').length, 2);
+    assert.equal(title.attributes.get('role'), 'switch');
+    const titleLabel = content.querySelectorAll('.row-title')
+        .find(label => label.textContent === 'Show card titles');
+    assert.equal(title.attributes.get('aria-labelledby'), titleLabel.attributes.get('id'));
+    assert.deepEqual(plans(), ['Team', 'Business', 'Business']);
+    assert.equal(content.querySelectorAll('.sample-user').length, 3);
     const hiding = toggleTitle(false);
     assert.equal(org.disabled, true);
     assert.equal(user.disabled, true);
     const headers = content.querySelectorAll('.sample-header');
-    assert.equal(headers.length, 2);
+    assert.equal(headers.length, 3);
     for (const header of headers)
         assert.deepEqual(header.children.map(child => child.tag), ['img']);
+    assert.deepEqual(headers.map(header => header.children[0].attributes.get('alt')),
+        ['Claude', 'Codex', 'Codex']);
+    assert.deepEqual(state.layout.providers.map(card => card.id), ['claude', CODEX_ID_A, CODEX_ID_B]);
     assert.equal(await hiding, true);
     assert.equal(await toggleTitle(true), true);
     assert.equal(org.disabled, false);
     assert.equal(org.checked, false);
     assert.equal(user.disabled, false);
     assert.equal(user.checked, true);
-    assert.deepEqual(plans(), ['Team', 'Business']);
-    assert.equal(content.querySelectorAll('.sample-user').length, 2);
+    assert.deepEqual(plans(), ['Team', 'Business', 'Business']);
+    assert.equal(content.querySelectorAll('.sample-user').length, 3);
     assert.deepEqual(log.finished, [false, true].map(value => ({
         path: '/api/settings', payload: {key: 'show-card-title', value},
     })));
