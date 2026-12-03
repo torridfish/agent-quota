@@ -35,6 +35,21 @@ from providers.metrics import (
 
 CONFIG_PATH = Path("~/.config/agent-quota/config.toml").expanduser()
 
+# Display severity thresholds. They live in their own [display] table so each
+# writer owns exactly one table: the settings mirror owns [gnome], the shared
+# thresholds own [display]. Both the CLI and the popup read them here, so the
+# terminal tables, the gauges, and the top-bar icon use one set of numbers.
+DISPLAY_KEYS = {
+    "warning_threshold": "warning-threshold",
+    "critical_threshold": "critical-threshold",
+}
+DISPLAY_DEFAULTS = {"warning_threshold": 30, "critical_threshold": 10}
+DISPLAY_RANGES = {"warning_threshold": (1, 99), "critical_threshold": (0, 98)}
+_STATE_COLOR = {"ok": "green", "warning": "yellow", "critical": "red"}
+# Thresholds resolved once per run (and once per --watch frame); None means
+# "not loaded yet".
+_THRESHOLDS: tuple[int, int] | None = None
+
 
 @dataclass(frozen=True)
 class ProviderMeta:
@@ -111,6 +126,86 @@ PROVIDER_META: dict[str, ProviderMeta] = {
         "Moonshot API key",
     ),
 }
+
+
+# ===== Display severity (one source for the CLI, the JSON payload, and the popup) =====
+
+
+def _clamp_int(raw: object, key: str) -> int | None:
+    """`raw` clamped into the key's range, or None unless it is a TOML integer.
+
+    Only a real int is accepted: a float (25.9), inf or NaN, a bool, a string
+    or a list must not be read two ways by the two surfaces, and math on a
+    non-finite float would otherwise raise.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    lower, upper = DISPLAY_RANGES[key]
+    return max(lower, min(upper, raw))
+
+
+def load_display_thresholds(config: dict | None = None) -> tuple[int, int]:
+    """Return (warning, critical) remaining-percent thresholds from [display].
+
+    The settings page writes dashed keys (warning-threshold); accept the
+    underscore spelling too, since that is what hand edits tend to use. The
+    dashed key wins when both are present.
+    """
+    table = (config or {}).get("display")
+    table = table if isinstance(table, dict) else {}
+    resolved: dict[str, int] = {}
+    for key, default in DISPLAY_DEFAULTS.items():
+        raw = table.get(DISPLAY_KEYS[key], table.get(key))
+        value = _clamp_int(raw, key)
+        resolved[key] = default if value is None else value
+    return resolved["warning_threshold"], resolved["critical_threshold"]
+
+
+def display_thresholds() -> tuple[int, int]:
+    """Thresholds for this process, loaded from config.toml once.
+
+    Uses the run's config snapshot (see _config_scope), so a run never mixes
+    provider selection from one read with thresholds from another.
+    """
+    global _THRESHOLDS
+    if _THRESHOLDS is None:
+        _THRESHOLDS = load_display_thresholds(load_config_raw())
+    return _THRESHOLDS
+
+
+def reset_display_thresholds() -> None:
+    """Drop the cached thresholds; tests and long-lived callers need this."""
+    global _THRESHOLDS
+    _THRESHOLDS = None
+
+
+def remaining_percent(pct: float | None, is_remaining: bool) -> float | None:
+    """Normalize a metric to "percent of quota still available"."""
+    if pct is None:
+        return None
+    value = float(pct) if is_remaining else 100.0 - float(pct)
+    return max(0.0, min(100.0, value))
+
+
+def metric_state(
+    pct: float | None,
+    is_remaining: bool,
+    thresholds: tuple[int, int] | None = None,
+) -> str:
+    """Severity of a single gauge: ok, warning, or critical.
+
+    `is_remaining=False` metrics (pay-as-you-go spend) are inverted first, so a
+    nearly-spent balance is critical instead of looking comfortably full.
+    """
+    remaining = remaining_percent(pct, is_remaining)
+    if remaining is None:
+        return "ok"
+    warning, critical = thresholds or display_thresholds()
+    if remaining <= critical:
+        return "critical"
+    if remaining <= warning:
+        return "warning"
+    return "ok"
 
 
 # ===== Normalized data model =====
@@ -1484,17 +1579,10 @@ class _UsageBar:
             return "grey35"
         if self.muted:
             return "#6f8f78"
-        if is_remaining:
-            if self.pct > 30:
-                return "green"
-            if self.pct > 10:
-                return "yellow"
-            return "red"
-        if self.pct < 70:
-            return "green"
-        if self.pct < 90:
-            return "yellow"
-        return "red"
+        # The same rule the popup gauges and the top-bar icon follow: a
+        # spend-based bar is inverted first, so a nearly spent balance reads
+        # red instead of comfortably green.
+        return _STATE_COLOR[metric_state(self.pct, is_remaining)]
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
@@ -1772,9 +1860,20 @@ def render_tables(statuses: list[ProviderStatus], *, show_user: bool = True):
 
 
 def _status_json(statuses: list[ProviderStatus]) -> dict:
-    """Return a stable, dependency-free representation for desktop clients."""
+    """Return a stable, dependency-free representation for desktop clients.
+
+    Every metric carries its severity (`state`) and its normalized remaining
+    percent, and the payload repeats the resolved thresholds in `display`, so
+    a client never has to re-derive the polarity or the rules.
+    """
+    warning, critical = display_thresholds()
+    thresholds = (warning, critical)
     return {
         "updated_at": datetime.now(timezone.utc).isoformat(),
+        "display": {
+            "warning_threshold": warning,
+            "critical_threshold": critical,
+        },
         "statuses": [
             {
                 "key": status.key,
@@ -1791,6 +1890,8 @@ def _status_json(statuses: list[ProviderStatus]) -> dict:
                         "label": metric.label,
                         "value": metric.value,
                         "pct": metric.pct,
+                        "state": metric_state(metric.pct, metric.is_remaining, thresholds),
+                        "remaining": remaining_percent(metric.pct, metric.is_remaining),
                         "reset": metric.reset,
                         "is_remaining": metric.is_remaining,
                         "muted": metric.muted,
@@ -1902,6 +2003,9 @@ def main() -> int:
     try:
         with Live(console=console, refresh_per_second=4, screen=True) as live:
             while True:
+                # The settings page can retune the shared [display] thresholds
+                # between frames; re-read them so a long --watch follows.
+                reset_display_thresholds()
                 statuses = fetch_all(providers, browsers, provider_browsers)
                 live.update(render_tables(statuses, show_user=show_user))
                 time.sleep(interval)

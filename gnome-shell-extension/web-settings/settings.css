@@ -577,6 +577,34 @@ select { min-width: 160px; cursor: pointer; }
 .pill.muted { background: var(--surface-subtle); color: var(--muted); }
 .pill.warn { background: rgba(177, 116, 22, 0.15); color: var(--warning); }
 
+/* Top bar gauge picker (Appearance): one checkbox per detected gauge. */
+.gauge-toggle-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.gauge-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-strong);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.12s, background 0.12s;
+}
+.gauge-toggle:hover { border-color: var(--accent); background: var(--accent-soft); }
+.gauge-toggle:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.gauge-toggle input { accent-color: var(--accent); margin: 0; }
+
 .error-box {
   padding: 14px;
   border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);

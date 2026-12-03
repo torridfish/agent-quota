@@ -725,10 +725,14 @@ test('constrainThresholdEdit pushes the other slider to keep red below amber', (
         {'warning-threshold': 95, 'critical-threshold': 30});
 });
 
-test('extension wires the hidden-metrics migration and thresholds', () => {
+test('extension wires the hidden-metrics migration and the top bar icon', () => {
     assert.ok(extensionSource.includes("connect('changed::hidden-metrics'"));
     assert.ok(extensionSource.includes('this._settings.disconnect(this._hiddenMetricsSignal)'));
-    assert.ok(extensionSource.includes('thresholdState('));
+    // The icon severity comes from the payload's per-metric state and the
+    // shared [display] thresholds, not from GSettings.
+    assert.ok(extensionSource.includes('topbarIconState('));
+    assert.ok(extensionSource.includes("_settings.get_string('topbar-icon-mode')"));
+    assert.ok(!extensionSource.includes("get_int('warning-threshold')"));
 });
 
 // --- mergeMetricOptions keeps gauges of providers the Layout editor removed ---

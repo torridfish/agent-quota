@@ -599,5 +599,151 @@ class WriteGnomeSectionThroughScannerTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
 
 
+class ReplaceTablesTests(unittest.TestCase):
+    """toml_edit.replace_tables: the settings page's writer for the [display] table.
+
+    The table is owned wholesale (comments inside it are not preserved), every
+    other byte survives, and the new text must re-parse before the atomic
+    rename, so an ambiguous file is refused instead of corrupted.
+    """
+
+    def test_creating_a_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            toml_edit.replace_tables(path, {"display": {"warning-threshold": 30}})
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"], {"warning-threshold": 30}
+            )
+
+    def test_replacing_the_table_keeps_everything_else(self) -> None:
+        initial = (
+            "# top\n"
+            'enabled = ["claude"]\n'
+            "\n[gnome]\n"
+            "layout-gap = 6 # keep\n"
+            "\n[display]\n"
+            "warning-threshold = 30\n"
+            "# a comment inside the owned table goes with it\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(initial)
+            toml_edit.replace_tables(path, {"display": {"warning-threshold": 20, "critical-threshold": 4}})
+            text = path.read_text()
+            parsed = tomllib.loads(text)
+            self.assertEqual(parsed["display"], {"warning-threshold": 20, "critical-threshold": 4})
+            self.assertEqual(parsed["gnome"], {"layout-gap": 6})
+            self.assertEqual(parsed["enabled"], ["claude"])
+            for fragment in ("# top\n", "layout-gap = 6 # keep\n"):
+                self.assertIn(fragment, text)
+            # The whole table belongs to the caller, its comment included.
+            self.assertNotIn("inside the owned table", text)
+
+    def test_blank_lines_between_tables_survive(self) -> None:
+        initial = "[display]\na = 1\n\n# tail comment of the table\n\n\n[gnome]\nb = 2\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(initial)
+            toml_edit.replace_tables(path, {"display": {"c": 3}})
+            # The comment belongs to the owned table and goes with it; the
+            # blank separators around it stay.
+            self.assertEqual(
+                path.read_text(),
+                "[display]\nc = 3\n\n\n[gnome]\nb = 2\n",
+            )
+
+    def test_table_order_and_position_are_preserved(self) -> None:
+        initial = "[display]\na = 1\n\n[gnome]\nb = 2\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(initial)
+            toml_edit.replace_tables(path, {"display": {"c": 3}})
+            self.assertEqual(path.read_text(), "[display]\nc = 3\n\n[gnome]\nb = 2\n")
+
+    def test_an_appended_table_is_separated_from_the_last_line(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n')
+            toml_edit.replace_tables(path, {"display": {"warning-threshold": 30}})
+            self.assertEqual(
+                path.read_text(),
+                'enabled = ["claude"]\n\n[display]\nwarning-threshold = 30\n',
+            )
+
+    def test_multiline_values_inside_the_table_are_replaced_whole(self) -> None:
+        initial = "[other]\nkeep = 1\n\n[display]\nold = [\n  1,\n  2,\n]\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(initial)
+            toml_edit.replace_tables(path, {"display": {"warning-threshold": 10}})
+            parsed = tomllib.loads(path.read_text())
+            self.assertEqual(parsed["display"], {"warning-threshold": 10})
+            self.assertEqual(parsed["other"], {"keep": 1})
+
+    def test_crlf_is_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_bytes(b'enabled = ["a"]\r\n[display]\r\nwarning-threshold = 30\r\n')
+            toml_edit.replace_tables(path, {"display": {"warning-threshold": 25}})
+            self.assertEqual(
+                path.read_bytes(),
+                b'enabled = ["a"]\r\n[display]\r\nwarning-threshold = 25\r\n',
+            )
+
+    def test_permissions_are_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("[display]\nx = 1\n")
+            path.chmod(0o640)
+            toml_edit.replace_tables(path, {"display": {"x": 2}})
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+
+    def test_duplicate_headers_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("[display]\na = 1\n[display]\nb = 2\n")
+            with self.assertRaises(ValueError):
+                toml_edit.replace_tables(path, {"display": {"x": 1}})
+            self.assertEqual(path.read_text(), "[display]\na = 1\n[display]\nb = 2\n")
+
+    def test_an_array_of_tables_header_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("[[display]]\na = 1\n")
+            with self.assertRaises(ValueError):
+                toml_edit.replace_tables(path, {"display": {"x": 1}})
+
+    def test_a_root_inline_table_of_the_same_name_cannot_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("display = {a = 1}\n")
+            with self.assertRaises(ValueError):
+                toml_edit.replace_tables(path, {"display": {"x": 1}})
+            self.assertEqual(path.read_text(), "display = {a = 1}\n")
+
+    def test_an_unparseable_file_is_left_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("enabled = [\n")
+            with self.assertRaises(ValueError):
+                toml_edit.replace_tables(path, {"display": {"x": 1}})
+            self.assertEqual(path.read_text(), "enabled = [\n")
+
+    def test_the_written_values_must_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("[display]\nwarning-threshold = 30\n")
+            # Simulate a rewrite that silently dropped the requested value: the
+            # re-parse check must refuse the write, so a reader never sees a
+            # table that does not say what the caller asked for.
+            with mock.patch.object(
+                toml_edit, "replace_named_tables", return_value="[display]\nother = 1\n"
+            ), self.assertRaises(ValueError):
+                toml_edit.replace_tables(path, {"display": {"warning-threshold": 20}})
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"], {"warning-threshold": 30}
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

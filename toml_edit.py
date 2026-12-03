@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import tempfile
+import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,6 +25,28 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX hosts have no flock
     fcntl = None  # type: ignore[assignment]
+
+# `[table]` or `["quoted table"]`; array-of-tables entries are rejected by
+# :func:`replace_tables` (a `[[table]]` next to `[table]` would define it twice).
+_TABLE_HEADER = re.compile(
+    r"^\s*\[(?P<array>\[)?\s*(?P<name>[^\[\]]+?)\s*\]?\]\s*(?:#.*)?$"
+)
+
+
+def table_header(line: str) -> tuple[str | None, bool]:
+    """(table name, is array-of-tables) of a `[table]` header line, else (None, False).
+
+    The name comes back without its surrounding quotes. Only real header lines
+    match; a `[`-led line inside a multi-line value is a continuation, and the
+    caller only inspects the first line of a logical entry anyway.
+    """
+    match = _TABLE_HEADER.match(line)
+    if match is None:
+        return None, False
+    name = match.group("name").strip()
+    if len(name) >= 2 and name[0] == name[-1] and name[0] in "\"'":
+        name = name[1:-1]
+    return name, match.group("array") is not None
 
 
 def scan_line(line: str, ml_delim: str | None, depth: int) -> tuple[str | None, int]:
@@ -357,3 +381,167 @@ def save_secret_value(path: Path, key: str, value: str, header: str = DEFAULT_SE
             reason = getattr(error, "strerror", None) or str(error)
             raise SecretFileUnreadable(f"{path} could not be read, leaving it unchanged: {reason}") from error
         atomic_write_text(path, upsert_secret_value(text, key, value), 0o600)
+
+
+# ===== owned-table writer =====
+
+
+_TOML_ESCAPES = {
+    '"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t",
+    "\n": "\\n", "\f": "\\f", "\r": "\\r",
+}
+
+
+def toml_string(value: str) -> str:
+    """Render `value` as a TOML basic string.
+
+    json.dumps is not usable here: it writes non-BMP characters as surrogate
+    pair escapes, which TOML rejects as non-scalar values.  Non-ASCII text is
+    emitted literally instead (the file is UTF-8).
+    """
+    out = ['"']
+    for char in value:
+        code = ord(char)
+        if char in _TOML_ESCAPES:
+            out.append(_TOML_ESCAPES[char])
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04X}")
+        elif 0xD800 <= code <= 0xDFFF:
+            raise ValueError("cannot represent a lone surrogate in TOML")
+        else:
+            out.append(char)
+    out.append('"')
+    return "".join(out)
+
+
+def toml_value(value: object) -> str:
+    """Render a scalar or a list of scalars as a TOML literal."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError(f"cannot represent {value!r} in TOML")
+        return repr(value)
+    if isinstance(value, str):
+        return toml_string(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(item) for item in value) + "]"
+    raise ValueError(f"cannot represent {type(value).__name__} in TOML")
+
+
+def _render_table_body(values: dict[str, object]) -> list[str]:
+    return [f"{key} = {toml_value(values[key])}" for key in sorted(values)]
+
+
+def _read_for_replace(path: Path) -> str:
+    """Current text of `path`; invalid content is an error, never silence.
+
+    A missing file comes back empty so a first write can create it.
+    """
+    try:
+        with open(path, encoding="utf-8", newline="") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return ""
+    except OSError as error:
+        reason = getattr(error, "strerror", None) or str(error)
+        raise ValueError(f"{path} could not be read ({reason}), leaving it unchanged") from error
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path} is not valid UTF-8, leaving it unchanged: {error}") from error
+
+
+def replace_named_tables(contents: str, tables: dict[str, dict[str, object]]) -> str:
+    """Replace each named table wholesale, leaving every other byte alone.
+
+    The writer owns whole tables only: the settings page owns `[display]`, the
+    `[gnome]` mirror keeps its own key-level writer.  A named table that exists
+    is rewritten with exactly the keys given (the whole table belongs to the
+    caller); one that does not is appended at the end.  Comments, tables and
+    root keys the caller does not name are preserved verbatim, as is the file's
+    newline style.  A duplicate header of the same name and an array-of-tables
+    header raise ValueError before anything is written; any other ambiguity
+    (a root inline table or dotted keys of the same name, which would define
+    the table twice) is caught by the re-parse in :func:`replace_tables`.
+    """
+    lines, newline = split_lines(contents)
+    entries = logical_entries(lines)
+    rendered: dict[str, list[str]] = {}
+    for name, values in tables.items():
+        if not name or name != name.strip() or any(ch in name for ch in "[]#.\"'"):
+            raise ValueError(f"unsupported table name: {name!r}")
+        rendered[name] = _render_table_body(values)
+
+    out: list[str] = []
+    seen: set[str] = set()
+    skipping = False
+    pending_blanks: list[list[str]] = []
+    for first, last in entries:
+        name, is_array = table_header(lines[first])
+        if name is not None:
+            # Blank lines between tables belong to no key; keep them as the
+            # separator so the file stays readable after the replacement.
+            out.extend(pending_blanks)
+            pending_blanks = []
+            skipping = False
+            if name in rendered:
+                if is_array:
+                    raise ValueError(
+                        f"config.toml defines [{name}] as an array of tables ([[{name}]]); "
+                        f"convert it to a plain [{name}] table so it can be replaced"
+                    )
+                if name in seen:
+                    raise ValueError(f"config.toml defines the table [{name}] twice")
+                seen.add(name)
+                # The header owns every entry until the next header: replace
+                # the table body wholesale, comments and all.
+                skipping = True
+                out.append(lines[first])
+                out.extend(rendered[name])
+                continue
+        elif skipping:
+            if not any(line.strip() for line in lines[first:last]):
+                pending_blanks.extend(lines[first:last])
+            else:
+                pending_blanks = []
+            continue
+        out.extend(lines[first:last])
+    out.extend(pending_blanks)
+    for name, body in rendered.items():
+        if name not in seen:
+            out.extend(([""] if out else []) + [f"[{name}]"] + body)
+    result = join_lines(out, newline)
+    if contents and not contents.endswith("\n"):
+        result = result.removesuffix(newline)
+    return result
+
+
+def replace_tables(path: Path, tables: dict[str, dict[str, object]]) -> None:
+    """Persist each named table of `path` atomically (the settings page's writer).
+
+    The read-modify-write runs under the advisory :func:`file_lock` shared with
+    the CLI and the `[gnome]` mirror, and the replacement is written only after
+    the new text re-parses as valid TOML and carries exactly the requested
+    values, so a reader never sees a half-written document and an ambiguous
+    file (a root inline table or dotted keys of a managed name) is refused
+    instead of corrupted.  The file is replaced atomically with its previous
+    permissions; a missing file is created (mode 0644), because unlike the
+    `[gnome]` mirror a `[display]` write must not be silently dropped when the
+    user has not run `agent-quota setup` yet.
+    """
+    path = Path(path)
+    with file_lock(path):
+        contents = _read_for_replace(path)
+        updated = replace_named_tables(contents, tables)
+        try:
+            parsed = tomllib.loads(updated)
+        except tomllib.TOMLDecodeError as error:
+            raise ValueError(f"refusing to write invalid TOML to {path}: {error}") from error
+        for name, values in tables.items():
+            section = parsed.get(name)
+            if section != values:
+                raise ValueError(
+                    f"refusing to write {path}: the [{name}] table did not round-trip"
+                )
+        atomic_write_text(path, updated, 0o644, preserve_mode=True)
