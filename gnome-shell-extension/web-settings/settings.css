@@ -546,8 +546,10 @@ select { min-width: 160px; cursor: pointer; }
 .row-range .range input[type="range"] { flex: 1 1 auto; width: auto; }
 .row-range .row-control { flex: 0 0 auto; }
 .row-range .row-desc { max-width: none; }
-.row.is-disabled .row-title { color: var(--muted); }
-.row.is-disabled .row-desc { opacity: 0.7; }
+.row.is-disabled .row-title,
+.appearance-controls .row:has(.switch input:disabled) .row-title { color: var(--muted); }
+.row.is-disabled .row-desc,
+.appearance-controls .row:has(.switch input:disabled) .row-desc { opacity: 0.7; }
 .row.is-disabled .range-value { opacity: 0.6; }
 .row-note {
   display: flex;

@@ -14,6 +14,7 @@ import {
 } from './store.js';
 import {constrainThresholdEdit, isFullPercent, normalizeThresholds} from '../meter-layout.js';
 import {layoutGrid, MAX_LAYOUT_COLUMNS, normalizeLayoutColumns} from '../layout-model.js';
+import {providerHeaderLabels} from '../provider-header.js';
 import {drawPopupGauge, gaugeColours, popupGeometry} from './gauge-preview.js';
 import {
     h,
@@ -155,8 +156,11 @@ function liveSampleCard() {
         // Saved settings plus any slider value still being dragged.
         const settings = previewedSettings();
         const geo = popupGeometry(settings);
-        const showUser = Boolean(settings['show-user-info']);
-        const showOrg = Boolean(settings['show-org-name']);
+        const headerOptions = {
+            showCardTitle: settings['show-card-title'],
+            showOrgName: Boolean(settings['show-org-name']),
+            showUserInfo: Boolean(settings['show-user-info']),
+        };
         const showResetFull = Boolean(settings['show-reset-when-full-global']);
         const colours = gaugeColours();
         const {layout, metrics} = previewModel(settings);
@@ -183,12 +187,14 @@ function liveSampleCard() {
 
             const providerId = cardProviderId(provider.id);
             let plan = SAMPLE_PLANS[providerId] ?? cardInfo(provider.id).title;
-            if (showOrg && (providerId === 'claude' || providerId === 'codex'))
+            if (providerId === 'claude' || providerId === 'codex')
                 plan = `${plan} (Acme)`;
+            const {title, user} = providerHeaderLabels(
+                {key: providerId, plan, user: 'you@example.com'}, headerOptions);
             const header = h('div', {class: 'sample-header'},
                 icon(providerId),
-                h('span', {class: 'sample-plan', text: plan}),
-                showUser ? h('span', {class: 'sample-user', text: 'you@example.com'}) : null);
+                title ? h('span', {class: 'sample-plan', text: title}) : null,
+                user ? h('span', {class: 'sample-user', text: user}) : null);
             header.style.cssText = `left:${provider.header.x}px;top:${provider.header.y}px;`
                 + `width:${provider.header.width}px;height:${provider.header.height}px;`;
             inner.append(header);
@@ -453,23 +459,34 @@ export function renderAppearance(container) {
             }),
     );
 
+    const showCardTitle = settings['show-card-title'] ?? true;
+    const titleDependent = {disabled: !showCardTitle};
+    const userSwitch = switchControl(settings['show-user-info'], value => {
+        const saving = saveSetting('show-user-info', value);
+        sample.redraw();
+        saving.catch(() => {});
+    }, '', titleDependent);
+    const orgSwitch = switchControl(settings['show-org-name'], value => {
+        const saving = saveSetting('show-org-name', value);
+        sample.redraw();
+        saving.catch(() => {});
+    }, '', titleDependent);
     const popup = panel(
         'Popup details',
         'Extra labels and menu items shown in the popup.',
+        row('Show card titles',
+            'Display the plan and enabled account details next to each provider icon.',
+            switchControl(showCardTitle, value => {
+                const saving = saveSetting('show-card-title', value);
+                userSwitch.querySelector('input').disabled = !value;
+                orgSwitch.querySelector('input').disabled = !value;
+                sample.redraw();
+                saving.catch(() => {});
+            })),
         row('Show user information',
-            'Display the signed-in account or email on each provider card.',
-            switchControl(settings['show-user-info'], value => {
-                const saving = saveSetting('show-user-info', value);
-                sample.redraw();
-                saving.catch(() => {});
-            })),
+            'Display the signed-in account or email on each provider card.', userSwitch),
         row('Show organization name',
-            'Include the Claude or Codex workspace name on Team and Business plans.',
-            switchControl(settings['show-org-name'], value => {
-                const saving = saveSetting('show-org-name', value);
-                sample.redraw();
-                saving.catch(() => {});
-            })),
+            'Include the Claude or Codex workspace name on Team and Business plans.', orgSwitch),
         row('Show reset time at 100%',
             'Keep the reset countdown visible even when a quota window is completely full.',
             switchControl(Boolean(settings['show-reset-when-full-global']), value => {
