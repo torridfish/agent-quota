@@ -151,6 +151,19 @@ export function previewHeader({header, card, w}) {
     return {...header, x: card.x + inset, width: card.width - 2 * inset};
 }
 
+/**
+ * A one-column card turns its header compact only when the title alone names
+ * the provider: a placeholder or a balance provider's own title.  A fabricated
+ * plan label (Pro, Team, Business) identifies nothing without its icon, so a
+ * subscription sample keeps the full header.  `samplePlans` holds the plan
+ * labels the caller fabricates; the Layout editor fabricates none.
+ */
+export function previewHeaderCompact(provider, samplePlans = {}) {
+    if (provider.w !== 1)
+        return false;
+    return Boolean(provider.placeholder) || !(provider.id.split(':', 1)[0] in samplePlans);
+}
+
 export function sampleGaugeContent(metric, geometry, settings, colours) {
     const {label, value, pct, resetText} = metric;
     const {labelFont, resetFont, metricSpacing} = geometry;
@@ -160,6 +173,7 @@ export function sampleGaugeContent(metric, geometry, settings, colours) {
     const caption = h('div', {
         class: ring ? 'preview-gauge-label' : 'preview-gauge-label preview-gauge-wrap',
         style: `font-size:${labelFont}px;margin-top:${ring ? metricSpacing : 0}px;`,
+        dataset: {fontSize: String(labelFont)},
         text: label,
         title: label,
     });
@@ -171,6 +185,7 @@ export function sampleGaugeContent(metric, geometry, settings, colours) {
     const reset = resetText ? h('div', {
         class: 'preview-gauge-reset',
         style: `font-size:${resetFont}px;`,
+        dataset: {fontSize: String(resetFont)},
         text: resetText,
     }) : null;
     return [ring, caption, balance, reset].filter(Boolean);

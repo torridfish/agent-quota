@@ -22,6 +22,27 @@ const {cardWidthControls} = await import('../gnome-shell-extension/web-settings/
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// sampleGaugeContent and drawPopupGauge build real nodes with ui.js's h(), so
+// give them a minimal document: a canvas stub that records nothing and a div
+// stub that collects the properties the previews set.
+function stubDocument(t) {
+    const previous = globalThis.document;
+    const context = {
+        setTransform() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {}, fillText() {},
+    };
+    globalThis.document = {
+        createElement: tagName => {
+            const element = {
+                tagName, style: {}, dataset: {}, textContent: '', title: '', className: '',
+                setAttribute() {}, getContext: () => context,
+            };
+            element.classList = {contains: name => element.className.split(/\s+/).includes(name)};
+            return element;
+        },
+    };
+    t.after(() => { globalThis.document = previous; });
+}
+
 // A scripted settings server: records the order requests start and finish,
 // how many ran at once, and can delay or reject chosen requests.
 function installServer({
@@ -1484,13 +1505,9 @@ test('remembered balance gauges keep their captions and render text without a re
     });
     data.providers.push(...Object.keys(labels).map(id => ({id})));
     hydrate(data);
+    stubDocument(t);
     const {grid, geometry, samples} = previewGrid(state.layout, store.metricMap(), state.settings);
     const cards = new Map(grid.providers.map(card => [card.id, card]));
-    const oldDocument = globalThis.document;
-    globalThis.document = {createElement: tagName => ({
-        tagName, style: '', textContent: '', title: '', setAttribute() {},
-    })};
-    t.after(() => { globalThis.document = oldDocument; });
     for (const [id, label] of Object.entries(labels)) {
         const card = cards.get(id);
         assert.equal(card.w, 1, id);
@@ -1502,6 +1519,11 @@ test('remembered balance gauges keep their captions and render text without a re
         const content = sampleGaugeContent(metric, geometry, state.settings);
         assert.deepEqual(content.map(node => node.tagName), ['div', 'div'], id);
         assert.deepEqual(content.slice(0, 2).map(node => node.textContent), [label, metric.value], id);
+        // Wrapped balance text keeps its size: fitCanvas never counter-scales
+        // it, so it wraps inside the fixed cell height instead of overflowing.
+        const [caption, balance] = content;
+        assert.ok(caption.classList.contains('preview-gauge-wrap'), id);
+        assert.equal(balance.dataset.fontSize, undefined, id);
         const [gauge] = card.gauges;
         assert.ok(gauge.height >= textMetricCellHeight({...metric, width: gauge.width}), id);
     }
@@ -1511,6 +1533,41 @@ test('remembered balance gauges keep their captions and render text without a re
     assert.deepEqual(cards.get('zai').gauges, []);
     assert.equal(cards.get('codex').placeholder, null);
     assert.deepEqual(cards.get('codex').gauges, []);
+});
+
+test('sample gauges expose their font sizes for canvas counter-scaling', async t => {
+    const {previewGrid, sampleGaugeContent} = await import('../gnome-shell-extension/web-settings/gauge-preview.js');
+    stubDocument(t);
+    const metrics = new Map([['claude', ['5h']], ['zen', ['Balance']]]);
+    const layout = {columns: 2, providers: [{id: 'claude'}, {id: 'zen'}]};
+    const {geometry, samples} = previewGrid(layout, metrics, {});
+    const [ring, caption, reset] = sampleGaugeContent(samples.get('claude').get('5h'), geometry, {});
+    assert.equal(ring.tagName, 'canvas');
+    assert.ok(!caption.classList.contains('preview-gauge-wrap'));
+    assert.equal(caption.dataset.fontSize, String(geometry.labelFont));
+    assert.equal(reset.dataset.fontSize, String(geometry.resetFont));
+    // A wrapped balance value carries no font size: fitCanvas never
+    // counter-scales it, so it wraps inside the fixed cell height.
+    const [balanceCaption, balance] = sampleGaugeContent(samples.get('zen').get('Balance'), geometry, {});
+    assert.equal(balanceCaption.dataset.fontSize, String(geometry.labelFont));
+    assert.equal(balance.dataset.fontSize, undefined);
+    assert.ok(balanceCaption.classList.contains('preview-gauge-wrap'));
+});
+
+test('one-column headers turn compact only when the title names the provider', async () => {
+    const {previewHeaderCompact} = await import('../gnome-shell-extension/web-settings/gauge-preview.js');
+    const plans = {copilot: 'Pro'};
+    // A fabricated plan needs its icon, so a healthy subscription card stays full.
+    assert.equal(previewHeaderCompact({id: 'copilot', w: 1}, plans), false);
+    assert.equal(previewHeaderCompact({id: 'copilot:team', w: 1}, plans), false);
+    assert.equal(previewHeaderCompact({id: 'copilot', w: 2}, plans), false);
+    // A balance provider's and a placeholder's title name the provider.
+    assert.equal(previewHeaderCompact({id: 'zen', w: 1}, plans), true);
+    assert.equal(previewHeaderCompact({id: 'zen', w: 2}, plans), false);
+    assert.equal(previewHeaderCompact({id: 'copilot', w: 1, placeholder: {x: 0}}, plans), true);
+    // The Layout editor fabricates no plans, so every narrow title compacts.
+    assert.equal(previewHeaderCompact({id: 'copilot', w: 1}), true);
+    assert.equal(previewHeaderCompact({id: 'copilot', w: 2}), false);
 });
 
 test('preview resets recognise known window labels across providers', async () => {
