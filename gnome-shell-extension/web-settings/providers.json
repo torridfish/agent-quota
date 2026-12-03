@@ -59,11 +59,6 @@
       "title": "Kimi",
       "login": "https://platform.moonshot.ai/console/api-keys",
       "secret": {"key": "MOONSHOT_API_KEY", "label": "API key"}
-    },
-    {
-      "id": "colab",
-      "title": "Google Colab",
-      "command": "colab usage"
     }
   ]
 }

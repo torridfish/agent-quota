@@ -53,7 +53,7 @@ const SUBPROCESS_TIMEOUT_SECONDS = 35;
 const MAX_STDERR_LOG_CHARS = 4000;
 const COMMAND = 'agent-quota';
 const UI_REVISION = 'provider-widget-v37';
-const PROVIDER_KEYS = ['claude', 'codex', 'copilot', 'zai', 'gemini', 'go', 'zen', 'openrouter', 'deepseek', 'moonshot', 'colab'];
+const PROVIDER_KEYS = ['claude', 'codex', 'copilot', 'zai', 'gemini', 'go', 'zen', 'openrouter', 'deepseek', 'moonshot'];
 const PROVIDER_NAMES = {
     claude: 'Claude',
     codex: 'Codex',
@@ -65,7 +65,6 @@ const PROVIDER_NAMES = {
     openrouter: 'OpenRouter',
     deepseek: 'DeepSeek',
     moonshot: 'Kimi',
-    colab: 'Colab',
 };
 // Providers whose cookie-auth backend still honours --browser.  OpenCode Go
 // migrated to the official API (opencode auth login) and ignores it.
@@ -179,7 +178,8 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         this._refreshPending = false;
         const overrideProviders = this._settings.get_boolean('override-providers') || !this._settings.get_boolean('use-cli-config');
         if (overrideProviders) {
-            const providers = this._settings.get_strv('providers');
+            const providers = this._settings.get_strv('providers')
+                .filter(provider => PROVIDER_KEYS.includes(provider));
             Promise.allSettled(providers.map(provider => this._runAgentQuota(provider)))
                 .then(settled => {
                     if (this._destroyed)
@@ -317,7 +317,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     }
 
     _renderPayload(payload) {
-        let statuses = payload.statuses ?? [];
+        let statuses = (payload.statuses ?? []).filter(status => PROVIDER_KEYS.includes(status.key));
         // Remember first: the layout-id migration below reads the remembered
         // workspace list, so the first success after install must have
         // stored it by then.
