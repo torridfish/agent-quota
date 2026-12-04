@@ -18,7 +18,7 @@ import {
     shouldShowReset,
     shouldShowResetGlobal,
 } from './reset-display.js';
-import {providerFailureMessage, providerHeaderLabels} from './provider-header.js';
+import {providerFailureMessage, providerHeaderLabels, providerTitleOverflows} from './provider-header.js';
 import {
     assignLayoutIds,
     expandFailedWorkspaceStatuses,
@@ -135,6 +135,9 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             }
             this._renderCurrent();
         });
+        // The title fit depends on the current Shell font and theme scale.
+        this._themeContext = St.ThemeContext.get_for_stage(global.stage);
+        this._themeSignal = this._themeContext.connect_after('changed', () => this._renderCurrent());
 
         this.menu.connect('open-state-changed', (_menu, open) => {
             if (open)
@@ -392,15 +395,20 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         }
     }
 
-    _providerHeader(status, options) {
+    _addProviderHeader(container, provider, status, options) {
         const {title, user} = providerHeaderLabels(status, options);
+        const {x, y, width, height} = provider.header;
         const titleRow = new St.BoxLayout({
+            x, y, height,
             x_expand: true,
             style_class: title || user ? 'agent-quota-header-with-label' : '',
         });
+        container.add_child(titleRow);
         const providerIcon = this._providerIcon(status.key, status.name || PROVIDER_NAMES[status.key]);
         if (providerIcon)
             titleRow.add_child(providerIcon);
+        const singleColumnTitle = provider.w === 1 && Boolean(title);
+        let hideTitle = false;
         if (title) {
             const providerLabel = new St.Label({
                 text: title,
@@ -412,8 +420,25 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             providerLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
             providerLabel.clutter_text.single_line_mode = true;
             titleRow.add_child(providerLabel);
+            if (singleColumnTitle) {
+                // Resolve the style even if the popup is still closed. Measure
+                // before setting a fixed width or adding the account label.
+                titleRow.ensure_style();
+                providerIcon?.ensure_style();
+                providerLabel.ensure_style();
+                const [, naturalWidth] = titleRow.get_preferred_width(-1);
+                hideTitle = providerTitleOverflows(provider.w, naturalWidth, width);
+                if (hideTitle) {
+                    providerLabel.destroy();
+                    titleRow.remove_style_class_name('agent-quota-header-with-label');
+                } else {
+                    // The account label can give up space before the title does.
+                    const [, titleWidth] = providerLabel.get_preferred_width(-1);
+                    providerLabel.min_width = titleWidth;
+                }
+            }
         }
-        if (user) {
+        if (user && !hideTitle) {
             const sourceLabel = new St.Label({
                 text: user,
                 style_class: 'agent-quota-source',
@@ -423,7 +448,14 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             sourceLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
             sourceLabel.clutter_text.single_line_mode = true;
             titleRow.add_child(sourceLabel);
+            if (singleColumnTitle) {
+                sourceLabel.ensure_style();
+                const [minimumWidth] = titleRow.get_preferred_width(-1);
+                if (minimumWidth > width)
+                    sourceLabel.destroy();
+            }
         }
+        titleRow.width = width;
         // The whole header remains a tooltip target, including in icon-only mode.
         const failure = providerFailureMessage(status);
         if (failure) {
@@ -436,7 +468,6 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                     this._hideErrorTooltip();
             });
         }
-        return titleRow;
     }
 
     _widgetCellHeight(statuses, spacing, radius) {
@@ -581,8 +612,16 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             height: grid.height,
             style_class: 'agent-quota-widget-grid',
         });
-        const statusById = new Map(statuses.map((status, index) => [layoutIds[index], status]));
+        const item = new PopupMenu.PopupBaseMenuItem({
+            reactive: false,
+            can_focus: false,
+            style_class: 'agent-quota-widget-menu-item',
+        });
+        item.style = `width: ${grid.width}px; padding: 0;`;
+        item.add_child(container);
+        this.menu.addMenuItem(item);
 
+        const statusById = new Map(statuses.map((status, index) => [layoutIds[index], status]));
         for (const provider of grid.providers) {
             const status = statusById.get(provider.id);
             if (!status)
@@ -599,12 +638,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             });
             container.add_child(card);
 
-            const header = this._providerHeader(status, options);
-            header.x = provider.header.x;
-            header.y = provider.header.y;
-            header.width = provider.header.width;
-            header.height = provider.header.height;
-            container.add_child(header);
+            this._addProviderHeader(container, provider, status, options);
 
             for (const gauge of provider.gauges) {
                 const failed = status.state !== 'ok';
@@ -631,15 +665,6 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                 container.add_child(cell);
             }
         }
-
-        const item = new PopupMenu.PopupBaseMenuItem({
-            reactive: false,
-            can_focus: false,
-            style_class: 'agent-quota-widget-menu-item',
-        });
-        item.style = `width: ${grid.width}px; padding: 0;`;
-        item.add_child(container);
-        this.menu.addMenuItem(item);
     }
 
     _appendSettingsAction() {
@@ -1046,6 +1071,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         this._destroyed = true;
         if (this._settingsSignal)
             this._settings.disconnect(this._settingsSignal);
+        this._themeContext.disconnect(this._themeSignal);
         if (this._refreshId)
             GLib.source_remove(this._refreshId);
         for (const timeoutId of this._timeoutIds)

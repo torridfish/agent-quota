@@ -1273,6 +1273,7 @@ select { min-width: 160px; cursor: pointer; }
 .appearance-preview:not(.collapsed) .appearance-sample-stack {
   max-height: calc(100vh - 150px);
   overflow-y: auto;
+  scrollbar-gutter: stable both-edges;
 }
 @media (max-width: 1100px) {
   .appearance-grid { display: flex; flex-direction: column; gap: 12px; align-items: stretch; }
@@ -1348,6 +1349,8 @@ select { min-width: 160px; cursor: pointer; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.sample-header.single-column { overflow: hidden; }
+.sample-header.single-column .sample-plan { flex-shrink: 0; }
 .sample-user {
   margin-left: 8px;
   color: rgba(255, 255, 255, 0.45);

@@ -19,7 +19,8 @@ function loadModule(name) {
 // reset-display.js imports meter-layout.js, so load it from disk (a data: URL cannot resolve relative imports).
 const {resetText, resetTextGlobal, shouldShowReset, shouldShowResetGlobal} =
     await import('../gnome-shell-extension/reset-display.js');
-const {providerFailureMessage, providerHeaderLabels, providerPlan, providerUser} = await loadModule('provider-header.js');
+const {providerFailureMessage, providerHeaderLabels, providerPlan, providerTitleOverflows, providerUser} =
+    await loadModule('provider-header.js');
 const {
     circlePercentText,
     displayMetricValue,
@@ -150,8 +151,11 @@ const extensionDir = new URL('../gnome-shell-extension/', import.meta.url);
 const extensionSource = readFileSync(new URL('extension.js', extensionDir), 'utf8');
 const prefsSource = readFileSync(new URL('prefs.js', extensionDir), 'utf8');
 const webDir = new URL('web-settings/', extensionDir);
-const webSource = ['appearance.js', 'gauge-preview.js', 'layout-editor.js', 'providers.js', 'store.js', 'ui.js']
-    .map(name => readFileSync(new URL(name, webDir), 'utf8')).join('\n');
+const appearanceSource = readFileSync(new URL('appearance.js', webDir), 'utf8');
+const settingsSource = readFileSync(new URL('settings.js', webDir), 'utf8');
+const webSources = ['gauge-preview.js', 'layout-editor.js', 'providers.js', 'store.js', 'ui.js']
+    .map(name => readFileSync(new URL(name, webDir), 'utf8'));
+const webSource = [appearanceSource, ...webSources].join('\n');
 const providersConfig = JSON.parse(readFileSync(new URL('providers.json', webDir), 'utf8'));
 const schema = readFileSync(
     new URL('schemas/org.gnome.shell.extensions.agent-quota.gschema.xml', extensionDir),
@@ -240,19 +244,53 @@ test('header labels follow title visibility and retain individual preferences', 
     assert.deepEqual(providerHeaderLabels({key: 'go', name: 'OpenCode Go'}), {title: 'OpenCode Go', user: ''});
 });
 
+test('a one-column header hides a title only when the measured width exceeds the space', () => {
+    const headerWidth = 52;
+    assert.equal(providerTitleOverflows(1, 96, headerWidth), true);
+    assert.equal(providerTitleOverflows(1, 37, headerWidth), false);
+    assert.equal(providerTitleOverflows(1, headerWidth, headerWidth), false);
+    assert.equal(providerTitleOverflows(1, headerWidth + 0.25, headerWidth), true);
+});
+
+test('the overflow rule keeps the title for any wider card', () => {
+    assert.equal(providerTitleOverflows(2, 160, 112), false);
+    assert.equal(providerTitleOverflows(3, 240, 168), false);
+});
+
 test('icon-only failed headers still offer the failure reason on hover', () => {
-    const status = {key: 'claude', name: 'Claude', state: 'auth_err', error: 'token expired'};
+    const status = {key: 'copilot', name: 'GitHub Copilot', state: 'auth_err', error: 'token expired'};
     assert.deepEqual(providerHeaderLabels(status, {showCardTitle: false}), {title: '', user: ''});
+    assert.equal(providerHeaderLabels(status).title, 'GitHub Copilot');
+    assert.equal(providerTitleOverflows(1, 110, 52), true);
     assert.equal(providerFailureMessage(status), 'token expired');
     assert.match(extensionSource, /titleRow\.connect\('notify::hover',[\s\S]*?this\._showErrorTooltip\(titleRow, failure\)/);
 });
 
-test('extension renders headers through provider-header.js and the settings', () => {
-    assert.match(extensionSource, /import \{providerFailureMessage, providerHeaderLabels\} from '\.\/provider-header\.js';/);
+test('the popup applies the overflow rule to titled one-column headers', () => {
     assert.match(extensionSource, /providerHeaderLabels\(status, options\)/);
-    assert.match(extensionSource, /_providerHeader\(status, options\)/);
+    assert.match(extensionSource, /_addProviderHeader\(container, provider, status, options\)/);
+    assert.match(extensionSource, /provider\.w === 1 && Boolean\(title\)/);
+    assert.match(extensionSource, /hideTitle = providerTitleOverflows\(provider\.w, naturalWidth, width\)/);
+    assert.match(extensionSource, /providerLabel\.destroy\(\);\s*titleRow\.remove_style_class_name\('agent-quota-header-with-label'\)/);
+    assert.match(extensionSource, /if \(user && !hideTitle\)/);
     assert.match(extensionSource, /accessible_name: accessibleName/);
-    assert.match(extensionSource, /title \|\| user \? 'agent-quota-header-with-label' : ''/);
+});
+
+test('Appearance measures titled one-column headers before applying the preview scale', () => {
+    assert.match(appearanceSource, /provider\.w === 1 && Boolean\(title\)/);
+    assert.match(appearanceSource, /stack\.replaceChildren\(viewport\);[\s\S]*?header\.getBoundingClientRect\(\)\.width[\s\S]*?applyScale\(previewWidth\);/);
+    assert.match(appearanceSource, /if \(providerTitleOverflows\(provider\.w, naturalWidths\[index\], width\)\)\s*planLabel\.remove\(\);\s*else if \(userLabel\)/);
+    assert.match(appearanceSource, /icon\(providerId, providerTitle\(providerId\)\)/);
+});
+
+test('leaving Appearance disposes the live preview and its pending redraw', () => {
+    assert.match(settingsSource, /if \(activeTab !== 'appearance'\)\s*disposeAppearance\(\);/);
+    assert.match(settingsSource, /function renderError\(error\) \{\s*disposeAppearance\(\);/);
+    assert.match(appearanceSource, /function renderAppearance\(container\) \{\s*disposeAppearance\(\);/);
+    assert.match(appearanceSource, /dispose\(\) \{\s*cancelRedraw\(\);\s*scaleObserver\?\.disconnect\(\);\s*window\.removeEventListener\('scroll', updateStuck\);/);
+});
+
+test('extension rerenders from cached data when header settings change', () => {
     // The generic `changed` fallback rerenders from the cached payload.
     assert.match(extensionSource, /this\._settings\.connect\('changed', [^\n]*\n[\s\S]*?this\._renderCurrent\(\);\n        \}\);/);
     assert.match(extensionSource, /_renderCurrent\(\) \{\n        if \(this\._lastPayload\)\n            this\._renderPayload\(this\._lastPayload\);/);

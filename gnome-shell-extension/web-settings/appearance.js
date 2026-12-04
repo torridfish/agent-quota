@@ -15,7 +15,7 @@ import {
 } from './store.js';
 import {constrainThresholdEdit, isFullPercent, normalizeThresholds} from '../meter-layout.js';
 import {layoutGrid, MAX_LAYOUT_COLUMNS, normalizeLayoutColumns} from '../layout-model.js';
-import {providerHeaderLabels} from '../provider-header.js';
+import {providerHeaderLabels, providerTitleOverflows} from '../provider-header.js';
 import {drawPopupGauge, gaugeColours, popupGeometry} from './gauge-preview.js';
 import {
     h,
@@ -31,11 +31,7 @@ import {
 // The page re-renders on every setting change, so the open/closed state of the
 // live preview lives outside the render function. null = follow the breakpoint.
 let previewCollapsed = null;
-// The page re-renders on every change, so the previous scroll listener has to be
-// removed before a new one is attached or they pile up on detached nodes.
-let stuckHandler = null;
-// Same for the preview's ResizeObserver: disconnected before a new one is made.
-let scaleObserver = null;
+let activePreview = null;
 
 // Illustrative values only: the preview lays out the *saved* popup layout with
 // the popup's exact geometry (see `popupGeometry`) and scales it to fit, so
@@ -137,23 +133,42 @@ function liveSampleCard() {
     let viewport = null;
     let inner = null;
     let window_ = {x: 0, y: 0, width: 1, height: 1};
-    const applyScale = () => {
-        if (!viewport || !inner)
-            return;
-        const available = stack.clientWidth || window_.width;
-        const scale = Math.min(1, available / window_.width);
+    let availableWidth = 0;
+    const applyScale = width => {
+        availableWidth = width;
+        const scale = width ? Math.min(1, width / window_.width) : 1;
         viewport.style.width = `${Math.floor(window_.width * scale)}px`;
         viewport.style.height = `${Math.ceil(window_.height * scale)}px`;
         inner.style.transform = `scale(${scale}) translate(${-window_.x}px, ${-window_.y}px)`;
     };
-    if (typeof ResizeObserver !== 'undefined') {
-        // One observer per live preview: a rebuilt preview drops the old one.
-        scaleObserver?.disconnect();
-        scaleObserver = new ResizeObserver(applyScale);
-        scaleObserver.observe(stack);
-    }
+    const scaleObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+        const width = stack.clientWidth;
+        // Scaling changes the preview height. Only respond to width changes.
+        if (viewport && width !== availableWidth)
+            applyScale(width);
+    });
+    const updateStuck = () => {
+        const top = preview.getBoundingClientRect().top;
+        preview.classList.toggle('is-stuck', window.scrollY > 0 && top <= 9);
+    };
+    let redrawFrame = null;
+    const cancelRedraw = () => {
+        if (redrawFrame !== null) {
+            window.cancelAnimationFrame(redrawFrame);
+            redrawFrame = null;
+        }
+    };
+    const queueRedraw = () => {
+        if (redrawFrame === null) {
+            redrawFrame = window.requestAnimationFrame(() => {
+                redrawFrame = null;
+                redraw();
+            });
+        }
+    };
 
     function redraw() {
+        cancelRedraw();
         // Saved settings plus any slider value still being dragged.
         const settings = previewedSettings();
         const geo = popupGeometry(settings);
@@ -179,6 +194,7 @@ function liveSampleCard() {
         inner.style.width = `${grid.width}px`;
         inner.style.height = `${grid.height}px`;
 
+        const narrowHeaders = [];
         let index = 0;
         for (const provider of grid.providers) {
             const card = h('div', {class: 'popup-replica-card'});
@@ -192,13 +208,18 @@ function liveSampleCard() {
                 plan = `${plan} (Acme)`;
             const {title, user} = providerHeaderLabels(
                 {key: providerId, plan, user: 'you@example.com'}, headerOptions);
-            const header = h('div', {class: 'sample-header'},
-                icon(providerId, providerTitle(providerId)),
-                title ? h('span', {class: 'sample-plan', text: title}) : null,
-                user ? h('span', {class: 'sample-user', text: user}) : null);
-            header.style.cssText = `left:${provider.header.x}px;top:${provider.header.y}px;`
-                + `width:${provider.header.width}px;height:${provider.header.height}px;`;
+            const singleColumnTitle = provider.w === 1 && Boolean(title);
+            const planLabel = title ? h('span', {class: 'sample-plan', text: title}) : null;
+            const userLabel = user ? h('span', {class: 'sample-user', text: user}) : null;
+            const header = h('div', {
+                class: singleColumnTitle ? 'sample-header single-column' : 'sample-header',
+            }, icon(providerId, providerTitle(providerId)), planLabel, singleColumnTitle ? null : userLabel);
+            const {x, y, width, height} = provider.header;
+            header.style.cssText = `left:${x}px;top:${y}px;height:${height}px;`;
+            header.style.width = singleColumnTitle ? 'max-content' : `${width}px`;
             inner.append(header);
+            if (singleColumnTitle)
+                narrowHeaders.push({provider, header, planLabel, userLabel});
 
             provider.gauges.forEach((gauge, gaugeIndex) => {
                 const pct = SAMPLE_PERCENTS[(index * 2 + gaugeIndex) % SAMPLE_PERCENTS.length];
@@ -233,7 +254,19 @@ function liveSampleCard() {
             : {x: 0, y: 0, width: Math.max(1, grid.width), height: Math.max(1, grid.height)};
         viewport = h('div', {class: 'popup-replica'}, inner);
         stack.replaceChildren(viewport);
-        applyScale();
+        // Measure the icon and title in the rendered font before constraining
+        // the header or applying the preview scale.
+        const previewWidth = stack.clientWidth;
+        const naturalWidths = narrowHeaders.map(({header}) => header.getBoundingClientRect().width);
+        narrowHeaders.forEach(({provider, header, planLabel, userLabel}, index) => {
+            const width = provider.header.width;
+            header.style.width = `${width}px`;
+            if (providerTitleOverflows(provider.w, naturalWidths[index], width))
+                planLabel.remove();
+            else if (userLabel)
+                header.append(userLabel);
+        });
+        applyScale(previewWidth);
 
         if (settings['show-settings-action'])
             footer.replaceChildren(uiIcon('settings'), h('span', {text: 'Settings'}));
@@ -242,8 +275,22 @@ function liveSampleCard() {
         footer.hidden = !settings['show-settings-action'];
     }
 
-    redraw();
-    return {element: preview, redraw};
+    return {
+        element: preview,
+        redraw,
+        queueRedraw,
+        mount() {
+            scaleObserver?.observe(stack);
+            window.addEventListener('scroll', updateStuck, {passive: true});
+            redraw();
+            updateStuck();
+        },
+        dispose() {
+            cancelRedraw();
+            scaleObserver?.disconnect();
+            window.removeEventListener('scroll', updateStuck);
+        },
+    };
 }
 
 // Range controls of the page being shown, by settings key, so a slider that
@@ -349,13 +396,22 @@ function rerender() {
         renderAppearance(container);
 }
 
-export function renderAppearance(container) {
-    // A re-render replaces the sliders, so any drag in flight is over: show
-    // saved values only.
+export function disposeAppearance() {
+    if (!activePreview)
+        return;
+    activePreview.dispose();
+    activePreview = null;
+    // A drag ends when its controls are removed.
     clearPreview();
     rangeControls.clear();
+}
+
+export function renderAppearance(container) {
+    disposeAppearance();
     const settings = state.settings;
     const sample = liveSampleCard();
+    activePreview = sample;
+    const redraw = sample.queueRedraw;
     const numbersHidden = settings['gauge-percent'] === 'hidden';
 
     const thresholds = normalizeThresholds(
@@ -369,12 +425,12 @@ export function renderAppearance(container) {
         // a hand-edited inverted pair does not mislead.
         sliderRow('Amber threshold', 'Quota at or below this percentage turns amber (always above red).',
             'warning-threshold', {
-                min: 1, max: 99, unit: '%', className: 'row-warn', redraw: sample.redraw,
+                min: 1, max: 99, unit: '%', className: 'row-warn', redraw,
                 value: thresholds.warning, constrain: constrainThreshold,
             }),
         sliderRow('Red threshold', 'Quota at or below this percentage turns red (always below amber).',
             'critical-threshold', {
-                min: 0, max: 98, unit: '%', className: 'row-crit', redraw: sample.redraw,
+                min: 0, max: 98, unit: '%', className: 'row-crit', redraw,
                 value: thresholds.critical, constrain: constrainThreshold,
             }),
     );
@@ -406,27 +462,27 @@ export function renderAppearance(container) {
             : null,
         sliderRow('Ring size',
             'Radius of each circular gauge.',
-            'circle-radius', {min: 10, max: 32, redraw: sample.redraw}),
+            'circle-radius', {min: 10, max: 32, redraw}),
         numbersHidden
             ? null
             : [
                 sliderRow('Number vertical position',
                     'Moves the number up or down inside the ring.',
-                    'gauge-percent-offset', {min: -50, max: 100, unit: '%', redraw: sample.redraw}),
+                    'gauge-percent-offset', {min: -50, max: 100, unit: '%', redraw}),
                 sliderRow('Number size',
                     'Font size of the number inside the ring. Auto scales with the ring.',
-                    'gauge-percent-font-size', {min: 0, max: 32, redraw: sample.redraw}),
+                    'gauge-percent-font-size', {min: 0, max: 32, redraw}),
             ],
         sliderRow('Window label size',
             'Font size of labels like 5h or 7d below each gauge.',
             'gauge-label-font-size', {
-                min: 6, max: 24, redraw: sample.redraw,
+                min: 6, max: 24, redraw,
                 previewMode: 'labels', focusPreview, blurPreview,
             }),
         sliderRow('Reset countdown size',
             'Font size of the time until reset below each label.',
             'gauge-reset-font-size', {
-                min: 6, max: 24, redraw: sample.redraw,
+                min: 6, max: 24, redraw,
                 previewMode: 'labels', focusPreview, blurPreview,
             }),
     );
@@ -436,13 +492,13 @@ export function renderAppearance(container) {
         'Breathing room around cards and between gauges in the popup.',
         sliderRow('Space between gauges',
             'Gap between neighbouring gauges on the grid.',
-            'layout-gauge-spacing', {min: 0, max: 32, redraw: sample.redraw}),
+            'layout-gauge-spacing', {min: 0, max: 32, redraw}),
         sliderRow('Space between cards',
             'Gap separating one provider card from the next.',
-            'layout-gap', {min: 0, max: 32, redraw: sample.redraw}),
+            'layout-gap', {min: 0, max: 32, redraw}),
         sliderRow('Padding inside cards',
             'Inner margin around each card.',
-            'layout-padding', {min: 0, max: 24, redraw: sample.redraw}),
+            'layout-padding', {min: 0, max: 24, redraw}),
     );
 
     const width = panel(
@@ -454,7 +510,7 @@ export function renderAppearance(container) {
             'Widest the popup may get, in gauge columns. Cards wider than this are '
             + 'clamped and re-packed to fit.',
             'layout-columns', {
-                min: 1, max: MAX_LAYOUT_COLUMNS, unit: 'cols', redraw: sample.redraw,
+                min: 1, max: MAX_LAYOUT_COLUMNS, unit: 'cols', redraw,
                 value: normalizeLayoutColumns(settings['layout-columns']),
                 save: (_key, next) => saveLayoutColumns(next),
             }),
@@ -509,18 +565,5 @@ export function renderAppearance(container) {
             h('div', {class: 'appearance-controls'}, colors, gauge, width, spacing, popup),
             sample.element),
     );
-
-    // Square top edge and gap fill only while the compact bar is actually pinned.
-    if (stuckHandler)
-        window.removeEventListener('scroll', stuckHandler);
-    const updateStuck = () => {
-        const top = sample.element.getBoundingClientRect().top;
-        sample.element.classList.toggle(
-            'is-stuck',
-            window.scrollY > 0 && top <= 9,
-        );
-    };
-    stuckHandler = updateStuck;
-    window.addEventListener('scroll', stuckHandler, {passive: true});
-    updateStuck();
+    sample.mount();
 }

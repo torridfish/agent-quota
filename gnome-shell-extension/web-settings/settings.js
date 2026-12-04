@@ -16,7 +16,7 @@ import {
 import {errorBox, h, uiIcon} from './ui.js';
 import {renderProviders} from './providers.js';
 import {renderLayout} from './layout-editor.js';
-import {renderAppearance} from './appearance.js';
+import {disposeAppearance, renderAppearance} from './appearance.js';
 
 const pages = {
     providers: {
@@ -90,6 +90,7 @@ function renderNav() {
 }
 
 function renderError(error) {
+    disposeAppearance();
     const content = document.getElementById('content');
     if (!content)
         return;
@@ -123,6 +124,8 @@ function render() {
     const content = document.getElementById('content');
     if (!content || !state.data)
         return;
+    if (activeTab !== 'appearance')
+        disposeAppearance();
     try {
         pages[activeTab].render(content);
     } catch (error) {
