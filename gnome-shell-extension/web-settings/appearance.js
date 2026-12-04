@@ -425,8 +425,9 @@ function topbarPanel(rerenderView) {
     }
 
     // The "Following popup" pill / "Follow popup" button mirrors the current
-    // pin set, so it is rebuilt in place after every toggle (and after the
-    // clear button itself) instead of going stale.
+    // pin set. Clearing must also uncheck the gauge chips (and drop a pin
+    // whose provider is unavailable, whose chip only exists because it was
+    // pinned), so a full re-render is the one step that cannot desync.
     const scopeControl = h('div', {class: 'scope-control'});
     const renderScopeControl = () => {
         const pinnedNow = new Set(state.settings['topbar-metrics'] ?? []);
@@ -438,7 +439,10 @@ function topbarPanel(rerenderView) {
                     text: 'Follow popup',
                     onClick: () => {
                         saveSetting('topbar-metrics', []).catch(() => {});
-                        renderScopeControl();
+                        // Unchecks every chip and drops unavailable-only
+                        // pins in one step; state.settings is already the
+                        // optimistic value.
+                        rerenderView();
                     },
                 })
                 : h('span', {class: 'pill muted', text: 'Following popup'}));

@@ -745,9 +745,6 @@ class ReplaceTablesTests(unittest.TestCase):
             )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ReplaceTablesCorruptInputTests(unittest.TestCase):
     """A corrupt file is an error that leaves every byte untouched."""
@@ -771,3 +768,7 @@ class ReplaceTablesCorruptInputTests(unittest.TestCase):
             self.assertEqual(
                 tomllib.loads(path.read_text())["display"], {"warning-threshold": 20}
             )
+
+
+if __name__ == "__main__":
+    unittest.main()
