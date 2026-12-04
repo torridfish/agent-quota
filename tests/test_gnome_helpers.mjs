@@ -25,6 +25,7 @@ const {
     circlePercentText,
     displayMetricValue,
     gaugeArcAngles,
+    gaugeHoverText,
     GAUGE_END_ANGLE,
     GAUGE_START_ANGLE,
     constrainThresholdEdit,
@@ -263,7 +264,13 @@ test('icon-only failed headers still offer the failure reason on hover', () => {
     assert.equal(providerHeaderLabels(status).title, 'GitHub Copilot');
     assert.equal(providerTitleOverflows(1, 110, 52), true);
     assert.equal(providerFailureMessage(status), 'token expired');
-    assert.match(extensionSource, /titleRow\.connect\('notify::hover',[\s\S]*?this\._showErrorTooltip\(titleRow, failure\)/);
+    assert.match(extensionSource, /this\._trackTooltip\(titleRow, failure, true\)/);
+});
+
+test('floating tooltips wrap long text instead of ellipsizing it', () => {
+    assert.match(extensionSource,
+        /label\.clutter_text\.ellipsize = Pango\.EllipsizeMode\.NONE;\s*\n\s*global\.stage\.add_child\(label\)/);
+    assert.match(extensionSource, /Math\.max\(1, right - minX\)/);
 });
 
 test('the popup applies the overflow rule to titled one-column headers', () => {
@@ -392,6 +399,40 @@ test('displayMetricValue floors percentage values but keeps amounts', () => {
     assert.equal(displayMetricValue({label: '7d', value: '100%', pct: 100}), '100%');
     assert.equal(displayMetricValue({label: 'Credits', value: '1.87 / 10', pct: 19}), '1.87 / 10');
     assert.equal(displayMetricValue({label: 'Credits', value: '0 credits', pct: null}), '0 credits');
+});
+
+test('gaugeHoverText reveals precise percentages only in hidden mode', () => {
+    const quota = {pct: 99.75, value: '100%', is_remaining: true};
+    assert.equal(gaugeHoverText(quota, 'hidden'), '99.75% remaining');
+    for (const mode of ['percent', 'number', undefined, 'unknown'])
+        assert.equal(gaugeHoverText(quota, mode), '');
+    assert.equal(gaugeHoverText({pct: 100 - 99.9, is_remaining: true}, 'hidden'), '0.1% remaining');
+    assert.equal(gaugeHoverText({pct: 0, is_remaining: true}, 'hidden'), '0% remaining');
+    assert.equal(gaugeHoverText({pct: 100, is_remaining: true}, 'hidden'), '100% remaining');
+    assert.equal(gaugeHoverText({pct: 0.00000000001, is_remaining: true}, 'hidden'), '1e-11% remaining');
+    assert.equal(gaugeHoverText({pct: 99.99999999999999, is_remaining: true}, 'hidden'),
+        '99.99999999999999% remaining');
+});
+
+test('gaugeHoverText preserves spend, quota, and credit amounts', () => {
+    assert.equal(gaugeHoverText({pct: 61.7, value: '$12.34 / $20', is_remaining: false}, 'hidden'),
+        '$12.34 / $20 (61.7% used)');
+    assert.equal(gaugeHoverText({pct: 104.5, value: '105%'}, 'hidden'), '104.5% used');
+    assert.equal(gaugeHoverText({pct: 42, value: '126 / 300', is_remaining: true}, 'hidden'),
+        '126 / 300 (42% remaining)');
+    const credit = {pct: 18.7, value: '1.87 / 10', is_remaining: true, is_credit: true};
+    assert.equal(gaugeHoverText(credit, 'hidden'), '1.87 / 10 (18.7% remaining)');
+    assert.equal(gaugeHoverText({...credit, pct: 0, value: '0 / 10', insufficient: true}, 'hidden'),
+        '0 / 10 (0% remaining)');
+});
+
+test('gaugeHoverText skips text-only balances and unavailable gauge data', () => {
+    const balance = {label: 'Balance', pct: null, value: '$4.20'};
+    assert.equal(displayMetricValue(balance), '$4.20');
+    const placeholder = {label: '7d', pct: null, value: '', is_remaining: true};
+    const unlimited = {label: 'Credits', pct: null, value: 'Unlimited', is_credit: true};
+    for (const metric of [balance, placeholder, unlimited, {value: ''}, null, {pct: NaN}, {pct: Infinity}])
+        assert.equal(gaugeHoverText(metric, 'hidden'), '');
 });
 
 test('gaugeArcAngles keeps the bottom opening fixed and shrinks the remainder', () => {
