@@ -296,7 +296,6 @@ function liveSampleCard() {
 // Range controls of the page being shown, by settings key, so a slider that
 // pushes another one (the colour thresholds) can move it too.
 const rangeControls = new Map();
-
 // Move a range control (slider and number field) without firing its events.
 function setRangeUi(control, value) {
     const input = control?.querySelector('input[type="range"]');
@@ -396,6 +395,91 @@ function rerender() {
         renderAppearance(container);
 }
 
+/**
+ * The top bar icon's colour source and scope. The mode follows the same
+ * severity rules as the gauges; the gauge picker pins the scope to specific
+ * windows (`topbar-metrics`, provider:workspace:label keys the extension
+ * publishes with friendly labels in `topbarMetricOptions`).
+ */
+function topbarPanel(rerenderView) {
+    const settings = state.settings;
+    const options = state.data?.topbarMetricOptions ?? [];
+    const pinned = new Set(settings['topbar-metrics'] ?? []);
+    const mode = row('Icon colour',
+        'Worst never looks healthier than the least healthy gauge. Average follows the selected gauges, or the popup when none are selected.',
+        segmentedControl([
+            {value: 'worst', label: 'Worst gauge', title: 'Follow the least healthy gauge in scope'},
+            {value: 'average', label: 'Average', title: 'Follow the average remaining percent of the selected gauges'},
+            {value: 'neutral', label: 'No colour', title: 'Keep the icon uncoloured; the error badge still reports failures'},
+        ], settings['topbar-icon-mode'] ?? 'worst', value => {
+            saveSetting('topbar-icon-mode', value).catch(() => {});
+        }));
+
+    if (!options.length) {
+        return panel('Top bar icon',
+            'Colour of the icon in the top panel. The popup gauges are unchanged.',
+            mode,
+            row('Top bar gauges',
+                'Open the Agent Quota popup once so the detected gauges can be listed here.',
+                h('span', {class: 'pill muted', text: 'Not detected'})));
+    }
+
+    // The "Following popup" pill / "Follow popup" button mirrors the current
+    // pin set. Clearing must also uncheck the gauge chips (and drop a pin
+    // whose provider is unavailable, whose chip only exists because it was
+    // pinned), so a full re-render is the one step that cannot desync.
+    const scopeControl = h('div', {class: 'scope-control'});
+    const renderScopeControl = () => {
+        const pinnedNow = new Set(state.settings['topbar-metrics'] ?? []);
+        scopeControl.replaceChildren(
+            pinnedNow.size
+                ? h('button', {
+                    class: 'button ghost',
+                    type: 'button',
+                    text: 'Follow popup',
+                    onClick: () => {
+                        saveSetting('topbar-metrics', []).catch(() => {});
+                        // Unchecks every chip and drops unavailable-only
+                        // pins in one step; state.settings is already the
+                        // optimistic value.
+                        rerenderView();
+                    },
+                })
+                : h('span', {class: 'pill muted', text: 'Following popup'}));
+    };
+    renderScopeControl();
+
+    const toggles = options.map(option => {
+        const input = h('input', {type: 'checkbox', checked: pinned.has(option.key)});
+        input.addEventListener('change', async () => {
+            const current = new Set(state.settings['topbar-metrics'] ?? []);
+            input.checked ? current.add(option.key) : current.delete(option.key);
+            const next = options.filter(item => current.has(item.key)).map(item => item.key);
+            // Keep pins whose provider is missing from the current payload: the
+            // provider may only be failing or temporarily disabled, not gone.
+            for (const key of current) {
+                if (!options.some(item => item.key === key))
+                    next.push(key);
+            }
+            try {
+                await saveSetting('topbar-metrics', next);
+                renderScopeControl();
+            } catch (_error) {
+                rerenderView();
+            }
+        });
+        return h('label', {class: 'gauge-toggle'}, input, h('span', {text: option.label}));
+    });
+
+    return panel('Top bar icon',
+        'Colour of the icon in the top panel. The popup gauges are unchanged.',
+        mode,
+        row('Top bar gauges',
+            'Select the gauges the icon should follow. Select none to follow the gauges visible in the popup.',
+            scopeControl),
+        h('div', {class: 'gauge-toggle-list'}, toggles));
+}
+
 export function disposeAppearance() {
     if (!activePreview)
         return;
@@ -419,7 +503,9 @@ export function renderAppearance(container) {
     const constrainThreshold = (key, next) => constrainThresholdEdit(key, next, state.settings);
     const colors = panel(
         'Quota colours',
-        'Gauges start green and change colour as remaining quota drops.',
+        'Gauges start green and change colour as remaining quota drops. The thresholds live in the '
+        + '[display] table of config.toml, which the agent-quota CLI reads too, so the terminal '
+        + 'tables, the gauges, and the top-bar icon always agree.',
         // Red must stay below amber, or red would hide every amber value:
         // moving one slider pushes the other.  Shown values are normalised so
         // a hand-edited inverted pair does not mislead.
@@ -562,7 +648,7 @@ export function renderAppearance(container) {
 
     container.replaceChildren(
         h('div', {class: 'appearance-grid'},
-            h('div', {class: 'appearance-controls'}, colors, gauge, width, spacing, popup),
+            h('div', {class: 'appearance-controls'}, colors, topbarPanel(rerender), gauge, width, spacing, popup),
             sample.element),
     );
     sample.mount();

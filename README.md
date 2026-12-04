@@ -19,7 +19,7 @@
 ## Why
 
 - **Plan around resets, not guesses.** See the remaining percentage, the reset countdown, and which window is actually blocking you.
-- **Two surfaces, one backend.** The terminal table and the GNOME popup use the same provider adapters, cache, and credential handling, so they never disagree.
+- **Two surfaces, one rulebook.** The terminal table, the GNOME popup, and the top-bar icon share the provider adapters, the cache, the credential handling, and the warning/critical thresholds in `config.toml`, so they cannot disagree about what is amber or red.
 - **Credit balances.** The CLI and popup show balances for Codex workspace credits, OpenCode Zen, OpenRouter, DeepSeek, and Kimi.
 - **Make the popup yours.** Arrange provider cards on a shared grid, reorder gauges, and tune spacing, padding, gauge size, and percentage display.
 - **Privacy-first.** Credentials stay in local config files or browser sessions. The GNOME settings page runs on localhost and writes API keys write-only.
@@ -71,7 +71,9 @@ agent-quota --no-user             # hide the User column
 agent-quota --json                # machine-readable JSON for integrations
 ```
 
-Click the gauge in the right side of the GNOME top bar to open the **GNOME popup**. A red/yellow gauge means low quota; a small `!` badge means one or more provider fetches failed. Long provider errors are capped so the popup stays usable.
+`--json` keeps the same severity decisions as the tables: every metric carries `state` (`ok`/`warning`/`critical`) and `remaining` (percent still available, with pay-as-you-go metrics already inverted), and the payload repeats the active `display` thresholds, so an integration never has to re-derive the rules.
+
+Click the gauge in the right side of the GNOME top bar to open the **GNOME popup**. The colour of the top-bar icon itself is a configurable summary of your gauges (see "Top bar icon" below); a small `!` badge always means one or more provider fetches failed. Long provider errors are capped so the popup stays usable.
 
 Open **Settings** at the bottom of the popup, or run `gnome-extensions prefs agent-quota@torridfish`, to configure the extension in your browser. The GTK window is only a short-lived launcher; the settings page is the browser app.
 
@@ -141,7 +143,14 @@ The first time you run `agent-quota` without a config file, it prompts you to ch
 # agent-quota configuration
 # Edit this file or run `agent-quota setup` to change.
 enabled = ["claude", "codex", "copilot"]
+
+[display]
+# Shared by the CLI, the gauges, and the top-bar icon.
+warning-threshold = 30    # remaining % that turns a bar yellow
+critical-threshold = 10   # remaining % that turns a bar red
 ```
+
+Each table has exactly one owner. `[gnome]` is the portable copy of the extension's own settings: the settings server writes it on every change and pushes it back into GSettings when it starts, so the file wins. `[display]` holds the thresholds, which have no dconf key at all: the settings page reads and writes them here directly, and the CLI reads the same table, so terminal bars, GNOME gauges, and the top-bar icon judge severity with one set of numbers. Both keys are optional and fall back to 30/10; spend-based (pay-as-you-go) bars invert them, so a balance that is 80% spent reads as 20% left. Only whole numbers are accepted, and a hand-edited pair with red at or above amber is normalized (swapped, or red lowered by one when equal) so red can never swallow every amber value. If you tuned the old GSettings thresholds, re-enter them once on the Appearance page.
 
 For API-auth providers, `agent-quota setup` offers to collect the key inline and writes the matching per-provider config file. Re-run `agent-quota setup` any time to change the selection or update saved keys. `--only` overrides the configured set for one invocation. If stdin/stdout are not a TTY, the prompt is skipped and the tool falls back to all providers.
 
@@ -236,13 +245,15 @@ The extension launches a local settings server and opens the settings page in yo
 - **General** — override the `config.toml` provider set, choose which providers appear, reorder them, and set the refresh interval.
 - **Providers** — per-provider authentication and display options: cookie browser, sign-in links, CLI commands, Codex workspaces, write-only API keys, and displayed gauges.
 - **Layout** — the shared widget-grid editor. Drag cards, drag gauges, choose gauge columns, adjust grid columns/spacing/padding, undo/redo, reset, and import/export JSON.
-- **Appearance** — quota colours, gauge radius, percentage mode/offset/fonts, user/organisation header switches, and the Settings action.
+- **Appearance** — quota colours (stored in `[display]`, read by the CLI, no dconf copy), the top bar icon mode and gauge selection, gauge radius, percentage mode/offset/fonts, user/organisation header switches, and the Settings action.
 
 The settings server binds to `127.0.0.1` on a random port, uses a per-launch access token, and stops after 30 minutes without activity. The browser page also has a **Stop server** button. API keys are write-only: the page can report whether a credential is configured, but never reads the existing value back. Credential files stay under `~/.config/agent-quota/` with `0600` permissions.
 
 The GTK Preferences window is only a launcher. Once the browser settings page opens, the launcher closes; the server keeps running for the browser tab.
 
 Gauges use a 240° arc with a fixed 120° opening at the bottom. The green remainder is anchored at the lower-left edge and shrinks from the right edge back toward it as quota is consumed; the arc ends are flat rather than rounded. **Gauge percentage** places `99%`, `99`, or no value in that opening, with an optional fixed font size (`0` keeps it proportional to the radius). Popup percentages are always floored (99.6 → 99) so the number can never read above the arc. The provider icon sits next to the plan instead of the provider name.
+
+**Top bar icon.** The icon colour follows the same severity rules as the gauges, but the scope is yours to choose. **Worst gauge** never looks healthier than your least healthy window; **Average** keeps the older mean behaviour, applied after pay-as-you-go metrics are converted to *remaining*; **No colour** leaves the icon neutral, while the error badge still reports failed providers. **Top bar gauges** pins the scope to specific windows, which matters once several providers share a window label: Claude's `Team 5h` and `Business 5h` are separate choices, and pinning one leaves the icon following it even while the popup shows everything. Select nothing to follow the gauges visible in the popup. Pins survive a provider that is temporarily missing from the payload, so a failing fetch does not silently unpin it.
 
 **Appearance → Show user information** controls the account name on the right side of each provider header; switching it off leaves only the plan. **Show organization name** controls the trailing workspace in Claude/Codex `Team (…)` and `Business (…)` plans. Both are presentation-only, GNOME-only switches: they do not change the payload, cache, or CLI output, and they are not data redaction — the extension still fetches and stores the same account data.
 

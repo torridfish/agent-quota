@@ -43,8 +43,10 @@ import {
     parseWorkspaceOptions,
     normalizeGaugePercentMode,
     orderProviderStatuses,
+    stateFromRemaining,
     textMetricCellHeight,
-    thresholdState,
+    topbarIconState,
+    topbarMetricKey,
     widgetCellHeight,
 } from './meter-layout.js';
 
@@ -52,7 +54,7 @@ const DEFAULT_REFRESH_SECONDS = 60;
 const SUBPROCESS_TIMEOUT_SECONDS = 35;
 const MAX_STDERR_LOG_CHARS = 4000;
 const COMMAND = 'agent-quota';
-const UI_REVISION = 'provider-widget-v37';
+const UI_REVISION = 'provider-widget-v38';
 const PROVIDER_KEYS = ['claude', 'codex', 'copilot', 'zai', 'gemini', 'go', 'zen', 'openrouter', 'deepseek', 'moonshot'];
 const PROVIDER_NAMES = {
     claude: 'Claude',
@@ -118,7 +120,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         };
         this._migratingLayout = false;
         this._settingsSignal = this._settings.connect('changed', (_settings, key) => {
-            if (key === 'codex-workspace-options' || key === 'metric-options')
+            if (key === 'codex-workspace-options' || key === 'metric-options' || key === 'topbar-metric-options')
                 return;
             // Our own layout-id migration write: the render that triggered it
             // reads the migrated value itself, a nested render would duplicate
@@ -188,7 +190,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                     if (this._destroyed)
                         return;
                     if (settled.length && settled.every(item => item.status === 'rejected')) {
-                        this._setIconState('ok');
+                        this._setIconState('neutral');
                         this._replaceMenu('Cannot run agent-quota', settled[0].reason?.message ?? String(settled[0].reason));
                         this._finishRefresh();
                         return;
@@ -209,7 +211,12 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                         .filter(item => item.status === 'fulfilled' && item.value.stderr)
                         .map(item => item.value.stderr)
                         .join('\n');
-                    this._render({statuses}, stderr);
+                    // Every subprocess reads the same config.toml, so the first
+                    // payload that carries thresholds describes all of them.
+                    const display = settled
+                        .map(item => item.status === 'fulfilled' ? item.value.payload.display : null)
+                        .find(candidate => candidate) ?? null;
+                    this._render({statuses, display}, stderr);
                     this._finishRefresh();
                 });
             return;
@@ -225,7 +232,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             .catch(error => {
                 if (this._destroyed)
                     return;
-                this._setIconState('ok');
+                this._setIconState('neutral');
                 this._replaceMenu('Cannot run agent-quota', error.message);
                 this._finishRefresh();
             });
@@ -346,30 +353,26 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             this._settings.get_strv('codex-workspaces'),
         );
         this._rememberMetricOptions(statuses);
-        statuses = filterVisibleMetrics(
+        this._rememberTopbarMetricOptions(statuses);
+        const visible = filterVisibleMetrics(
             statuses,
             this._settings.get_strv('hidden-metrics'),
         );
-        const failed = statuses.filter(status => status.state !== 'ok');
-        // Muted and insufficient (zero-balance) gauges render grey, so they
-        // must not count as healthy percentages in the tray icon or average.
-        // With nothing left to average, `average` stays null and the icon
-        // falls back to the neutral 'ok' state.
-        const metrics = statuses.flatMap(status => status.metrics ?? [])
-            .filter(metric => metric.pct !== null && metric.pct !== undefined &&
-                !metric.muted && !metric.insufficient);
-        const average = metrics.length
-            ? Math.round(metrics.reduce((sum, metric) => sum + metric.pct, 0) / metrics.length)
-            : null;
+        const failed = visible.filter(status => status.state !== 'ok');
 
-        // A red gauge means quota is exhausted.  Keep that meaning even when
-        // a provider request failed, and add a small badge for the failure.
-        this._setIconState(this._meterState(average));
+        // The icon colour follows the same severity rules as the popup. A
+        // pinned gauge keeps driving the icon even when the popup hides it
+        // (the pin list is the icon's own scope); an empty list follows the
+        // gauges the popup actually shows.  A red icon means quota is
+        // exhausted.  Keep that meaning even when a provider request failed,
+        // and add a small badge for the failure.
+        const iconScope = this._settings.get_strv('topbar-metrics').length ? statuses : visible;
+        this._setIconState(this._iconState(iconScope));
         this._setErrorBadge(failed.length > 0);
 
         this._hideErrorTooltip();
         this.menu.removeAll();
-        if (!statuses.length) {
+        if (!visible.length) {
             this.menu.addMenuItem(new PopupMenu.PopupMenuItem('No providers enabled'));
             this._appendSettingsAction();
             return;
@@ -378,7 +381,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // Failed providers keep their card shape with grey placeholder
         // gauges, so one broken fetch never reflows the whole popup.
         try {
-            this._renderWidgetPopup(statuses, {
+            this._renderWidgetPopup(visible, {
                 showCardTitle: this._settings.get_boolean('show-card-title'),
                 showUserInfo: this._settings.get_boolean('show-user-info'),
                 showOrgName: this._settings.get_boolean('show-org-name'),
@@ -685,6 +688,31 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             this._settings.set_strv('metric-options', unique);
     }
 
+    _rememberTopbarMetricOptions(statuses) {
+        // Rebuilt every render: the popup is the only source of the friendly
+        // labels (plan · account · gauge), so the settings page never parses
+        // the provider:workspace:label keys itself.  Only gauges the icon can
+        // actually judge are offered: a text balance (no percentage) and a
+        // zero-balance gauge (insufficient, rendered grey) would be dead
+        // checkboxes that never affect the icon colour.
+        const options = [];
+        for (const status of statuses) {
+            const title = [status.plan || status.name, status.user].filter(Boolean).join(' · ');
+            for (const metric of status.metrics ?? []) {
+                if (!metric.label || metric.pct === null || metric.pct === undefined || metric.insufficient)
+                    continue;
+                options.push(JSON.stringify({
+                    key: topbarMetricKey(status, metric.label),
+                    label: title ? `${title} · ${metric.label}` : metric.label,
+                }));
+            }
+        }
+        const unique = [...new Set(options)];
+        const current = this._settings.get_strv('topbar-metric-options');
+        if (current.length !== unique.length || current.some((value, index) => value !== unique[index]))
+            this._settings.set_strv('topbar-metric-options', unique);
+    }
+
     _rememberCodexWorkspaces(statuses) {
         const fresh = statuses
             .filter(status => status.key === 'codex' && status.state === 'ok' && status.workspace_id)
@@ -903,7 +931,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // The gauge-to-label gap follows the metric spacing setting instead of
         // the fixed CSS value.
         cell.style = `spacing: ${spacing}px;`;
-        const ring = this._circleMeter(metric.pct, metric.is_remaining, metric.muted, circleRadius, metric.insufficient, gaugePercentMode, failed);
+        const ring = this._circleMeter(metric.pct, metric.is_remaining, metric.muted, circleRadius, metric.insufficient, gaugePercentMode, failed, metric.state);
         if (below)
             ring.x_align = Clutter.ActorAlign.CENTER;
         cell.add_child(ring);
@@ -956,16 +984,18 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         return cell;
     }
 
-    _circleMeter(pct, isRemaining, muted = false, circleRadius = 16, insufficient = false, gaugePercentMode = 'percent', failed = false) {
+    _circleMeter(pct, isRemaining, muted = false, circleRadius = 16, insufficient = false, gaugePercentMode = 'percent', failed = false, backendState = null) {
         // The arc and its number use the same floored value.  A failed fetch
         // renders the full arc in grey with no number: same shape, no data.
         const displayPct = failed ? 100 : flooredPercent(pct);
         // The colour follows the raw value, like the CLI bar and the tray
         // icon: 30.9% left must not turn amber at a threshold of 30 just
-        // because the number is floored to 30.
-        const state = this._meterState(failed || pct === null || pct === undefined
-            ? displayPct
-            : Math.max(0, Math.min(100, pct)));
+        // because the number is floored to 30.  The backend's own `state`
+        // wins when present, so the gauges never re-derive the polarity.
+        const state = !failed && backendState ? backendState
+            : this._meterState(failed || pct === null || pct === undefined
+                ? displayPct
+                : Math.max(0, Math.min(100, pct)), isRemaining);
         const [r, g, b, a] = failed
             ? [0x8a / 255, 0x8a / 255, 0x8a / 255, 1.0]
             : meterFillColor(state, isRemaining, muted, insufficient);
@@ -1054,17 +1084,27 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     _setIconState(state) {
         for (const name of ['ok', 'warning', 'critical', 'error'])
             this._icon.remove_style_class_name(`agent-quota-${name}`);
-        this._icon.add_style_class_name(`agent-quota-${state}`);
+        // 'neutral' (and null) keeps the Shell's default symbolic colour: an
+        // uncoloured icon must not read as the healthy green.
+        if (state && state !== 'neutral')
+            this._icon.add_style_class_name(`agent-quota-${state}`);
     }
 
-    _meterState(pct) {
+    _meterState(pct, isRemaining = true) {
         if (pct === null || pct === undefined)
             return 'ok';
-        return thresholdState(
-            pct,
-            this._settings.get_int('warning-threshold'),
-            this._settings.get_int('critical-threshold'),
-        );
+        // Fallback for backends that predate per-metric state: mirror the
+        // backend rule through the same helper, polarity flip included.
+        const remaining = isRemaining ? Number(pct) : 100 - Number(pct);
+        return stateFromRemaining(remaining, this._lastPayload?.display ?? null);
+    }
+
+    _iconState(statuses) {
+        return topbarIconState(statuses, {
+            mode: this._settings.get_string('topbar-icon-mode'),
+            pinned: this._settings.get_strv('topbar-metrics'),
+            thresholds: this._lastPayload?.display ?? null,
+        });
     }
 
     destroy() {
