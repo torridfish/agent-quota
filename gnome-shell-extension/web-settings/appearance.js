@@ -216,7 +216,7 @@ function liveSampleCard() {
         cancelRedraw();
         hoveredGauge = null;
         focusedGauge = null;
-        hideTooltip();
+        updateTooltip();
         const collapsed = preview.classList.contains('collapsed');
         // Saved settings plus any slider value still being dragged.
         const settings = previewedSettings();
@@ -363,9 +363,11 @@ function liveSampleCard() {
         },
         dispose() {
             cancelRedraw();
-            hideTooltip();
             scaleObserver?.disconnect();
             window.removeEventListener('scroll', updateStuck);
+            hoveredGauge = null;
+            focusedGauge = null;
+            updateTooltip();
         },
     };
 }
@@ -614,7 +616,7 @@ export function renderAppearance(container) {
         renderAppearance(container);
         container.querySelector('[data-setting="gauge-percent"] [aria-checked="true"]')?.focus({preventScroll: true});
     });
-    percentControl.dataset.setting = 'gauge-percent';
+    percentControl.setAttribute('data-setting', 'gauge-percent');
 
     const gauge = panel(
         'Gauge & text size',
