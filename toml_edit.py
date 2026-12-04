@@ -525,14 +525,24 @@ def replace_tables(path: Path, tables: dict[str, dict[str, object]]) -> None:
     the new text re-parses as valid TOML and carries exactly the requested
     values, so a reader never sees a half-written document and an ambiguous
     file (a root inline table or dotted keys of a managed name) is refused
-    instead of corrupted.  The file is replaced atomically with its previous
-    permissions; a missing file is created (mode 0644), because unlike the
-    `[gnome]` mirror a `[display]` write must not be silently dropped when the
-    user has not run `agent-quota setup` yet.
+    instead of corrupted.  The existing file is parsed before anything is
+    derived from it, so a corrupt file is an error that leaves it untouched,
+    never a rewrite that silently drops the tables the scanner misread.  The
+    file is replaced atomically with its previous permissions; a missing file
+    is created (mode 0644), because unlike the `[gnome]` mirror a `[display]`
+    write must not be silently dropped when the user has not run
+    `agent-quota setup` yet.
     """
     path = Path(path)
     with file_lock(path):
         contents = _read_for_replace(path)
+        if contents.strip():
+            try:
+                tomllib.loads(contents)
+            except tomllib.TOMLDecodeError as error:
+                raise ValueError(
+                    f"{path} is not valid TOML, leaving it unchanged: {error}"
+                ) from error
         updated = replace_named_tables(contents, tables)
         try:
             parsed = tomllib.loads(updated)

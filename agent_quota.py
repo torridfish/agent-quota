@@ -181,10 +181,12 @@ def load_display_thresholds(config: dict | None = None) -> tuple[int, int]:
 
 
 def display_thresholds() -> tuple[int, int]:
-    """Thresholds for this process, loaded from config.toml once.
+    """Thresholds for this process, resolved from the run's config snapshot.
 
-    Uses the run's config snapshot (see _config_scope), so a run never mixes
-    provider selection from one read with thresholds from another.
+    Loaded on first use inside the run's scope (see _config_scope), so a run
+    never mixes provider selection from one read with thresholds from another;
+    the values are cached until :func:`reset_display_thresholds` drops them.
+    ``--watch`` calls that between frames so retuned thresholds are followed.
     """
     global _THRESHOLDS
     if _THRESHOLDS is None:
@@ -1995,6 +1997,9 @@ def main() -> int:
     if provider_browsers is None:
         parser.error("--provider-browser expects KEY=NAME with a known provider key")
     with _config_scope():  # one parse of config.toml for selection and show_user
+        # Resolve the shared thresholds from the same snapshot, so tables and
+        # JSON never render against a different read than provider selection.
+        display_thresholds()
         keys = _resolve_keys(args, all_providers)
         if keys is None:
             return 2

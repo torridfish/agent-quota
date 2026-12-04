@@ -48,7 +48,7 @@ test('worst mode falls back to warning when nothing is critical', () => {
 });
 
 test('neutral mode never colours the icon', () => {
-    assert.equal(topbarIconState(SCREENSHOT, {mode: 'neutral', thresholds: THRESHOLDS}), 'ok');
+    assert.equal(topbarIconState(SCREENSHOT, {mode: 'neutral', thresholds: THRESHOLDS}), 'neutral');
 });
 
 test('a pay-as-you-go gauge at 95% spent turns the icon critical on its own', () => {
@@ -99,10 +99,10 @@ test('pinned gauges replace the visible scope', () => {
     );
 });
 
-test('a pinned gauge that is missing leaves the icon neutral', () => {
+test('a pinned gauge that is missing leaves the icon uncoloured', () => {
     const pinned = ['claude:Team:7d'];
     const statuses = [status('claude', 'Team', [gauge('5h', 8)])];
-    assert.equal(topbarIconState(statuses, {mode: 'worst', pinned, thresholds: THRESHOLDS}), 'ok');
+    assert.equal(topbarIconState(statuses, {mode: 'worst', pinned, thresholds: THRESHOLDS}), 'neutral');
 });
 
 test('pinned keys separate the Team and Business cards', () => {
@@ -176,14 +176,42 @@ test('an inverted or equal payload pair cannot let red swallow amber', () => {
     assert.equal(stateFromRemaining(5, null), 'critical');
 });
 
-test('a zero-balance credit gauge drives the icon critical', () => {
+test('a zero-balance credit gauge never drives or inflates the icon', () => {
+    // The real Codex shape: an exhausted balance reports pct 100 as a
+    // remaining percentage with insufficient set. It renders grey in the CLI
+    // and the popup, so it must not count as a healthy full gauge here
+    // (it would inflate `average` and mask real warnings).
     const statuses = [status('codex', 'Business', [
-        {label: 'Credits', pct: 100, is_remaining: false, is_credit: true, insufficient: true},
+        {label: 'Credits', pct: 100, is_remaining: true, is_credit: true, insufficient: true},
+        gauge('5h', 100),
     ])];
-    assert.equal(topbarIconState(statuses, {mode: 'worst', thresholds: THRESHOLDS}), 'critical');
+    assert.deepEqual(
+        topbarMetrics(statuses, [], THRESHOLDS).map(entry => entry.key),
+        ['codex:Business:5h'],
+    );
+    assert.equal(topbarIconState(statuses, {mode: 'worst', thresholds: THRESHOLDS}), 'ok');
+    // Alone, an exhausted balance leaves the icon uncoloured.
+    const only = [status('codex', 'Business', [
+        {label: 'Credits', pct: 100, is_remaining: true, is_credit: true, insufficient: true},
+    ])];
+    assert.equal(topbarIconState(only, {mode: 'worst', thresholds: THRESHOLDS}), 'neutral');
+    assert.equal(topbarIconState(only, {mode: 'average', thresholds: THRESHOLDS}), 'neutral');
 });
 
 test('empty status list leaves the icon uncoloured', () => {
-    assert.equal(topbarIconState([], {mode: 'worst', thresholds: THRESHOLDS}), 'ok');
-    assert.equal(topbarIconState(undefined, {mode: 'average', thresholds: THRESHOLDS}), 'ok');
+    assert.equal(topbarIconState([], {mode: 'worst', thresholds: THRESHOLDS}), 'neutral');
+    assert.equal(topbarIconState(undefined, {mode: 'average', thresholds: THRESHOLDS}), 'neutral');
+});
+
+test('every pinned gauge missing from the payload is an empty scope', () => {
+    const statuses = [status('claude', 'Team', [gauge('5h', 8)])];
+    assert.equal(
+        topbarIconState(statuses, {mode: 'worst', pinned: ['zai:Pro:7d'], thresholds: THRESHOLDS}),
+        'neutral',
+    );
+    // A pinned gauge that IS present keeps its own verdict.
+    assert.equal(
+        topbarIconState(statuses, {mode: 'worst', pinned: ['claude:Team:5h'], thresholds: THRESHOLDS}),
+        'critical',
+    );
 });

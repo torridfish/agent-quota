@@ -747,3 +747,27 @@ class ReplaceTablesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReplaceTablesCorruptInputTests(unittest.TestCase):
+    """A corrupt file is an error that leaves every byte untouched."""
+
+    def test_unclosed_value_does_not_wipe_following_tables(self) -> None:
+        # The scanner would mis-group the unclosed array and swallow [gnome];
+        # parsing the file first refuses the write instead.
+        corrupt = "[display]\nbad = [unclosed\n\n[gnome]\nlayout-gap = 6\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(corrupt)
+            with self.assertRaises(ValueError):
+                toml_edit.replace_tables(path, {"display": {"warning-threshold": 20}})
+            self.assertEqual(path.read_text(), corrupt)
+
+    def test_valid_file_still_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("[display]\nwarning-threshold = 30\n")
+            toml_edit.replace_tables(path, {"display": {"warning-threshold": 20}})
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"], {"warning-threshold": 20}
+            )

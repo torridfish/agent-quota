@@ -525,42 +525,52 @@ def check_display_threshold(key: str, value: object) -> int:
     return max(lower, min(upper, value))
 
 
-def write_display_threshold(path: Path, key: str, value: object) -> int:
-    """Clamp and persist one threshold into the [display] table of config.toml.
+def write_display_thresholds(path: Path, updates: dict[str, object]) -> dict[str, int]:
+    """Validate, merge, and persist several thresholds as one atomic write.
 
-    The whole table is rewritten (it has exactly two keys, both written),
-    through toml_edit.replace_tables: locked against the CLI and the [gnome]
-    mirror, re-parsed before the atomic rename, and preserving everything the
-    table does not own.  A single-key write starts from the file's normalized
-    pair and pushes the sibling just far enough to keep critical strictly
-    below warning (the same rule constrainThresholdEdit applies to the page's
-    sliders), so no write can leave an inverted pair behind.  Unlike the
-    [gnome] mirror a missing file (and its directory) is created: dropping the
-    user's threshold choice would silently desync the surfaces again, which is
-    the bug this table exists to fix.
+    Returns the values actually persisted (clamped, with the sibling pushed so
+    critical stays strictly below warning, matching the page's slider rule).
+    When the update names both keys the written pair is honoured and, if it is
+    inverted, swapped rather than silently changed.  One :func:`replace_tables`
+    call: one lock acquisition, one atomic rename.
     """
-    clamped = check_display_threshold(key, value)
-    table = display_thresholds(path)
-    warning = table["warning-threshold"]
-    critical = table["critical-threshold"]
-    if key == "warning-threshold":
-        warning = clamped
+    clamped = {key: check_display_threshold(key, value) for key, value in updates.items()}
+    current = display_thresholds(path)
+    warning = current["warning-threshold"]
+    critical = current["critical-threshold"]
+    if "warning-threshold" in clamped and "critical-threshold" in clamped:
+        warning, critical = _normalize_display_pair(
+            clamped["warning-threshold"], clamped["critical-threshold"]
+        )
+    elif "warning-threshold" in clamped:
+        warning = clamped["warning-threshold"]
         if critical >= warning:
             critical = warning - 1
     else:
-        critical = clamped
+        critical = clamped["critical-threshold"]
         if warning <= critical:
             warning = critical + 1
-    warning = max(1, min(99, warning))
-    critical = max(0, min(98, critical))
+    persisted = {
+        "warning-threshold": max(1, min(99, warning)),
+        "critical-threshold": max(0, min(98, critical)),
+    }
     try:
-        replace_tables(path, {DISPLAY_TABLE: {
-            "warning-threshold": warning,
-            "critical-threshold": critical,
-        }})
+        replace_tables(path, {DISPLAY_TABLE: persisted})
     except (OSError, ValueError) as error:
         raise DisplayConfigError(f"{path} could not be updated: {error}") from error
-    return clamped
+    return persisted
+
+
+def write_display_threshold(path: Path, key: str, value: object) -> int:
+    """Clamp and persist one threshold into the [display] table of config.toml.
+
+    Thin wrapper over :func:`write_display_thresholds`; see there for the
+    merge, normalization, and persistence rules.  Unlike the [gnome] mirror a
+    missing file (and its directory) is created: dropping the user's threshold
+    choice would silently desync the surfaces again, which is the bug this
+    table exists to fix.
+    """
+    return write_display_thresholds(path, {key: value})[key]
 
 
 def metric_options(values: list[str]) -> dict[str, list[str]]:
@@ -1276,32 +1286,42 @@ class App:
     def _apply_settings(self, updates: dict[str, object]) -> dict[str, object]:
         """Write `updates` as one atomic change and one config.toml mirror write.
 
-        Every value is validated against the schema before the first write, so
-        a rejected key cannot leave anything half-applied.  The GSettings keys
-        are one dconf batch: the extension never sees a partial state, and a
-        failing write reverts the lot.  The shared thresholds go to the
-        [display] table instead (validated first, then written after the
-        batch); each write is atomic and clamped, and a failure raises
-        DisplayConfigError without touching dconf's thresholds (there are
-        none).  Returns the values as stored.
+        Every value is validated before the first write, so a rejected key
+        cannot leave anything half-applied.  The GSettings keys are one dconf
+        batch (skipped entirely for a pure threshold save, which would
+        otherwise commit an empty change and needlessly wake the extension);
+        the shared thresholds go to the [display] table through one
+        :func:`write_display_thresholds` call, whose persisted values are what
+        the caller sees back.  The [gnome] mirror is written only when dconf
+        changed, so a threshold-only batch never creates a [gnome] table.
+        Returns the values as stored.
         """
         with WRITE_LOCK:
             display_updates = {
-                key: check_display_threshold(key, value)
-                for key, value in updates.items() if key in DISPLAY_LIMITS
+                key: value for key, value in updates.items() if key in DISPLAY_LIMITS
             }
             dconf_updates = {
                 key: value for key, value in updates.items() if key not in DISPLAY_LIMITS
             }
+            # Validate everything (dconf shape here, display bounds below)
+            # before the first write, so a rejected key cannot leave anything
+            # half-applied.
+            for key, value in display_updates.items():
+                check_display_threshold(key, value)
             for key, value in dconf_updates.items():
                 self.backend.validate(key, value)
-            with self.backend.batch():
-                stored = {key: self.backend.set(key, value) for key, value in dconf_updates.items()}
-            self._release_rejected(updates)
-            for key, value in display_updates.items():
-                stored[key] = write_display_threshold(self.cli_config_path, key, value)
-            self._persist_cli_config()
-        return stored
+            stored: dict[str, object] = {}
+            if dconf_updates:
+                with self.backend.batch():
+                    stored = {key: self.backend.set(key, value) for key, value in dconf_updates.items()}
+                self._release_rejected(dconf_updates)
+            if display_updates:
+                stored.update(write_display_thresholds(self.cli_config_path, display_updates))
+                # Only requested keys belong in the response.
+                stored = {key: stored[key] for key in updates}
+            if dconf_updates:
+                self._persist_cli_config()
+            return stored
 
     def set_settings_batch(self, payload: dict[str, object]) -> dict[str, object]:
         """Apply several user-facing settings atomically (POST /api/settings/batch).

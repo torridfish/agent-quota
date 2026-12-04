@@ -424,6 +424,27 @@ function topbarPanel(rerenderView) {
                 h('span', {class: 'pill muted', text: 'Not detected'})));
     }
 
+    // The "Following popup" pill / "Follow popup" button mirrors the current
+    // pin set, so it is rebuilt in place after every toggle (and after the
+    // clear button itself) instead of going stale.
+    const scopeControl = h('div', {class: 'scope-control'});
+    const renderScopeControl = () => {
+        const pinnedNow = new Set(state.settings['topbar-metrics'] ?? []);
+        scopeControl.replaceChildren(
+            pinnedNow.size
+                ? h('button', {
+                    class: 'button ghost',
+                    type: 'button',
+                    text: 'Follow popup',
+                    onClick: () => {
+                        saveSetting('topbar-metrics', []).catch(() => {});
+                        renderScopeControl();
+                    },
+                })
+                : h('span', {class: 'pill muted', text: 'Following popup'}));
+    };
+    renderScopeControl();
+
     const toggles = options.map(option => {
         const input = h('input', {type: 'checkbox', checked: pinned.has(option.key)});
         input.addEventListener('change', async () => {
@@ -438,6 +459,7 @@ function topbarPanel(rerenderView) {
             }
             try {
                 await saveSetting('topbar-metrics', next);
+                renderScopeControl();
             } catch (_error) {
                 rerenderView();
             }
@@ -450,17 +472,7 @@ function topbarPanel(rerenderView) {
         mode,
         row('Top bar gauges',
             'Select the gauges the icon should follow. Select none to follow the gauges visible in the popup.',
-            pinned.size
-                ? h('button', {
-                    class: 'button ghost',
-                    type: 'button',
-                    text: 'Follow popup',
-                    onClick: () => {
-                        saveSetting('topbar-metrics', []).catch(() => {});
-                        rerenderView();
-                    },
-                })
-                : h('span', {class: 'pill muted', text: 'Following popup'})),
+            scopeControl),
         h('div', {class: 'gauge-toggle-list'}, toggles));
 }
 

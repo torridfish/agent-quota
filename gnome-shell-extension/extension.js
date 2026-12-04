@@ -190,7 +190,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                     if (this._destroyed)
                         return;
                     if (settled.length && settled.every(item => item.status === 'rejected')) {
-                        this._setIconState('ok');
+                        this._setIconState('neutral');
                         this._replaceMenu('Cannot run agent-quota', settled[0].reason?.message ?? String(settled[0].reason));
                         this._finishRefresh();
                         return;
@@ -232,7 +232,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             .catch(error => {
                 if (this._destroyed)
                     return;
-                this._setIconState('ok');
+                this._setIconState('neutral');
                 this._replaceMenu('Cannot run agent-quota', error.message);
                 this._finishRefresh();
             });
@@ -354,23 +354,25 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         );
         this._rememberMetricOptions(statuses);
         this._rememberTopbarMetricOptions(statuses);
-        statuses = filterVisibleMetrics(
+        const visible = filterVisibleMetrics(
             statuses,
             this._settings.get_strv('hidden-metrics'),
         );
-        const failed = statuses.filter(status => status.state !== 'ok');
+        const failed = visible.filter(status => status.state !== 'ok');
 
-        // The icon colour follows the same severity rules as the popup. The
-        // pinned gauge list lets one window drive the icon even when the popup
-        // shows every provider; an empty list follows the visible gauges.
-        // A red icon means quota is exhausted.  Keep that meaning even when
-        // a provider request failed, and add a small badge for the failure.
-        this._setIconState(this._iconState(statuses));
+        // The icon colour follows the same severity rules as the popup. A
+        // pinned gauge keeps driving the icon even when the popup hides it
+        // (the pin list is the icon's own scope); an empty list follows the
+        // gauges the popup actually shows.  A red icon means quota is
+        // exhausted.  Keep that meaning even when a provider request failed,
+        // and add a small badge for the failure.
+        const iconScope = this._settings.get_strv('topbar-metrics').length ? statuses : visible;
+        this._setIconState(this._iconState(iconScope));
         this._setErrorBadge(failed.length > 0);
 
         this._hideErrorTooltip();
         this.menu.removeAll();
-        if (!statuses.length) {
+        if (!visible.length) {
             this.menu.addMenuItem(new PopupMenu.PopupMenuItem('No providers enabled'));
             this._appendSettingsAction();
             return;
@@ -379,7 +381,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // Failed providers keep their card shape with grey placeholder
         // gauges, so one broken fetch never reflows the whole popup.
         try {
-            this._renderWidgetPopup(statuses, {
+            this._renderWidgetPopup(visible, {
                 showCardTitle: this._settings.get_boolean('show-card-title'),
                 showUserInfo: this._settings.get_boolean('show-user-info'),
                 showOrgName: this._settings.get_boolean('show-org-name'),
@@ -689,12 +691,15 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     _rememberTopbarMetricOptions(statuses) {
         // Rebuilt every render: the popup is the only source of the friendly
         // labels (plan · account · gauge), so the settings page never parses
-        // the provider:workspace:label keys itself.
+        // the provider:workspace:label keys itself.  Only gauges the icon can
+        // actually judge are offered: a text balance (no percentage) and a
+        // zero-balance gauge (insufficient, rendered grey) would be dead
+        // checkboxes that never affect the icon colour.
         const options = [];
         for (const status of statuses) {
             const title = [status.plan || status.name, status.user].filter(Boolean).join(' · ');
             for (const metric of status.metrics ?? []) {
-                if (!metric.label)
+                if (!metric.label || metric.pct === null || metric.pct === undefined || metric.insufficient)
                     continue;
                 options.push(JSON.stringify({
                     key: topbarMetricKey(status, metric.label),
@@ -1079,7 +1084,10 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     _setIconState(state) {
         for (const name of ['ok', 'warning', 'critical', 'error'])
             this._icon.remove_style_class_name(`agent-quota-${name}`);
-        this._icon.add_style_class_name(`agent-quota-${state}`);
+        // 'neutral' (and null) keeps the Shell's default symbolic colour: an
+        // uncoloured icon must not read as the healthy green.
+        if (state && state !== 'neutral')
+            this._icon.add_style_class_name(`agent-quota-${state}`);
     }
 
     _meterState(pct, isRemaining = true) {

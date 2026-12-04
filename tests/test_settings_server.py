@@ -3517,3 +3517,80 @@ class TopbarMetricsFilterTests(unittest.TestCase):
                 app.backend.values["topbar-metrics"],
                 ["claude:Team:5h", "codex:ws_1:5h"],
             )
+
+
+class BatchedDisplayWriteTests(unittest.TestCase):
+    """A threshold batch is one atomic write with the persisted values back."""
+
+    def app(self, path: Path) -> "server.App":
+        app = object.__new__(server.App)
+        app.backend = FakeBackend()
+        app.cli_config_path = path
+        app.provider_ids = {"claude", "codex"}
+        app.providers = []
+        app.browsers = [""]
+        app.secrets = mock.Mock()
+        app.secrets.configured.return_value = False
+        return app
+
+    def test_pure_threshold_batch_skips_dconf_and_gnome_mirror(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n\n[display]\nwarning-threshold = 30\n')
+            app = self.app(path)
+            with mock.patch.object(server, "write_gnome_section") as mirror:
+                result = app.set_settings_batch({"settings": {"warning-threshold": 40}})
+            self.assertEqual(result, {"warning-threshold": 40})
+            # No dconf batch (an empty one would needlessly wake the extension)
+            # and no [gnome] write (the mirror owns no threshold).
+            self.assertEqual((app.backend.applies, app.backend.writes), (0, []))
+            mirror.assert_not_called()
+            parsed = tomllib.loads(path.read_text())
+            self.assertEqual(parsed["display"], {"warning-threshold": 40, "critical-threshold": 10})
+            self.assertNotIn("gnome", parsed)
+
+    def test_both_keys_are_one_atomic_table_write(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n')
+            app = self.app(path)
+            with mock.patch.object(
+                server, "replace_tables", wraps=server.replace_tables
+            ) as replace:
+                result = app.set_settings_batch({"settings": {
+                    "warning-threshold": 20, "critical-threshold": 5,
+                }})
+            # One [display] write for the whole batch: one lock, one rename.
+            self.assertEqual(replace.call_count, 1)
+            self.assertEqual(result, {"warning-threshold": 20, "critical-threshold": 5})
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 20, "critical-threshold": 5},
+            )
+
+    def test_returned_values_are_the_persisted_ones(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("[display]\nwarning-threshold = 30\ncritical-threshold = 10\n")
+            app = self.app(path)
+            # Clamped: 999 persists as 99; the sibling (10) is already below,
+            # so it stays.
+            result = app.set_settings_batch({"settings": {"warning-threshold": 999}})
+            self.assertEqual(result, {"warning-threshold": 99})
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 99, "critical-threshold": 10},
+            )
+
+    def test_an_inverted_pair_written_as_one_batch_is_swapped_not_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            app = self.app(path)
+            result = app.set_settings_batch({"settings": {
+                "warning-threshold": 5, "critical-threshold": 20,
+            }})
+            self.assertEqual(result, {"warning-threshold": 20, "critical-threshold": 5})
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 20, "critical-threshold": 5},
+            )

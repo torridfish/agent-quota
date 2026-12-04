@@ -359,13 +359,20 @@ function metricRemaining(metric) {
     return metric.is_remaining === false ? 100 - pct : pct;
 }
 
-/** Gauges in scope for the icon: every visible one, or only the pinned subset. */
+/** Gauges in scope for the icon: every visible one, or only the pinned subset.
+ *
+ * Muted and insufficient (zero-balance) gauges are excluded: like the tray
+ * average before them, they render grey (no healthy percentage to show), so
+ * counting them would both inflate `average` mode and report a spend-based
+ * zero balance as comfortably full.
+ */
 export function topbarMetrics(statuses, pinned = [], thresholds = null) {
     const pins = new Set(pinned ?? []);
     const entries = [];
     for (const status of statuses ?? []) {
         for (const metric of status.metrics ?? []) {
-            if (metric.muted || metric.pct === null || metric.pct === undefined)
+            if (metric.muted || metric.insufficient
+                || metric.pct === null || metric.pct === undefined)
                 continue;
             const key = topbarMetricKey(status, metric.label);
             if (pins.size && !pins.has(key))
@@ -382,25 +389,29 @@ export function topbarMetrics(statuses, pinned = [], thresholds = null) {
 }
 
 /**
- * Colour state for the top bar icon.
+ * Colour state for the top bar icon: 'ok', 'warning', 'critical', or
+ * 'neutral'.
  *
  * `worst` never looks healthier than the least healthy gauge in scope, so a
  * single nearly-spent window cannot hide behind a dozen full ones. `average`
- * keeps the older mean behaviour, now polarity-aware. `neutral` paints nothing;
- * the error badge still reports failed providers.
+ * keeps the older mean behaviour, now polarity-aware. `neutral` (and an empty
+ * scope: nothing to average, or every pinned gauge missing from the payload)
+ * returns 'neutral', which leaves the icon at the Shell's default symbolic
+ * colour instead of the healthy green; the error badge still reports failed
+ * providers.
  */
 export function topbarIconState(statuses, {mode = 'worst', pinned = [], thresholds = null} = {}) {
     if (mode === 'neutral')
-        return 'ok';
+        return 'neutral';
     const metrics = topbarMetrics(statuses, pinned, thresholds);
     if (!metrics.length)
-        return 'ok';
+        return 'neutral';
     if (mode === 'average') {
         const values = metrics
             .map(metric => metric.remaining)
             .filter(value => typeof value === 'number' && Number.isFinite(value));
         if (!values.length)
-            return 'ok';
+            return 'neutral';
         const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
         return stateFromRemaining(mean, thresholds);
     }
