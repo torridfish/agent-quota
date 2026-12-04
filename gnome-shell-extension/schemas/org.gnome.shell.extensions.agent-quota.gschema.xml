@@ -62,6 +62,11 @@
       <default>true</default>
       <summary>Show Settings action in the popup</summary>
     </key>
+    <key name="show-card-title" type="b">
+      <default>true</default>
+      <summary>Show provider card titles</summary>
+      <description>Show the plan and enabled account details next to the provider icon.</description>
+    </key>
     <key name="show-user-info" type="b">
       <default>true</default>
       <summary>Show user information in provider headers</summary>

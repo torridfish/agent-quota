@@ -19,7 +19,7 @@ function loadModule(name) {
 // reset-display.js imports meter-layout.js, so load it from disk (a data: URL cannot resolve relative imports).
 const {resetText, resetTextGlobal, shouldShowReset, shouldShowResetGlobal} =
     await import('../gnome-shell-extension/reset-display.js');
-const {providerFailureMessage, providerPlan, providerUser} = await loadModule('provider-header.js');
+const {providerFailureMessage, providerHeaderLabels, providerPlan, providerUser} = await loadModule('provider-header.js');
 const {
     circlePercentText,
     displayMetricValue,
@@ -225,17 +225,41 @@ test('providerFailureMessage is independent of the user label', () => {
     assert.equal(providerFailureMessage(null), '');
 });
 
+test('show-card-title schema key is boolean and defaults to true', () => {
+    const key = schema.match(/<key name="show-card-title" type="b">([\s\S]*?)<\/key>/);
+    assert.ok(key, 'schema lacks show-card-title');
+    assert.match(key[1], /<default>true<\/default>/);
+});
+
+test('header labels follow title visibility and retain individual preferences', () => {
+    const status = {key: 'codex', plan: 'Business (Acme)', user: 'me@example.com'};
+    assert.deepEqual(providerHeaderLabels(status), {title: 'Business (Acme)', user: 'me@example.com'});
+    assert.deepEqual(providerHeaderLabels(status, {showCardTitle: false}), {title: '', user: ''});
+    assert.deepEqual(providerHeaderLabels(status, {showOrgName: false}), {title: 'Business', user: 'me@example.com'});
+    assert.deepEqual(providerHeaderLabels(status, {showUserInfo: false}), {title: 'Business (Acme)', user: ''});
+    assert.deepEqual(providerHeaderLabels({key: 'go', name: 'OpenCode Go'}), {title: 'OpenCode Go', user: ''});
+});
+
+test('icon-only failed headers still offer the failure reason on hover', () => {
+    const status = {key: 'claude', name: 'Claude', state: 'auth_err', error: 'token expired'};
+    assert.deepEqual(providerHeaderLabels(status, {showCardTitle: false}), {title: '', user: ''});
+    assert.equal(providerFailureMessage(status), 'token expired');
+    assert.match(extensionSource, /titleRow\.connect\('notify::hover',[\s\S]*?this\._showErrorTooltip\(titleRow, failure\)/);
+});
+
 test('extension renders headers through provider-header.js and the settings', () => {
-    assert.match(extensionSource, /import \{providerFailureMessage, providerPlan, providerUser\} from '\.\/provider-header\.js';/);
-    assert.match(extensionSource, /get_boolean\('show-user-info'\)/);
-    assert.match(extensionSource, /get_boolean\('show-org-name'\)/);
-    assert.match(extensionSource, /providerPlan\(status, showOrgName\)/);
-    assert.match(extensionSource, /providerUser\(status, showUserInfo\)/);
-    assert.ok(!/function displayUser\(/.test(extensionSource), 'displayUser must live in provider-header.js');
-    // The generic `changed` fallback rerenders from the cached payload; the
-    // switch must not trigger a provider refetch.
-    assert.ok(!extensionSource.includes("key === 'show-user-info'"));
-    assert.ok(!extensionSource.includes("key === 'show-org-name'"));
+    assert.match(extensionSource, /import \{providerFailureMessage, providerHeaderLabels\} from '\.\/provider-header\.js';/);
+    assert.match(extensionSource, /providerHeaderLabels\(status, options\)/);
+    assert.match(extensionSource, /_providerHeader\(status, options\)/);
+    assert.match(extensionSource, /accessible_name: accessibleName/);
+    assert.match(extensionSource, /title \|\| user \? 'agent-quota-header-with-label' : ''/);
+    // The generic `changed` fallback rerenders from the cached payload.
+    assert.match(extensionSource, /this\._settings\.connect\('changed', [^\n]*\n[\s\S]*?this\._renderCurrent\(\);\n        \}\);/);
+    assert.match(extensionSource, /_renderCurrent\(\) \{\n        if \(this\._lastPayload\)\n            this\._renderPayload\(this\._lastPayload\);/);
+    for (const key of ['show-card-title', 'show-user-info', 'show-org-name']) {
+        assert.ok(extensionSource.includes(`get_boolean('${key}')`));
+        assert.ok(!extensionSource.includes(`key === '${key}'`));
+    }
 });
 
 // --- circular gauge helpers, schema, and preferences ---
@@ -430,7 +454,6 @@ test('gauge-percent and show-org-name schema keys are wired into prefs and exten
     assert.ok(org, 'schema lacks show-org-name');
     assert.match(org[1], /<default>true<\/default>/);
     assert.match(extensionSource, /get_boolean\('show-org-name'\)/);
-    assert.match(extensionSource, /providerPlan\(status, showOrgName\)/);
 });
 
 // --- widget-style global grid ---

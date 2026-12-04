@@ -530,7 +530,8 @@ test('expandFailedWorkspaceStatuses keeps every remembered workspace card throug
 
 test('a failed workspace placeholder splits the remembered label into plan and user', async () => {
     const {expandFailedWorkspaceStatuses, splitWorkspaceLabel} = await layoutModule;
-    const {providerPlan, providerUser} = await import('../gnome-shell-extension/provider-header.js');
+    const {providerFailureMessage, providerHeaderLabels, providerPlan, providerUser} =
+        await import('../gnome-shell-extension/provider-header.js');
     const failed = {key: 'codex', name: 'Codex', state: 'net_err', error: 'boom', metrics: []};
     const remembered = [
         {id: 'ws-A', label: 'Business (Acme) · me@corp.com'},
@@ -550,6 +551,10 @@ test('a failed workspace placeholder splits the remembered label into plan and u
     assert.equal(providerUser(a, true), 'me@corp.com');
     assert.equal(providerPlan(a, true), 'Business (Acme)');
     assert.equal(providerPlan(a, false), 'Business');
+    for (const status of [a, b, c]) {
+        assert.deepEqual(providerHeaderLabels(status, {showCardTitle: false}), {title: '', user: ''});
+        assert.equal(providerFailureMessage(status), 'boom');
+    }
 
     assert.deepEqual(splitWorkspaceLabel('Pro · me@corp.com'), {plan: 'Pro', user: 'me@corp.com'});
     assert.deepEqual(splitWorkspaceLabel('Pro'), {plan: 'Pro', user: ''});

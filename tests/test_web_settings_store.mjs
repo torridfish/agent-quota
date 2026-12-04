@@ -92,6 +92,115 @@ test('the layout ignores removed providers in old selections, cards, and hidden 
     assert.deepEqual(state.layout.providers.map(card => [card.id, card.order]), [['claude', ['5h']]]);
 });
 
+// Only the DOM operations used by the Appearance view. Canvas drawing is
+// covered separately by the gauge preview tests.
+class AppearanceElement extends EventTarget {
+    checked = false;
+    disabled = false;
+    children = [];
+    attributes = new Map();
+    classes = new Set();
+    style = {cssText: '', setProperty() {}};
+    classList = {
+        contains: name => this.classes.has(name),
+        add: name => this.classes.add(name),
+        toggle: (name, force) => force ? this.classes.add(name) : this.classes.delete(name),
+    };
+
+    constructor(tag) {
+        super();
+        this.tag = tag;
+    }
+
+    set className(value) { this.classes = new Set(value.split(' ')); }
+    setAttribute(name, value) { this.attributes.set(name, value); }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    getBoundingClientRect() { return {top: 0}; }
+    getContext() {
+        return {setTransform() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {}, fillText() {}};
+    }
+
+    matches(selector) {
+        return selector.split(', ').some(part => part.startsWith('.')
+            ? this.classes.has(part.slice(1)) : this.tag === part);
+    }
+
+    querySelectorAll(selector) {
+        return this.children.flatMap(child => [
+            ...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector),
+        ]);
+    }
+
+    querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+}
+
+test('Appearance renders and saves icon-only headers and restores dependent choices', async t => {
+    const {renderAppearance} = await import('../gnome-shell-extension/web-settings/appearance.js');
+    const original = {window, document, Node: globalThis.Node};
+    t.after(() => Object.assign(globalThis, original));
+    globalThis.Node = AppearanceElement;
+    globalThis.window = {...window, matchMedia: () => ({matches: false}), addEventListener() {}};
+    globalThis.document = {
+        ...document,
+        createElement: tag => new AppearanceElement(tag),
+        createTextNode: text => Object.assign(new AppearanceElement('#text'), {textContent: text}),
+    };
+    const log = installServer();
+    hydrate(workspaceData({'show-org-name': false}));
+    const content = new AppearanceElement('main');
+    renderAppearance(content);
+
+    const switchFor = name => content.querySelectorAll('.row')
+        .find(row => row.querySelector('.row-title').textContent === name).querySelector('input');
+    const title = switchFor('Show card titles');
+    const org = switchFor('Show organization name');
+    const user = switchFor('Show user information');
+    const plans = () => content.querySelectorAll('.sample-plan').map(node => node.textContent);
+    const toggleTitle = checked => {
+        const finished = new Promise(resolve => {
+            const unsubscribe = subscribe('save-status', detail => {
+                if (detail.saving)
+                    return;
+                unsubscribe();
+                resolve(detail.saved);
+            });
+        });
+        title.checked = checked;
+        title.dispatchEvent(new Event('change'));
+        return finished;
+    };
+
+    assert.equal(title.checked, true, 'older settings snapshots show titles by default');
+    assert.equal(title.attributes.get('role'), 'switch');
+    const titleLabel = content.querySelectorAll('.row-title')
+        .find(label => label.textContent === 'Show card titles');
+    assert.equal(title.attributes.get('aria-labelledby'), titleLabel.attributes.get('id'));
+    assert.deepEqual(plans(), ['Team', 'Business', 'Business']);
+    assert.equal(content.querySelectorAll('.sample-user').length, 3);
+    const hiding = toggleTitle(false);
+    assert.equal(org.disabled, true);
+    assert.equal(user.disabled, true);
+    const headers = content.querySelectorAll('.sample-header');
+    assert.equal(headers.length, 3);
+    for (const header of headers)
+        assert.deepEqual(header.children.map(child => child.tag), ['img']);
+    assert.deepEqual(headers.map(header => header.children[0].attributes.get('alt')),
+        ['Claude', 'Codex', 'Codex']);
+    assert.deepEqual(state.layout.providers.map(card => card.id), ['claude', CODEX_ID_A, CODEX_ID_B]);
+    assert.equal(await hiding, true);
+    assert.equal(await toggleTitle(true), true);
+    assert.equal(org.disabled, false);
+    assert.equal(org.checked, false);
+    assert.equal(user.disabled, false);
+    assert.equal(user.checked, true);
+    assert.deepEqual(plans(), ['Team', 'Business', 'Business']);
+    assert.equal(content.querySelectorAll('.sample-user').length, 3);
+    assert.deepEqual(log.finished, [false, true].map(value => ({
+        path: '/api/settings', payload: {key: 'show-card-title', value},
+    })));
+});
+
 test('saveSetting rolls back to the confirmed value even after the control pre-mutated', async () => {
     installServer({fail: () => true});
     hydrate(baseData());
