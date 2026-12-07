@@ -7,6 +7,7 @@ import {
     metricMap,
     previewedSettings,
     previewSetting,
+    providerTitle,
     saveChange,
     saveLayoutColumns,
     saveSetting,
@@ -14,6 +15,7 @@ import {
 } from './store.js';
 import {constrainThresholdEdit, isFullPercent, normalizeThresholds} from '../meter-layout.js';
 import {layoutGrid, MAX_LAYOUT_COLUMNS, normalizeLayoutColumns} from '../layout-model.js';
+import {providerHeaderLabels, providerTitleOverflows} from '../provider-header.js';
 import {drawPopupGauge, gaugeColours, popupGeometry} from './gauge-preview.js';
 import {
     h,
@@ -29,11 +31,7 @@ import {
 // The page re-renders on every setting change, so the open/closed state of the
 // live preview lives outside the render function. null = follow the breakpoint.
 let previewCollapsed = null;
-// The page re-renders on every change, so the previous scroll listener has to be
-// removed before a new one is attached or they pile up on detached nodes.
-let stuckHandler = null;
-// Same for the preview's ResizeObserver: disconnected before a new one is made.
-let scaleObserver = null;
+let activePreview = null;
 
 // Illustrative values only: the preview lays out the *saved* popup layout with
 // the popup's exact geometry (see `popupGeometry`) and scales it to fit, so
@@ -135,28 +133,50 @@ function liveSampleCard() {
     let viewport = null;
     let inner = null;
     let window_ = {x: 0, y: 0, width: 1, height: 1};
-    const applyScale = () => {
-        if (!viewport || !inner)
-            return;
-        const available = stack.clientWidth || window_.width;
-        const scale = Math.min(1, available / window_.width);
+    let availableWidth = 0;
+    const applyScale = width => {
+        availableWidth = width;
+        const scale = width ? Math.min(1, width / window_.width) : 1;
         viewport.style.width = `${Math.floor(window_.width * scale)}px`;
         viewport.style.height = `${Math.ceil(window_.height * scale)}px`;
         inner.style.transform = `scale(${scale}) translate(${-window_.x}px, ${-window_.y}px)`;
     };
-    if (typeof ResizeObserver !== 'undefined') {
-        // One observer per live preview: a rebuilt preview drops the old one.
-        scaleObserver?.disconnect();
-        scaleObserver = new ResizeObserver(applyScale);
-        scaleObserver.observe(stack);
-    }
+    const scaleObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+        const width = stack.clientWidth;
+        // Scaling changes the preview height. Only respond to width changes.
+        if (viewport && width !== availableWidth)
+            applyScale(width);
+    });
+    const updateStuck = () => {
+        const top = preview.getBoundingClientRect().top;
+        preview.classList.toggle('is-stuck', window.scrollY > 0 && top <= 9);
+    };
+    let redrawFrame = null;
+    const cancelRedraw = () => {
+        if (redrawFrame !== null) {
+            window.cancelAnimationFrame(redrawFrame);
+            redrawFrame = null;
+        }
+    };
+    const queueRedraw = () => {
+        if (redrawFrame === null) {
+            redrawFrame = window.requestAnimationFrame(() => {
+                redrawFrame = null;
+                redraw();
+            });
+        }
+    };
 
     function redraw() {
+        cancelRedraw();
         // Saved settings plus any slider value still being dragged.
         const settings = previewedSettings();
         const geo = popupGeometry(settings);
-        const showUser = Boolean(settings['show-user-info']);
-        const showOrg = Boolean(settings['show-org-name']);
+        const headerOptions = {
+            showCardTitle: settings['show-card-title'] ?? true,
+            showOrgName: Boolean(settings['show-org-name']),
+            showUserInfo: Boolean(settings['show-user-info']),
+        };
         const showResetFull = Boolean(settings['show-reset-when-full-global']);
         const colours = gaugeColours();
         const {layout, metrics} = previewModel(settings);
@@ -174,6 +194,7 @@ function liveSampleCard() {
         inner.style.width = `${grid.width}px`;
         inner.style.height = `${grid.height}px`;
 
+        const narrowHeaders = [];
         let index = 0;
         for (const provider of grid.providers) {
             const card = h('div', {class: 'popup-replica-card'});
@@ -183,15 +204,22 @@ function liveSampleCard() {
 
             const providerId = cardProviderId(provider.id);
             let plan = SAMPLE_PLANS[providerId] ?? cardInfo(provider.id).title;
-            if (showOrg && (providerId === 'claude' || providerId === 'codex'))
+            if (providerId === 'claude' || providerId === 'codex')
                 plan = `${plan} (Acme)`;
-            const header = h('div', {class: 'sample-header'},
-                icon(providerId),
-                h('span', {class: 'sample-plan', text: plan}),
-                showUser ? h('span', {class: 'sample-user', text: 'you@example.com'}) : null);
-            header.style.cssText = `left:${provider.header.x}px;top:${provider.header.y}px;`
-                + `width:${provider.header.width}px;height:${provider.header.height}px;`;
+            const {title, user} = providerHeaderLabels(
+                {key: providerId, plan, user: 'you@example.com'}, headerOptions);
+            const singleColumnTitle = provider.w === 1 && Boolean(title);
+            const planLabel = title ? h('span', {class: 'sample-plan', text: title}) : null;
+            const userLabel = user ? h('span', {class: 'sample-user', text: user}) : null;
+            const header = h('div', {
+                class: singleColumnTitle ? 'sample-header single-column' : 'sample-header',
+            }, icon(providerId, providerTitle(providerId)), planLabel, singleColumnTitle ? null : userLabel);
+            const {x, y, width, height} = provider.header;
+            header.style.cssText = `left:${x}px;top:${y}px;height:${height}px;`;
+            header.style.width = singleColumnTitle ? 'max-content' : `${width}px`;
             inner.append(header);
+            if (singleColumnTitle)
+                narrowHeaders.push({provider, header, planLabel, userLabel});
 
             provider.gauges.forEach((gauge, gaugeIndex) => {
                 const pct = SAMPLE_PERCENTS[(index * 2 + gaugeIndex) % SAMPLE_PERCENTS.length];
@@ -226,7 +254,19 @@ function liveSampleCard() {
             : {x: 0, y: 0, width: Math.max(1, grid.width), height: Math.max(1, grid.height)};
         viewport = h('div', {class: 'popup-replica'}, inner);
         stack.replaceChildren(viewport);
-        applyScale();
+        // Measure the icon and title in the rendered font before constraining
+        // the header or applying the preview scale.
+        const previewWidth = stack.clientWidth;
+        const naturalWidths = narrowHeaders.map(({header}) => header.getBoundingClientRect().width);
+        narrowHeaders.forEach(({provider, header, planLabel, userLabel}, index) => {
+            const width = provider.header.width;
+            header.style.width = `${width}px`;
+            if (providerTitleOverflows(provider.w, naturalWidths[index], width))
+                planLabel.remove();
+            else if (userLabel)
+                header.append(userLabel);
+        });
+        applyScale(previewWidth);
 
         if (settings['show-settings-action'])
             footer.replaceChildren(uiIcon('settings'), h('span', {text: 'Settings'}));
@@ -235,14 +275,27 @@ function liveSampleCard() {
         footer.hidden = !settings['show-settings-action'];
     }
 
-    redraw();
-    return {element: preview, redraw};
+    return {
+        element: preview,
+        redraw,
+        queueRedraw,
+        mount() {
+            scaleObserver?.observe(stack);
+            window.addEventListener('scroll', updateStuck, {passive: true});
+            redraw();
+            updateStuck();
+        },
+        dispose() {
+            cancelRedraw();
+            scaleObserver?.disconnect();
+            window.removeEventListener('scroll', updateStuck);
+        },
+    };
 }
 
 // Range controls of the page being shown, by settings key, so a slider that
 // pushes another one (the colour thresholds) can move it too.
 const rangeControls = new Map();
-
 // Move a range control (slider and number field) without firing its events.
 function setRangeUi(control, value) {
     const input = control?.querySelector('input[type="range"]');
@@ -342,13 +395,107 @@ function rerender() {
         renderAppearance(container);
 }
 
-export function renderAppearance(container) {
-    // A re-render replaces the sliders, so any drag in flight is over: show
-    // saved values only.
+/**
+ * The top bar icon's colour source and scope. The mode follows the same
+ * severity rules as the gauges; the gauge picker pins the scope to specific
+ * windows (`topbar-metrics`, provider:workspace:label keys the extension
+ * publishes with friendly labels in `topbarMetricOptions`).
+ */
+function topbarPanel(rerenderView) {
+    const settings = state.settings;
+    const options = state.data?.topbarMetricOptions ?? [];
+    const pinned = new Set(settings['topbar-metrics'] ?? []);
+    const mode = row('Icon colour',
+        'Worst never looks healthier than the least healthy gauge. Average follows the selected gauges, or the popup when none are selected.',
+        segmentedControl([
+            {value: 'worst', label: 'Worst gauge', title: 'Follow the least healthy gauge in scope'},
+            {value: 'average', label: 'Average', title: 'Follow the average remaining percent of the selected gauges'},
+            {value: 'neutral', label: 'No colour', title: 'Keep the icon uncoloured; the error badge still reports failures'},
+        ], settings['topbar-icon-mode'] ?? 'worst', value => {
+            saveSetting('topbar-icon-mode', value).catch(() => {});
+        }));
+
+    if (!options.length) {
+        return panel('Top bar icon',
+            'Colour of the icon in the top panel. The popup gauges are unchanged.',
+            mode,
+            row('Top bar gauges',
+                'Open the Agent Quota popup once so the detected gauges can be listed here.',
+                h('span', {class: 'pill muted', text: 'Not detected'})));
+    }
+
+    // The "Following popup" pill / "Follow popup" button mirrors the current
+    // pin set. Clearing must also uncheck the gauge chips (and drop a pin
+    // whose provider is unavailable, whose chip only exists because it was
+    // pinned), so a full re-render is the one step that cannot desync.
+    const scopeControl = h('div', {class: 'scope-control'});
+    const renderScopeControl = () => {
+        const pinnedNow = new Set(state.settings['topbar-metrics'] ?? []);
+        scopeControl.replaceChildren(
+            pinnedNow.size
+                ? h('button', {
+                    class: 'button ghost',
+                    type: 'button',
+                    text: 'Follow popup',
+                    onClick: () => {
+                        saveSetting('topbar-metrics', []).catch(() => {});
+                        // Unchecks every chip and drops unavailable-only
+                        // pins in one step; state.settings is already the
+                        // optimistic value.
+                        rerenderView();
+                    },
+                })
+                : h('span', {class: 'pill muted', text: 'Following popup'}));
+    };
+    renderScopeControl();
+
+    const toggles = options.map(option => {
+        const input = h('input', {type: 'checkbox', checked: pinned.has(option.key)});
+        input.addEventListener('change', async () => {
+            const current = new Set(state.settings['topbar-metrics'] ?? []);
+            input.checked ? current.add(option.key) : current.delete(option.key);
+            const next = options.filter(item => current.has(item.key)).map(item => item.key);
+            // Keep pins whose provider is missing from the current payload: the
+            // provider may only be failing or temporarily disabled, not gone.
+            for (const key of current) {
+                if (!options.some(item => item.key === key))
+                    next.push(key);
+            }
+            try {
+                await saveSetting('topbar-metrics', next);
+                renderScopeControl();
+            } catch (_error) {
+                rerenderView();
+            }
+        });
+        return h('label', {class: 'gauge-toggle'}, input, h('span', {text: option.label}));
+    });
+
+    return panel('Top bar icon',
+        'Colour of the icon in the top panel. The popup gauges are unchanged.',
+        mode,
+        row('Top bar gauges',
+            'Select the gauges the icon should follow. Select none to follow the gauges visible in the popup.',
+            scopeControl),
+        h('div', {class: 'gauge-toggle-list'}, toggles));
+}
+
+export function disposeAppearance() {
+    if (!activePreview)
+        return;
+    activePreview.dispose();
+    activePreview = null;
+    // A drag ends when its controls are removed.
     clearPreview();
     rangeControls.clear();
+}
+
+export function renderAppearance(container) {
+    disposeAppearance();
     const settings = state.settings;
     const sample = liveSampleCard();
+    activePreview = sample;
+    const redraw = sample.queueRedraw;
     const numbersHidden = settings['gauge-percent'] === 'hidden';
 
     const thresholds = normalizeThresholds(
@@ -356,18 +503,20 @@ export function renderAppearance(container) {
     const constrainThreshold = (key, next) => constrainThresholdEdit(key, next, state.settings);
     const colors = panel(
         'Quota colours',
-        'Gauges start green and change colour as remaining quota drops.',
+        'Gauges start green and change colour as remaining quota drops. The thresholds live in the '
+        + '[display] table of config.toml, which the agent-quota CLI reads too, so the terminal '
+        + 'tables, the gauges, and the top-bar icon always agree.',
         // Red must stay below amber, or red would hide every amber value:
         // moving one slider pushes the other.  Shown values are normalised so
         // a hand-edited inverted pair does not mislead.
         sliderRow('Amber threshold', 'Quota at or below this percentage turns amber (always above red).',
             'warning-threshold', {
-                min: 1, max: 99, unit: '%', className: 'row-warn', redraw: sample.redraw,
+                min: 1, max: 99, unit: '%', className: 'row-warn', redraw,
                 value: thresholds.warning, constrain: constrainThreshold,
             }),
         sliderRow('Red threshold', 'Quota at or below this percentage turns red (always below amber).',
             'critical-threshold', {
-                min: 0, max: 98, unit: '%', className: 'row-crit', redraw: sample.redraw,
+                min: 0, max: 98, unit: '%', className: 'row-crit', redraw,
                 value: thresholds.critical, constrain: constrainThreshold,
             }),
     );
@@ -399,27 +548,27 @@ export function renderAppearance(container) {
             : null,
         sliderRow('Ring size',
             'Radius of each circular gauge.',
-            'circle-radius', {min: 10, max: 32, redraw: sample.redraw}),
+            'circle-radius', {min: 10, max: 32, redraw}),
         numbersHidden
             ? null
             : [
                 sliderRow('Number vertical position',
                     'Moves the number up or down inside the ring.',
-                    'gauge-percent-offset', {min: -50, max: 100, unit: '%', redraw: sample.redraw}),
+                    'gauge-percent-offset', {min: -50, max: 100, unit: '%', redraw}),
                 sliderRow('Number size',
                     'Font size of the number inside the ring. Auto scales with the ring.',
-                    'gauge-percent-font-size', {min: 0, max: 32, redraw: sample.redraw}),
+                    'gauge-percent-font-size', {min: 0, max: 32, redraw}),
             ],
         sliderRow('Window label size',
             'Font size of labels like 5h or 7d below each gauge.',
             'gauge-label-font-size', {
-                min: 6, max: 24, redraw: sample.redraw,
+                min: 6, max: 24, redraw,
                 previewMode: 'labels', focusPreview, blurPreview,
             }),
         sliderRow('Reset countdown size',
             'Font size of the time until reset below each label.',
             'gauge-reset-font-size', {
-                min: 6, max: 24, redraw: sample.redraw,
+                min: 6, max: 24, redraw,
                 previewMode: 'labels', focusPreview, blurPreview,
             }),
     );
@@ -429,13 +578,13 @@ export function renderAppearance(container) {
         'Breathing room around cards and between gauges in the popup.',
         sliderRow('Space between gauges',
             'Gap between neighbouring gauges on the grid.',
-            'layout-gauge-spacing', {min: 0, max: 32, redraw: sample.redraw}),
+            'layout-gauge-spacing', {min: 0, max: 32, redraw}),
         sliderRow('Space between cards',
             'Gap separating one provider card from the next.',
-            'layout-gap', {min: 0, max: 32, redraw: sample.redraw}),
+            'layout-gap', {min: 0, max: 32, redraw}),
         sliderRow('Padding inside cards',
             'Inner margin around each card.',
-            'layout-padding', {min: 0, max: 24, redraw: sample.redraw}),
+            'layout-padding', {min: 0, max: 24, redraw}),
     );
 
     const width = panel(
@@ -447,29 +596,40 @@ export function renderAppearance(container) {
             'Widest the popup may get, in gauge columns. Cards wider than this are '
             + 'clamped and re-packed to fit.',
             'layout-columns', {
-                min: 1, max: MAX_LAYOUT_COLUMNS, unit: 'cols', redraw: sample.redraw,
+                min: 1, max: MAX_LAYOUT_COLUMNS, unit: 'cols', redraw,
                 value: normalizeLayoutColumns(settings['layout-columns']),
                 save: (_key, next) => saveLayoutColumns(next),
             }),
     );
 
+    const showCardTitle = settings['show-card-title'] ?? true;
+    const titleDependent = {disabled: !showCardTitle};
+    const userSwitch = switchControl(settings['show-user-info'], value => {
+        const saving = saveSetting('show-user-info', value);
+        sample.redraw();
+        saving.catch(() => {});
+    }, '', titleDependent);
+    const orgSwitch = switchControl(settings['show-org-name'], value => {
+        const saving = saveSetting('show-org-name', value);
+        sample.redraw();
+        saving.catch(() => {});
+    }, '', titleDependent);
     const popup = panel(
         'Popup details',
         'Extra labels and menu items shown in the popup.',
+        row('Show card titles',
+            'Display the plan and enabled account details next to each provider icon.',
+            switchControl(showCardTitle, value => {
+                const saving = saveSetting('show-card-title', value);
+                userSwitch.querySelector('input').disabled = !value;
+                orgSwitch.querySelector('input').disabled = !value;
+                sample.redraw();
+                saving.catch(() => {});
+            })),
         row('Show user information',
-            'Display the signed-in account or email on each provider card.',
-            switchControl(settings['show-user-info'], value => {
-                const saving = saveSetting('show-user-info', value);
-                sample.redraw();
-                saving.catch(() => {});
-            })),
+            'Display the signed-in account or email on each provider card.', userSwitch),
         row('Show organization name',
-            'Include the Claude or Codex workspace name on Team and Business plans.',
-            switchControl(settings['show-org-name'], value => {
-                const saving = saveSetting('show-org-name', value);
-                sample.redraw();
-                saving.catch(() => {});
-            })),
+            'Include the Claude or Codex workspace name on Team and Business plans.', orgSwitch),
         row('Show reset time at 100%',
             'Keep the reset countdown visible even when a quota window is completely full.',
             switchControl(Boolean(settings['show-reset-when-full-global']), value => {
@@ -488,21 +648,8 @@ export function renderAppearance(container) {
 
     container.replaceChildren(
         h('div', {class: 'appearance-grid'},
-            h('div', {class: 'appearance-controls'}, colors, gauge, width, spacing, popup),
+            h('div', {class: 'appearance-controls'}, colors, topbarPanel(rerender), gauge, width, spacing, popup),
             sample.element),
     );
-
-    // Square top edge and gap fill only while the compact bar is actually pinned.
-    if (stuckHandler)
-        window.removeEventListener('scroll', stuckHandler);
-    const updateStuck = () => {
-        const top = sample.element.getBoundingClientRect().top;
-        sample.element.classList.toggle(
-            'is-stuck',
-            window.scrollY > 0 && top <= 9,
-        );
-    };
-    stuckHandler = updateStuck;
-    window.addEventListener('scroll', stuckHandler, {passive: true});
-    updateStuck();
+    sample.mount();
 }

@@ -59,8 +59,11 @@ from toml_edit import (  # noqa: E402
     join_lines,
     load_secret_value,
     logical_entries,
+    replace_tables,
     save_secret_value,
     split_lines,
+    toml_string,
+    toml_value,
 )
 
 GIO_IMPORT_ERROR: Exception | None = None
@@ -79,8 +82,9 @@ except (ImportError, ValueError) as error:  # pragma: no cover - host dependent
 SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # Bumped whenever the HTTP API changes in a way the bundled page depends on, so
 # that prefs.js (which reads this very line from the installed file) restarts a
-# server that outlived a reinstall.
-SERVER_VERSION = 2
+# server that outlived a reinstall.  Bumped for the [display] threshold keys in
+# state()'s settings and the topbarMetricOptions list the Appearance page uses.
+SERVER_VERSION = 5
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -108,13 +112,16 @@ MAX_LAYOUT_COL = 100
 EXTENSION_OWNED_KEYS = frozenset({
     "popup-layout",
     "metric-options",
+    "topbar-metric-options",
     "codex-workspace-options",
     "codex-workspaces",
 })
 # [gnome] keys that earlier versions of the schema defined and the current one
 # does not.  A config.toml that still carries them is not an error: they are
 # dropped from the table the next time it is written, with no unknown-key
-# warning.  Anything else the schema lacks keeps the warning.
+# warning.  warning-threshold and critical-threshold moved to the shared
+# [display] table (the CLI reads it too); their old [gnome] copies are stale
+# by definition and removed on the next write.
 RETIRED_KEYS = frozenset({
     "circle-columns",
     "circle-header-spacing",
@@ -129,12 +136,21 @@ RETIRED_KEYS = frozenset({
     "provider-columns",
     "provider-layout",
     "provider-padding",
+    "warning-threshold",
+    "critical-threshold",
 })
 # Owned keys the page may still write (the user picks them); the rest are
 # written by the extension or through /api/layout only.
 USER_WRITABLE_OWNED_KEYS = frozenset({"codex-workspaces"})
 MAX_HIDDEN_METRICS = 256
 MAX_HIDDEN_METRIC_LENGTH = 200
+# Shared display severity thresholds. They are not GSettings keys: the
+# [display] table of config.toml is their only home, so the CLI tables, the
+# gauges and the top-bar icon all read (and the settings page writes) one set
+# of numbers. The ranges mirror what the old schema ranges allowed.
+DISPLAY_TABLE = "display"
+DISPLAY_LIMITS = {"warning-threshold": (1, 99), "critical-threshold": (0, 98)}
+DISPLAY_DEFAULTS = {"warning-threshold": 30, "critical-threshold": 10}
 # Keys set_layout may batch next to the layout JSON, with their per-key bounds.
 LAYOUT_INT_SETTINGS = {
     "layout-columns": (1, 5),
@@ -200,6 +216,18 @@ class CredentialFileError(SettingsError):
     """
 
     code = "credential_unreadable"
+    mirror_failed = False
+
+
+class DisplayConfigError(SettingsError):
+    """The [display] table of config.toml could not be written.
+
+    Thresholds live in the file alone, so a failed write leaves nothing
+    applied anywhere and there is no dconf side to roll back (other keys of a
+    batch may already be live in dconf; the Handler's message covers that).
+    """
+
+    code = "config_not_persisted"
     mirror_failed = False
 
 
@@ -435,6 +463,116 @@ class SecretStore:
         return bool(value.strip())
 
 
+def _normalize_display_pair(warning: int, critical: int) -> tuple[int, int]:
+    """Keep critical strictly below warning (mirror of agent_quota's rule).
+
+    The CLI normalizes the pair it reads (agent_quota._normalize_threshold_pair)
+    and the page normalizes what it shows (normalizeThresholds in
+    meter-layout.js); the server normalizes too so state() never reports a
+    pair that differs from what the CLI will actually use. Keep all three in
+    sync.
+    """
+    if critical > warning:
+        warning, critical = critical, warning
+    elif critical == warning:
+        critical = warning - 1
+    return max(1, min(99, warning)), max(0, min(98, critical))
+
+
+def display_thresholds(path: Path) -> dict[str, int]:
+    """Read the shared thresholds from config.toml's [display] table.
+
+    Clamped into the accepted ranges and normalized (critical strictly below
+    warning), with defaults for anything missing, non-integer, or unreadable
+    (the page reports a parse problem separately through configError; the UI
+    stays usable).
+    """
+    try:
+        with open(path, "rb") as handle:
+            document = tomllib.load(handle)
+    except FileNotFoundError:
+        document = {}
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as error:
+        # UnicodeDecodeError and TOMLDecodeError are ValueErrors; keep the UI
+        # usable and let state()'s configError carry the reason.
+        sys.stderr.write(f"settings-server: reading [display] from {path} failed: {error}\n")
+        document = {}
+    table = document.get(DISPLAY_TABLE)
+    table = table if isinstance(table, dict) else {}
+    resolved: dict[str, int] = {}
+    for key, default in DISPLAY_DEFAULTS.items():
+        raw = table.get(key, table.get(key.replace("-", "_")))
+        # TOML integers only: a float, a bool, or a string must not be read
+        # two ways by the page and the CLI.
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            resolved[key] = default
+            continue
+        lower, upper = DISPLAY_LIMITS[key]
+        resolved[key] = max(lower, min(upper, raw))
+    warning, critical = _normalize_display_pair(
+        resolved["warning-threshold"], resolved["critical-threshold"]
+    )
+    return {"warning-threshold": warning, "critical-threshold": critical}
+
+
+def check_display_threshold(key: str, value: object) -> int:
+    """Validate and clamp one threshold before anything is written."""
+    if key not in DISPLAY_LIMITS:
+        raise ValueError(f"unknown display setting: {key}")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{key} expects an integer")
+    lower, upper = DISPLAY_LIMITS[key]
+    return max(lower, min(upper, value))
+
+
+def write_display_thresholds(path: Path, updates: dict[str, object]) -> dict[str, int]:
+    """Validate, merge, and persist several thresholds as one atomic write.
+
+    Returns the values actually persisted (clamped, with the sibling pushed so
+    critical stays strictly below warning, matching the page's slider rule).
+    When the update names both keys the written pair is honoured and, if it is
+    inverted, swapped rather than silently changed.  One :func:`replace_tables`
+    call: one lock acquisition, one atomic rename.
+    """
+    clamped = {key: check_display_threshold(key, value) for key, value in updates.items()}
+    current = display_thresholds(path)
+    warning = current["warning-threshold"]
+    critical = current["critical-threshold"]
+    if "warning-threshold" in clamped and "critical-threshold" in clamped:
+        warning, critical = _normalize_display_pair(
+            clamped["warning-threshold"], clamped["critical-threshold"]
+        )
+    elif "warning-threshold" in clamped:
+        warning = clamped["warning-threshold"]
+        if critical >= warning:
+            critical = warning - 1
+    else:
+        critical = clamped["critical-threshold"]
+        if warning <= critical:
+            warning = critical + 1
+    persisted = {
+        "warning-threshold": max(1, min(99, warning)),
+        "critical-threshold": max(0, min(98, critical)),
+    }
+    try:
+        replace_tables(path, {DISPLAY_TABLE: persisted})
+    except (OSError, ValueError) as error:
+        raise DisplayConfigError(f"{path} could not be updated: {error}") from error
+    return persisted
+
+
+def write_display_threshold(path: Path, key: str, value: object) -> int:
+    """Clamp and persist one threshold into the [display] table of config.toml.
+
+    Thin wrapper over :func:`write_display_thresholds`; see there for the
+    merge, normalization, and persistence rules.  Unlike the [gnome] mirror a
+    missing file (and its directory) is created: dropping the user's threshold
+    choice would silently desync the surfaces again, which is the bug this
+    table exists to fix.
+    """
+    return write_display_thresholds(path, {key: value})[key]
+
+
 def metric_options(values: list[str]) -> dict[str, list[str]]:
     grouped: dict[str, list[str]] = {}
     for entry in values:
@@ -448,6 +586,25 @@ def metric_options(values: list[str]) -> dict[str, list[str]]:
         if label not in labels:
             labels.append(label)
     return grouped
+
+
+def topbar_metric_options(values: list[str]) -> list[dict[str, str]]:
+    """Friendly labels for the top bar gauge picker, from the popup's JSON list."""
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for option in parse_json_list(values):
+        if not isinstance(option, dict):
+            continue
+        key = option.get("key")
+        label = option.get("label")
+        if not isinstance(key, str) or not key or key in seen:
+            continue
+        seen.add(key)
+        result.append({
+            "key": key,
+            "label": label if isinstance(label, str) and label else key,
+        })
+    return result
 
 
 def workspace_options(values: list[str]) -> list[dict[str, str]]:
@@ -482,10 +639,14 @@ def _is_layout_id(identifier: object, provider_ids: set[str]) -> bool:
     return bool(separator) and provider in provider_ids and _LAYOUT_ID_SUFFIX.fullmatch(suffix) is not None
 
 
-def check_provider_ids(key: str, value: object, provider_ids: set[str]) -> None:
-    """Reject a `providers` / `provider-order` value that is not a list of known provider ids."""
+def check_string_array(key: str, value: object) -> None:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ValueError(f"{key} expects a string array")
+
+
+def check_provider_ids(key: str, value: object, provider_ids: set[str]) -> None:
+    """Reject a `providers` / `provider-order` value that is not a list of known provider ids."""
+    check_string_array(key, value)
     unknown_ids = [item for item in value if item not in provider_ids]
     if unknown_ids:
         raise ValueError(f"unknown provider: {unknown_ids[0]}")
@@ -527,47 +688,6 @@ def validate_layout(layout: object, provider_ids: set[str]) -> str:
     if len(raw.encode()) > MAX_LAYOUT_BYTES:
         raise ValueError("layout is too large")
     return raw
-
-
-_TOML_ESCAPES = {
-    '"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t",
-    "\n": "\\n", "\f": "\\f", "\r": "\\r",
-}
-
-
-def toml_string(value: str) -> str:
-    """Render `value` as a TOML basic string.
-
-    json.dumps is not usable here: it writes non-BMP characters as surrogate
-    pair escapes, which TOML rejects as non-scalar values.  Non-ASCII text is
-    emitted literally instead (the file is UTF-8).
-    """
-    out = ['"']
-    for char in value:
-        code = ord(char)
-        if char in _TOML_ESCAPES:
-            out.append(_TOML_ESCAPES[char])
-        elif code < 0x20 or code == 0x7F:
-            out.append(f"\\u{code:04X}")
-        elif 0xD800 <= code <= 0xDFFF:
-            raise ValueError("cannot represent a lone surrogate in TOML")
-        else:
-            out.append(char)
-    out.append('"')
-    return "".join(out)
-
-
-def toml_value(value: object) -> str:
-    """Render a GSettings value as a TOML literal (bool, int, str, or list)."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, str):
-        return toml_string(value)
-    if isinstance(value, list):
-        return "[" + ", ".join(toml_value(item) for item in value) + "]"
-    raise ValueError(f"cannot represent {type(value).__name__} in TOML")
 
 
 _GNOME_HEADER = re.compile(r"\[\s*(?:gnome|\"gnome\"|'gnome')\s*\]\s*(?:#.*)?")
@@ -801,12 +921,12 @@ def read_gnome_section(path: Path) -> dict[str, object] | None:
     return section if isinstance(section, dict) else {}
 
 
-def cli_enabled_from(data: dict[str, object] | None) -> list[str] | None:
-    """The top-level ``enabled`` list of parsed config.toml data, or None when unset."""
+def cli_enabled_from(data: dict[str, object] | None, provider_ids: set[str]) -> list[str] | None:
+    """Known provider ids from the top-level ``enabled`` list, or None when unset."""
     enabled = data.get("enabled") if data else None
     if not isinstance(enabled, list):
         return None
-    return [item for item in enabled if isinstance(item, str)]
+    return [item for item in enabled if isinstance(item, str) and item in provider_ids]
 
 
 def write_private_json(path: Path, payload: dict[str, object]) -> None:
@@ -889,6 +1009,19 @@ class App:
         self._idle_thread: threading.Thread | None = None
         self._apply_cli_config()
 
+    def _filter_saved_setting(self, key: str, value: object) -> object:
+        """Keep entries for providers in the current registry."""
+        if not isinstance(value, list):
+            return value
+        if key in PROVIDER_ID_LIST_SETTINGS:
+            return [item for item in value if item in self.provider_ids]
+        if key in {"hidden-metrics", "metric-options", "topbar-metrics"}:
+            # Pins for a provider the registry no longer knows are noise; a
+            # provider that is merely failing keeps its pin (the prefix is
+            # still a known id).
+            return [item for item in value if item.partition(":")[0] in self.provider_ids]
+        return value
+
     def _apply_cli_config(self) -> None:
         """Push the user-facing config.toml [gnome] preferences into GSettings.
 
@@ -898,18 +1031,15 @@ class App:
         this server (``gsettings set``).  Each key whose pushed value differs
         from dconf is logged to stderr as "config.toml sets <key> = <value>
         (was <old>)"; behaviour is otherwise unchanged.  The value is validated
-        first, exactly as the API does (type, range, choices).
+        first (type, range, choices). Saved provider and metric lists may
+        contain ids from an older release. Ignore those ids on load.
         Keys in EXTENSION_OWNED_KEYS are never pushed: the extension rewrites
         them in dconf, so the file copy may be stale (and popup-layout would
         bypass validate_layout).  They are refreshed from dconf below instead.
-        hidden-metrics is pushed like any preference after check_hidden_metrics,
-        and providers / provider-order after check_provider_ids (the checks the
-        API applies; an unknown provider id would make the extension run
-        ``--only <bogus>``);
-        the extension's legacy-label migration runs on enable() and the file
-        copy is refreshed from dconf on every save, so it stays current.  Keys the schema does not know are warned about
-        and left in the file: the table also carries settings this mirror does
-        not manage, and dropping them would be destructive.  A key that is in
+        The extension's legacy-label migration runs on enable(). The file
+        copy is refreshed from dconf on every save. The server removes retired
+        settings, including reset preferences for providers the schema dropped.
+        It warns about other unknown settings and leaves them in the file. A key that is in
         the file but rejected by validation is likewise left untouched (with a
         warning) so a hand edit is never silently replaced; dconf keeps its
         current value meanwhile.  Only keys absent from the file are topped up
@@ -933,6 +1063,11 @@ class App:
         applied: set[str] = set()
         rejected: set[str] = set()
         retired = self._retired_keys() & section.keys()
+        # The schema owns the per-provider reset settings in this namespace.
+        retired |= {
+            key for key in section.keys() - self.backend.keys
+            if key.startswith("show-reset-when-full-")
+        }
         # One batch: the extension sees the whole startup push as one change,
         # not one notification per key.  A rejected key is caught inside it;
         # validation and set_value() refusals write nothing, so they do not
@@ -949,9 +1084,9 @@ class App:
                     if key == "hidden-metrics":
                         check_hidden_metrics(value)
                     elif key in PROVIDER_ID_LIST_SETTINGS:
-                        check_provider_ids(key, value, self.provider_ids)
+                        check_string_array(key, value)
                     previous = self.backend.get(key)
-                    pushed = self.backend.set(key, value)
+                    pushed = self.backend.set(key, self._filter_saved_setting(key, value))
                 except (ValueError, TypeError, OverflowError) as error:
                     sys.stderr.write(
                         f"warning: ignoring invalid {key!r} in {self.cli_config_path}: {error}; "
@@ -981,8 +1116,8 @@ class App:
         try:
             write_gnome_section(
                 self.cli_config_path,
-                {key: self.backend.get(key) for key in missing},
-                remove=EXTENSION_OWNED_KEYS | self._retired_keys(),
+                {key: self._filter_saved_setting(key, self.backend.get(key)) for key in missing},
+                remove=EXTENSION_OWNED_KEYS | retired,
             )
         except Exception as error:
             sys.stderr.write(f"could not update {self.cli_config_path}: {error}\n")
@@ -1074,7 +1209,7 @@ class App:
         alone.
         """
         values = {
-            key: value for key, value in self.backend.all().items()
+            key: self._filter_saved_setting(key, value) for key, value in self.backend.all().items()
             if key not in self._rejected_file_keys and key not in EXTENSION_OWNED_KEYS
         }
         try:
@@ -1096,7 +1231,14 @@ class App:
         self.last_activity = time.monotonic()
 
     def state(self) -> dict[str, object]:
-        values = self.backend.all()
+        values = {
+            key: self._filter_saved_setting(key, value)
+            for key, value in self.backend.all().items()
+        }
+        # Thresholds are not GSettings keys: they live in config.toml so the CLI
+        # and the popup judge severity with the same numbers. The page reads and
+        # writes them through the same settings keys it always used.
+        values.update(display_thresholds(self.cli_config_path))
         # One parse of config.toml feeds both fields, inside the error lock so
         # configError keeps the semantics documented on config_error.
         with self._error_lock:
@@ -1114,8 +1256,9 @@ class App:
                 if provider.get("secret")
             },
             "metricOptions": metric_options(values.get("metric-options", [])),
+            "topbarMetricOptions": topbar_metric_options(values.get("topbar-metric-options", [])),
             "workspaces": workspace_options(values.get("codex-workspace-options", [])),
-            "cliEnabled": cli_enabled_from(data),
+            "cliEnabled": cli_enabled_from(data, self.provider_ids),
             "configError": config_error,  # fresh read, see config_error
         }
 
@@ -1129,6 +1272,10 @@ class App:
             check_provider_ids(key, value, self.provider_ids)
 
     def set_setting(self, key: str, value: object) -> object:
+        if key in DISPLAY_LIMITS:
+            # Not a GSettings key: write the shared [display] table directly.
+            with WRITE_LOCK:
+                return write_display_threshold(self.cli_config_path, key, value)
         self._check_user_setting(key, value)
         with WRITE_LOCK:
             result = self.backend.set(key, value)
@@ -1139,20 +1286,42 @@ class App:
     def _apply_settings(self, updates: dict[str, object]) -> dict[str, object]:
         """Write `updates` as one atomic change and one config.toml mirror write.
 
-        Every value is validated against the schema before the first write, so
-        a rejected key cannot leave anything half-applied.  The writes are one
-        GSettings batch: the extension never sees a partial state, and a
-        failing write reverts the lot (and skips the mirror write).  Returns
-        the values as stored.
+        Every value is validated before the first write, so a rejected key
+        cannot leave anything half-applied.  The GSettings keys are one dconf
+        batch (skipped entirely for a pure threshold save, which would
+        otherwise commit an empty change and needlessly wake the extension);
+        the shared thresholds go to the [display] table through one
+        :func:`write_display_thresholds` call, whose persisted values are what
+        the caller sees back.  The [gnome] mirror is written only when dconf
+        changed, so a threshold-only batch never creates a [gnome] table.
+        Returns the values as stored.
         """
         with WRITE_LOCK:
-            for key, value in updates.items():
+            display_updates = {
+                key: value for key, value in updates.items() if key in DISPLAY_LIMITS
+            }
+            dconf_updates = {
+                key: value for key, value in updates.items() if key not in DISPLAY_LIMITS
+            }
+            # Validate everything (dconf shape here, display bounds below)
+            # before the first write, so a rejected key cannot leave anything
+            # half-applied.
+            for key, value in display_updates.items():
+                check_display_threshold(key, value)
+            for key, value in dconf_updates.items():
                 self.backend.validate(key, value)
-            with self.backend.batch():
-                stored = {key: self.backend.set(key, value) for key, value in updates.items()}
-            self._release_rejected(updates)
-            self._persist_cli_config()
-        return stored
+            stored: dict[str, object] = {}
+            if dconf_updates:
+                with self.backend.batch():
+                    stored = {key: self.backend.set(key, value) for key, value in dconf_updates.items()}
+                self._release_rejected(dconf_updates)
+            if display_updates:
+                stored.update(write_display_thresholds(self.cli_config_path, display_updates))
+                # Only requested keys belong in the response.
+                stored = {key: stored[key] for key in updates}
+            if dconf_updates:
+                self._persist_cli_config()
+            return stored
 
     def set_settings_batch(self, payload: dict[str, object]) -> dict[str, object]:
         """Apply several user-facing settings atomically (POST /api/settings/batch).
@@ -1379,7 +1548,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(HTTPStatus.OK, self.app.state())
             return
-        if route in {"/layout-model.js", "/meter-layout.js", "/workspace-selection.js"}:
+        if route in {"/layout-model.js", "/meter-layout.js", "/provider-header.js", "/workspace-selection.js"}:
             self._static(self.app.web_dir.parent / route.removeprefix("/"), self.app.web_dir.parent)
             return
         if route.startswith("/icons/"):

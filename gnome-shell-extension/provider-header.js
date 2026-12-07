@@ -21,11 +21,22 @@ export function providerUser(status, showUserInfo = true) {
     return status?.user || '';
 }
 
-/**
- * The failure reason a card header offers as a hover tooltip: set for any
- * provider that is not OK and has an error message, whether or not the header
- * also shows a user label.  Empty when there is nothing to show.
- */
+export function providerHeaderLabels(status, {
+    showCardTitle = true,
+    showOrgName = true,
+    showUserInfo = true,
+} = {}) {
+    if (!showCardTitle)
+        return {title: '', user: ''};
+    return {title: providerPlan(status, showOrgName), user: providerUser(status, showUserInfo)};
+}
+
+/** Compare the natural width of the icon and title with the header width. */
+export function providerTitleOverflows(span, titleRowWidth, headerWidth) {
+    return span === 1 && titleRowWidth > headerWidth;
+}
+
+/** The failure reason that appears when the pointer is over the header. */
 export function providerFailureMessage(status) {
     if (!status || status.state === 'ok' || !status.error)
         return '';

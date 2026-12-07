@@ -546,8 +546,10 @@ select { min-width: 160px; cursor: pointer; }
 .row-range .range input[type="range"] { flex: 1 1 auto; width: auto; }
 .row-range .row-control { flex: 0 0 auto; }
 .row-range .row-desc { max-width: none; }
-.row.is-disabled .row-title { color: var(--muted); }
-.row.is-disabled .row-desc { opacity: 0.7; }
+.row.is-disabled .row-title,
+.appearance-controls .row:has(.switch input:disabled) .row-title { color: var(--muted); }
+.row.is-disabled .row-desc,
+.appearance-controls .row:has(.switch input:disabled) .row-desc { opacity: 0.7; }
 .row.is-disabled .range-value { opacity: 0.6; }
 .row-note {
   display: flex;
@@ -574,6 +576,34 @@ select { min-width: 160px; cursor: pointer; }
 }
 .pill.muted { background: var(--surface-subtle); color: var(--muted); }
 .pill.warn { background: rgba(177, 116, 22, 0.15); color: var(--warning); }
+
+/* Top bar gauge picker (Appearance): one checkbox per detected gauge. */
+.gauge-toggle-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.gauge-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-strong);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.12s, background 0.12s;
+}
+.gauge-toggle:hover { border-color: var(--accent); background: var(--accent-soft); }
+.gauge-toggle:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.gauge-toggle input { accent-color: var(--accent); margin: 0; }
 
 .error-box {
   padding: 14px;
@@ -1271,6 +1301,7 @@ select { min-width: 160px; cursor: pointer; }
 .appearance-preview:not(.collapsed) .appearance-sample-stack {
   max-height: calc(100vh - 150px);
   overflow-y: auto;
+  scrollbar-gutter: stable both-edges;
 }
 @media (max-width: 1100px) {
   .appearance-grid { display: flex; flex-direction: column; gap: 12px; align-items: stretch; }
@@ -1346,6 +1377,8 @@ select { min-width: 160px; cursor: pointer; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.sample-header.single-column { overflow: hidden; }
+.sample-header.single-column .sample-plan { flex-shrink: 0; }
 .sample-user {
   margin-left: 8px;
   color: rgba(255, 255, 255, 0.45);

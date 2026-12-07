@@ -321,6 +321,15 @@ class ConfigRobustnessTests(unittest.TestCase):
                 self.assertIsNone(agent_quota.load_config())
                 self.assertEqual(agent_quota.load_config_raw(), {"gnome": {"meter-style": "bar"}})
 
+    def test_resolve_keys_ignores_a_removed_provider_in_config(self) -> None:
+        providers = {"claude": object(), "codex": object()}
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["codex", "removed-provider", "claude"]\n')
+            with mock.patch.object(agent_quota, "CONFIG_PATH", path):
+                keys = agent_quota._resolve_keys(mock.Mock(only=None), providers)
+        self.assertEqual(keys, ["codex", "claude"])
+
     def test_resolve_keys_falls_back_without_missing_file_message(self) -> None:
         providers = {"claude": object(), "codex": object()}
         args = mock.Mock(only=None)

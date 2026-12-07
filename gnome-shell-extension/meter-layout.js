@@ -320,6 +320,111 @@ export function thresholdState(pct, warning, critical) {
     return 'ok';
 }
 
+/**
+ * Stable identity for one gauge. `provider:label` alone cannot tell Claude's
+ * Team 5h from the Business 5h, so the card's workspace (or plan) is part of
+ * the key. Consumers never parse it: they rebuild the key from live data.
+ */
+export function topbarMetricKey(status, label) {
+    const scope = status?.workspace_id || status?.plan || '';
+    const key = status?.key ?? '';
+    return scope ? `${key}:${scope}:${label}` : `${key}:${label}`;
+}
+
+/** 'critical' | 'warning' | 'ok' for an already-normalized remaining percent. */
+export function stateFromRemaining(remaining, thresholds = null) {
+    if (remaining === null || remaining === undefined || remaining === '')
+        return 'ok';
+    const value = Number(remaining);
+    if (!Number.isFinite(value))
+        return 'ok';
+    // normalizeThresholds keeps the rule identical to the CLI's
+    // _normalize_threshold_pair (agent_quota.py): an inverted or equal pair,
+    // from a hand-edited file or a strange payload, can never let red swallow
+    // every amber value.
+    const limits = normalizeThresholds(
+        thresholds?.warning_threshold, thresholds?.critical_threshold);
+    if (value <= limits.critical)
+        return 'critical';
+    if (value <= limits.warning)
+        return 'warning';
+    return 'ok';
+}
+
+function metricRemaining(metric) {
+    // The backend reports `remaining` since it owns the polarity flip; derive
+    // it for older payloads so the icon rule never lags the CLI.
+    if (typeof metric.remaining === 'number' && Number.isFinite(metric.remaining))
+        return metric.remaining;
+    const pct = Number(metric.pct);
+    if (!Number.isFinite(pct))
+        return null;
+    return metric.is_remaining === false ? 100 - pct : pct;
+}
+
+/** Gauges in scope for the icon: every visible one, or only the pinned subset.
+ *
+ * Muted and insufficient (zero-balance) gauges are excluded: like the tray
+ * average before them, they render grey (no healthy percentage to show), so
+ * counting them would both inflate `average` mode and report a spend-based
+ * zero balance as comfortably full.
+ */
+export function topbarMetrics(statuses, pinned = [], thresholds = null) {
+    const pins = new Set(pinned ?? []);
+    const entries = [];
+    for (const status of statuses ?? []) {
+        for (const metric of status.metrics ?? []) {
+            if (metric.muted || metric.insufficient
+                || metric.pct === null || metric.pct === undefined)
+                continue;
+            const key = topbarMetricKey(status, metric.label);
+            if (pins.size && !pins.has(key))
+                continue;
+            const remaining = metricRemaining(metric);
+            entries.push({
+                key,
+                remaining,
+                state: metric.state ?? stateFromRemaining(remaining, thresholds),
+            });
+        }
+    }
+    return entries;
+}
+
+/**
+ * Colour state for the top bar icon: 'ok', 'warning', 'critical', or
+ * 'neutral'.
+ *
+ * `worst` never looks healthier than the least healthy gauge in scope, so a
+ * single nearly-spent window cannot hide behind a dozen full ones. `average`
+ * keeps the older mean behaviour, now polarity-aware. `neutral` (and an empty
+ * scope: nothing to average, or every pinned gauge missing from the payload)
+ * returns 'neutral', which leaves the icon at the Shell's default symbolic
+ * colour instead of the healthy green; the error badge still reports failed
+ * providers.
+ */
+export function topbarIconState(statuses, {mode = 'worst', pinned = [], thresholds = null} = {}) {
+    if (mode === 'neutral')
+        return 'neutral';
+    const metrics = topbarMetrics(statuses, pinned, thresholds);
+    if (!metrics.length)
+        return 'neutral';
+    if (mode === 'average') {
+        const values = metrics
+            .map(metric => metric.remaining)
+            .filter(value => typeof value === 'number' && Number.isFinite(value));
+        if (!values.length)
+            return 'neutral';
+        const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+        return stateFromRemaining(mean, thresholds);
+    }
+    if (metrics.some(metric => metric.state === 'critical'))
+        return 'critical';
+    if (metrics.some(metric => metric.state === 'warning'))
+        return 'warning';
+    return 'ok';
+}
+
 export function meterFillColor(state, isRemaining = true, muted = false, insufficient = false) {
     if (insufficient)
         return [0x8a / 255, 0x8a / 255, 0x8a / 255, 1.0];

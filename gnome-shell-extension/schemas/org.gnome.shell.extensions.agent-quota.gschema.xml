@@ -12,7 +12,7 @@
       <description>Use the extension provider selection instead of config.toml.</description>
     </key>
     <key name="providers" type="as">
-      <default>['claude', 'codex', 'copilot', 'zai', 'gemini', 'go', 'zen', 'openrouter', 'deepseek', 'moonshot', 'colab']</default>
+      <default>['claude', 'codex', 'copilot', 'zai', 'gemini', 'go', 'zen', 'openrouter', 'deepseek', 'moonshot']</default>
       <summary>Providers shown by the extension</summary>
     </key>
     <key name="provider-order" type="as">
@@ -34,15 +34,29 @@
       <range min="10" max="3600"/>
       <summary>Refresh interval in seconds</summary>
     </key>
-    <key name="warning-threshold" type="i">
-      <default>30</default>
-      <range min="1" max="99"/>
-      <summary>Remaining percentage that turns meters yellow</summary>
+    <!-- The warning/critical thresholds used to live here. They moved to the
+         [display] table of config.toml so the CLI, the gauges and the top-bar
+         icon share one source (see the settings server); a dconf copy would go
+         stale the moment either surface was tuned alone. -->
+    <key name="topbar-icon-mode" type="s">
+      <default>'worst'</default>
+      <choices>
+        <choice value="worst"/>
+        <choice value="average"/>
+        <choice value="neutral"/>
+      </choices>
+      <summary>Top bar icon colour source</summary>
+      <description>Worst takes the least healthy gauge, average means the selected gauges, neutral keeps the icon uncoloured. Error badges are unaffected.</description>
     </key>
-    <key name="critical-threshold" type="i">
-      <default>10</default>
-      <range min="0" max="98"/>
-      <summary>Remaining percentage that turns meters red</summary>
+    <key name="topbar-metrics" type="as">
+      <default>[]</default>
+      <summary>Gauges that drive the top bar icon</summary>
+      <description>provider:workspace:label entries chosen in Preferences. An empty list follows the gauges visible in the popup.</description>
+    </key>
+    <key name="topbar-metric-options" type="as">
+      <default>[]</default>
+      <summary>Detected gauges selectable for the top bar icon</summary>
+      <description>Internal JSON list of key/label pairs written by the popup so Preferences can offer the top bar gauge picker without parsing keys.</description>
     </key>
     <key name="show-reset-when-full" type="b">
       <default>false</default>
@@ -58,10 +72,14 @@
     <key name="show-reset-when-full-openrouter" type="b"><default>false</default><summary>Show OpenRouter reset time when full</summary></key>
     <key name="show-reset-when-full-deepseek" type="b"><default>false</default><summary>Show DeepSeek reset time when full</summary></key>
     <key name="show-reset-when-full-moonshot" type="b"><default>false</default><summary>Show Kimi reset time when full</summary></key>
-    <key name="show-reset-when-full-colab" type="b"><default>false</default><summary>Show Colab reset time when full</summary></key>
     <key name="show-settings-action" type="b">
       <default>true</default>
       <summary>Show Settings action in the popup</summary>
+    </key>
+    <key name="show-card-title" type="b">
+      <default>true</default>
+      <summary>Show provider card titles</summary>
+      <description>Show the plan and enabled account details next to the provider icon.</description>
     </key>
     <key name="show-user-info" type="b">
       <default>true</default>

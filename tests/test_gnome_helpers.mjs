@@ -19,7 +19,8 @@ function loadModule(name) {
 // reset-display.js imports meter-layout.js, so load it from disk (a data: URL cannot resolve relative imports).
 const {resetText, resetTextGlobal, shouldShowReset, shouldShowResetGlobal} =
     await import('../gnome-shell-extension/reset-display.js');
-const {providerFailureMessage, providerPlan, providerUser} = await loadModule('provider-header.js');
+const {providerFailureMessage, providerHeaderLabels, providerPlan, providerTitleOverflows, providerUser} =
+    await loadModule('provider-header.js');
 const {
     circlePercentText,
     displayMetricValue,
@@ -150,8 +151,11 @@ const extensionDir = new URL('../gnome-shell-extension/', import.meta.url);
 const extensionSource = readFileSync(new URL('extension.js', extensionDir), 'utf8');
 const prefsSource = readFileSync(new URL('prefs.js', extensionDir), 'utf8');
 const webDir = new URL('web-settings/', extensionDir);
-const webSource = ['appearance.js', 'gauge-preview.js', 'layout-editor.js', 'providers.js', 'store.js', 'ui.js']
-    .map(name => readFileSync(new URL(name, webDir), 'utf8')).join('\n');
+const appearanceSource = readFileSync(new URL('appearance.js', webDir), 'utf8');
+const settingsSource = readFileSync(new URL('settings.js', webDir), 'utf8');
+const webSources = ['gauge-preview.js', 'layout-editor.js', 'providers.js', 'store.js', 'ui.js']
+    .map(name => readFileSync(new URL(name, webDir), 'utf8'));
+const webSource = [appearanceSource, ...webSources].join('\n');
 const providersConfig = JSON.parse(readFileSync(new URL('providers.json', webDir), 'utf8'));
 const schema = readFileSync(
     new URL('schemas/org.gnome.shell.extensions.agent-quota.gschema.xml', extensionDir),
@@ -225,17 +229,75 @@ test('providerFailureMessage is independent of the user label', () => {
     assert.equal(providerFailureMessage(null), '');
 });
 
-test('extension renders headers through provider-header.js and the settings', () => {
-    assert.match(extensionSource, /import \{providerFailureMessage, providerPlan, providerUser\} from '\.\/provider-header\.js';/);
-    assert.match(extensionSource, /get_boolean\('show-user-info'\)/);
-    assert.match(extensionSource, /get_boolean\('show-org-name'\)/);
-    assert.match(extensionSource, /providerPlan\(status, showOrgName\)/);
-    assert.match(extensionSource, /providerUser\(status, showUserInfo\)/);
-    assert.ok(!/function displayUser\(/.test(extensionSource), 'displayUser must live in provider-header.js');
-    // The generic `changed` fallback rerenders from the cached payload; the
-    // switch must not trigger a provider refetch.
-    assert.ok(!extensionSource.includes("key === 'show-user-info'"));
-    assert.ok(!extensionSource.includes("key === 'show-org-name'"));
+test('show-card-title schema key is boolean and defaults to true', () => {
+    const key = schema.match(/<key name="show-card-title" type="b">([\s\S]*?)<\/key>/);
+    assert.ok(key, 'schema lacks show-card-title');
+    assert.match(key[1], /<default>true<\/default>/);
+});
+
+test('header labels follow title visibility and retain individual preferences', () => {
+    const status = {key: 'codex', plan: 'Business (Acme)', user: 'me@example.com'};
+    assert.deepEqual(providerHeaderLabels(status), {title: 'Business (Acme)', user: 'me@example.com'});
+    assert.deepEqual(providerHeaderLabels(status, {showCardTitle: false}), {title: '', user: ''});
+    assert.deepEqual(providerHeaderLabels(status, {showOrgName: false}), {title: 'Business', user: 'me@example.com'});
+    assert.deepEqual(providerHeaderLabels(status, {showUserInfo: false}), {title: 'Business (Acme)', user: ''});
+    assert.deepEqual(providerHeaderLabels({key: 'go', name: 'OpenCode Go'}), {title: 'OpenCode Go', user: ''});
+});
+
+test('a one-column header hides a title only when the measured width exceeds the space', () => {
+    const headerWidth = 52;
+    assert.equal(providerTitleOverflows(1, 96, headerWidth), true);
+    assert.equal(providerTitleOverflows(1, 37, headerWidth), false);
+    assert.equal(providerTitleOverflows(1, headerWidth, headerWidth), false);
+    assert.equal(providerTitleOverflows(1, headerWidth + 0.25, headerWidth), true);
+});
+
+test('the overflow rule keeps the title for any wider card', () => {
+    assert.equal(providerTitleOverflows(2, 160, 112), false);
+    assert.equal(providerTitleOverflows(3, 240, 168), false);
+});
+
+test('icon-only failed headers still offer the failure reason on hover', () => {
+    const status = {key: 'copilot', name: 'GitHub Copilot', state: 'auth_err', error: 'token expired'};
+    assert.deepEqual(providerHeaderLabels(status, {showCardTitle: false}), {title: '', user: ''});
+    assert.equal(providerHeaderLabels(status).title, 'GitHub Copilot');
+    assert.equal(providerTitleOverflows(1, 110, 52), true);
+    assert.equal(providerFailureMessage(status), 'token expired');
+    assert.match(extensionSource, /titleRow\.connect\('notify::hover',[\s\S]*?this\._showErrorTooltip\(titleRow, failure\)/);
+});
+
+test('the popup applies the overflow rule to titled one-column headers', () => {
+    assert.match(extensionSource, /providerHeaderLabels\(status, options\)/);
+    assert.match(extensionSource, /_addProviderHeader\(container, provider, status, options\)/);
+    assert.match(extensionSource, /provider\.w === 1 && Boolean\(title\)/);
+    assert.match(extensionSource, /hideTitle = providerTitleOverflows\(provider\.w, naturalWidth, width\)/);
+    assert.match(extensionSource, /providerLabel\.destroy\(\);\s*titleRow\.remove_style_class_name\('agent-quota-header-with-label'\)/);
+    assert.match(extensionSource, /if \(user && !hideTitle\)/);
+    assert.match(extensionSource, /accessible_name: accessibleName/);
+});
+
+test('Appearance measures titled one-column headers before applying the preview scale', () => {
+    assert.match(appearanceSource, /provider\.w === 1 && Boolean\(title\)/);
+    assert.match(appearanceSource, /stack\.replaceChildren\(viewport\);[\s\S]*?header\.getBoundingClientRect\(\)\.width[\s\S]*?applyScale\(previewWidth\);/);
+    assert.match(appearanceSource, /if \(providerTitleOverflows\(provider\.w, naturalWidths\[index\], width\)\)\s*planLabel\.remove\(\);\s*else if \(userLabel\)/);
+    assert.match(appearanceSource, /icon\(providerId, providerTitle\(providerId\)\)/);
+});
+
+test('leaving Appearance disposes the live preview and its pending redraw', () => {
+    assert.match(settingsSource, /if \(activeTab !== 'appearance'\)\s*disposeAppearance\(\);/);
+    assert.match(settingsSource, /function renderError\(error\) \{\s*disposeAppearance\(\);/);
+    assert.match(appearanceSource, /function renderAppearance\(container\) \{\s*disposeAppearance\(\);/);
+    assert.match(appearanceSource, /dispose\(\) \{\s*cancelRedraw\(\);\s*scaleObserver\?\.disconnect\(\);\s*window\.removeEventListener\('scroll', updateStuck\);/);
+});
+
+test('extension rerenders from cached data when header settings change', () => {
+    // The generic `changed` fallback rerenders from the cached payload.
+    assert.match(extensionSource, /this\._settings\.connect\('changed', [^\n]*\n[\s\S]*?this\._renderCurrent\(\);\n        \}\);/);
+    assert.match(extensionSource, /_renderCurrent\(\) \{\n        if \(this\._lastPayload\)\n            this\._renderPayload\(this\._lastPayload\);/);
+    for (const key of ['show-card-title', 'show-user-info', 'show-org-name']) {
+        assert.ok(extensionSource.includes(`get_boolean('${key}')`));
+        assert.ok(!extensionSource.includes(`key === '${key}'`));
+    }
 });
 
 // --- circular gauge helpers, schema, and preferences ---
@@ -430,7 +492,6 @@ test('gauge-percent and show-org-name schema keys are wired into prefs and exten
     assert.ok(org, 'schema lacks show-org-name');
     assert.match(org[1], /<default>true<\/default>/);
     assert.match(extensionSource, /get_boolean\('show-org-name'\)/);
-    assert.match(extensionSource, /providerPlan\(status, showOrgName\)/);
 });
 
 // --- widget-style global grid ---
@@ -685,10 +746,20 @@ test('constrainThresholdEdit pushes the other slider to keep red below amber', (
         {'warning-threshold': 95, 'critical-threshold': 30});
 });
 
-test('extension wires the hidden-metrics migration and thresholds', () => {
+test('extension wires the hidden-metrics migration and the top bar icon', () => {
     assert.ok(extensionSource.includes("connect('changed::hidden-metrics'"));
     assert.ok(extensionSource.includes('this._settings.disconnect(this._hiddenMetricsSignal)'));
-    assert.ok(extensionSource.includes('thresholdState('));
+    // The icon severity comes from the payload's per-metric state and the
+    // shared [display] thresholds, not from GSettings.
+    assert.ok(extensionSource.includes('topbarIconState('));
+    assert.ok(extensionSource.includes("_settings.get_string('topbar-icon-mode')"));
+    assert.ok(!extensionSource.includes("get_int('warning-threshold')"));
+    // Neutral and empty scopes leave the icon uncoloured.
+    assert.ok(extensionSource.includes("state && state !== 'neutral'"));
+    // The picker only offers gauges the icon can judge, and a pinned scope
+    // reaches past the popup's hidden gauges.
+    assert.ok(extensionSource.includes('metric.pct === null || metric.pct === undefined || metric.insufficient'));
+    assert.ok(extensionSource.includes("this._settings.get_strv('topbar-metrics').length ? statuses : visible"));
 });
 
 // --- mergeMetricOptions keeps gauges of providers the Layout editor removed ---

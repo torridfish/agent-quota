@@ -35,6 +35,21 @@ from providers.metrics import (
 
 CONFIG_PATH = Path("~/.config/agent-quota/config.toml").expanduser()
 
+# Display severity thresholds. They live in their own [display] table so each
+# writer owns exactly one table: the settings mirror owns [gnome], the shared
+# thresholds own [display]. Both the CLI and the popup read them here, so the
+# terminal tables, the gauges, and the top-bar icon use one set of numbers.
+DISPLAY_KEYS = {
+    "warning_threshold": "warning-threshold",
+    "critical_threshold": "critical-threshold",
+}
+DISPLAY_DEFAULTS = {"warning_threshold": 30, "critical_threshold": 10}
+DISPLAY_RANGES = {"warning_threshold": (1, 99), "critical_threshold": (0, 98)}
+_STATE_COLOR = {"ok": "green", "warning": "yellow", "critical": "red"}
+# Thresholds resolved once per run (and once per --watch frame); None means
+# "not loaded yet".
+_THRESHOLDS: tuple[int, int] | None = None
+
 
 @dataclass(frozen=True)
 class ProviderMeta:
@@ -110,12 +125,111 @@ PROVIDER_META: dict[str, ProviderMeta] = {
         Path("~/.config/agent-quota/moonshot.conf").expanduser(),
         "Moonshot API key",
     ),
-    "colab": ProviderMeta(
-        "Colab",
-        "Google Colab compute-unit balance (colab-cli OAuth)",
-        "usage",
-    ),
 }
+
+
+# ===== Display severity (one source for the CLI, the JSON payload, and the popup) =====
+
+
+def _clamp_int(raw: object, key: str) -> int | None:
+    """`raw` clamped into the key's range, or None unless it is a TOML integer.
+
+    Only a real int is accepted: a float (25.9), inf or NaN, a bool, a string
+    or a list must not be read two ways by the two surfaces, and math on a
+    non-finite float would otherwise raise.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    lower, upper = DISPLAY_RANGES[key]
+    return max(lower, min(upper, raw))
+
+
+def _normalize_threshold_pair(warning: int, critical: int) -> tuple[int, int]:
+    """Return (warning, critical) with critical strictly below warning.
+
+    A hand-edited inverted pair is swapped; an equal pair keeps the warning
+    value and lowers critical by one, so red can never swallow every amber
+    value. This is the same rule the GNOME helpers apply (normalizeThresholds
+    in gnome-shell-extension/meter-layout.js); keep the two in sync.
+    """
+    if critical > warning:
+        warning, critical = critical, warning
+    elif critical == warning:
+        critical = warning - 1
+    return max(1, min(99, warning)), max(0, min(98, critical))
+
+
+def load_display_thresholds(config: dict | None = None) -> tuple[int, int]:
+    """Return (warning, critical) remaining-percent thresholds from [display].
+
+    The settings page writes dashed keys (warning-threshold); accept the
+    underscore spelling too, since that is what hand edits tend to use. The
+    dashed key wins when both are present. The pair comes back normalized
+    (critical strictly below warning), so every consumer compares against the
+    same sane pair no matter what the file said.
+    """
+    table = (config or {}).get("display")
+    table = table if isinstance(table, dict) else {}
+    resolved: dict[str, int] = {}
+    for key, default in DISPLAY_DEFAULTS.items():
+        raw = table.get(DISPLAY_KEYS[key], table.get(key))
+        value = _clamp_int(raw, key)
+        resolved[key] = default if value is None else value
+    return _normalize_threshold_pair(
+        resolved["warning_threshold"], resolved["critical_threshold"]
+    )
+
+
+def display_thresholds() -> tuple[int, int]:
+    """Thresholds for this process, resolved from the run's config snapshot.
+
+    Loaded on first use inside the run's scope (see _config_scope), so a run
+    never mixes provider selection from one read with thresholds from another;
+    the values are cached until :func:`reset_display_thresholds` drops them.
+    ``--watch`` calls that between frames so retuned thresholds are followed.
+    """
+    global _THRESHOLDS
+    if _THRESHOLDS is None:
+        _THRESHOLDS = load_display_thresholds(load_config_raw())
+    return _THRESHOLDS
+
+
+def reset_display_thresholds() -> None:
+    """Drop the cached thresholds; tests and long-lived callers need this."""
+    global _THRESHOLDS
+    _THRESHOLDS = None
+
+
+def remaining_percent(pct: float | None, is_remaining: bool) -> float | None:
+    """Normalize a metric to "percent of quota still available"."""
+    if pct is None:
+        return None
+    value = float(pct) if is_remaining else 100.0 - float(pct)
+    return max(0.0, min(100.0, value))
+
+
+def metric_state(
+    pct: float | None,
+    is_remaining: bool,
+    thresholds: tuple[int, int] | None = None,
+) -> str:
+    """Severity of a single gauge: ok, warning, or critical.
+
+    `is_remaining=False` metrics (pay-as-you-go spend) are inverted first, so a
+    nearly-spent balance is critical instead of looking comfortably full.
+    """
+    remaining = remaining_percent(pct, is_remaining)
+    if remaining is None:
+        return "ok"
+    warning, critical = thresholds or display_thresholds()
+    # Normalize here too: callers may hand an explicit pair (tests, older
+    # integrations), and an inverted pair must never let red swallow amber.
+    warning, critical = _normalize_threshold_pair(warning, critical)
+    if remaining <= critical:
+        return "critical"
+    if remaining <= warning:
+        return "warning"
+    return "ok"
 
 
 # ===== Normalized data model =====
@@ -620,44 +734,6 @@ def _adapt_moonshot(raw: dict) -> list[Metric]:
     return [Metric(currency, value, None, "—")]
 
 
-# Colab's ccu-info endpoint reports a raw CU balance with no upper bound, so a
-# usage bar needs a full-scale reference. 200 CU is the Google AI plan allowance
-# the bar is drawn against; balances above it keep their real value and simply
-# pin the bar at 100%.
-COLAB_BAR_CAP_CU = 200.0
-COLAB_PLAN = "Google AI Plans"
-
-
-def _plan_colab(raw: dict) -> str:
-    # ccu-info carries no subscription/tier field, so the plan label is static.
-    return COLAB_PLAN
-
-
-def _adapt_colab(raw: dict) -> list[Metric]:
-    def number(field: str) -> float:
-        # Strict on purpose: a malformed cache entry must surface as an error
-        # row rather than a confident "0.00 CU remaining".
-        value = raw.get(field)
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            raise RuntimeError(f"non-numeric {field} ({value!r})")
-        return float(value)
-
-    balance = number("balance")
-    # Only the remaining CU balance is a meaningful normalized metric. Rate and
-    # active-machine counts are point-in-time facts, not quota, and the API
-    # exposes no reliable subscription reset, so the reset column stays "—".
-    pct = max(0.0, min(100.0, balance / COLAB_BAR_CAP_CU * 100.0))
-    return [
-        Metric(
-            "Balance",
-            f"{balance:.2f} CU remaining",
-            pct,
-            "—",
-            is_remaining=True,
-        )
-    ]
-
-
 def _fetch_openrouter(browsers):
     from providers.openrouter import get_openrouter_balance, load_openrouter_config
 
@@ -694,12 +770,6 @@ def _fetch_moonshot(browsers):
     return get_moonshot_balance(token, cfg.get("MOONSHOT_BASE_URL"))
 
 
-def _fetch_colab(browsers):
-    from providers.colab import get_colab_usage
-
-    return get_colab_usage(browsers)
-
-
 @dataclass
 class _Provider:
     name: str
@@ -722,7 +792,6 @@ def _build_providers() -> dict[str, _Provider]:
         "openrouter": _adapt_openrouter,
         "deepseek": _adapt_deepseek,
         "moonshot": _adapt_moonshot,
-        "colab": _adapt_colab,
     }
     plans = {
         "claude": _plan_claude,
@@ -735,7 +804,6 @@ def _build_providers() -> dict[str, _Provider]:
         "openrouter": None,
         "deepseek": None,
         "moonshot": None,
-        "colab": _plan_colab,
     }
     users = {
         "claude": _user_claude,
@@ -748,7 +816,6 @@ def _build_providers() -> dict[str, _Provider]:
         "openrouter": None,
         "deepseek": None,
         "moonshot": None,
-        "colab": None,
     }
     fetchers = {
         "claude": _fetch_claude,
@@ -761,7 +828,6 @@ def _build_providers() -> dict[str, _Provider]:
         "openrouter": _fetch_openrouter,
         "deepseek": _fetch_deepseek,
         "moonshot": _fetch_moonshot,
-        "colab": _fetch_colab,
     }
     return {
         key: _Provider(
@@ -1310,7 +1376,6 @@ def fetch_one(
                         "zen": "browser",
                         "openrouter": "api",
                         "deepseek": "api",
-                        "colab": "colab-cli oauth",
                     }.get(key, "")
                 )
             if prov.plan:
@@ -1538,17 +1603,10 @@ class _UsageBar:
             return "grey35"
         if self.muted:
             return "#6f8f78"
-        if is_remaining:
-            if self.pct > 30:
-                return "green"
-            if self.pct > 10:
-                return "yellow"
-            return "red"
-        if self.pct < 70:
-            return "green"
-        if self.pct < 90:
-            return "yellow"
-        return "red"
+        # The same rule the popup gauges and the top-bar icon follow: a
+        # spend-based bar is inverted first, so a nearly spent balance reads
+        # red instead of comfortably green.
+        return _STATE_COLOR[metric_state(self.pct, is_remaining)]
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
@@ -1826,9 +1884,20 @@ def render_tables(statuses: list[ProviderStatus], *, show_user: bool = True):
 
 
 def _status_json(statuses: list[ProviderStatus]) -> dict:
-    """Return a stable, dependency-free representation for desktop clients."""
+    """Return a stable, dependency-free representation for desktop clients.
+
+    Every metric carries its severity (`state`) and its normalized remaining
+    percent, and the payload repeats the resolved thresholds in `display`, so
+    a client never has to re-derive the polarity or the rules.
+    """
+    warning, critical = display_thresholds()
+    thresholds = (warning, critical)
     return {
         "updated_at": datetime.now(timezone.utc).isoformat(),
+        "display": {
+            "warning_threshold": warning,
+            "critical_threshold": critical,
+        },
         "statuses": [
             {
                 "key": status.key,
@@ -1845,6 +1914,8 @@ def _status_json(statuses: list[ProviderStatus]) -> dict:
                         "label": metric.label,
                         "value": metric.value,
                         "pct": metric.pct,
+                        "state": metric_state(metric.pct, metric.is_remaining, thresholds),
+                        "remaining": remaining_percent(metric.pct, metric.is_remaining),
                         "reset": metric.reset,
                         "is_remaining": metric.is_remaining,
                         "muted": metric.muted,
@@ -1869,7 +1940,7 @@ def main() -> int:
     parser.add_argument(
         "--only",
         metavar="LIST",
-        help="Comma-separated providers (overrides config). Known: claude,codex,copilot,zai,gemini,zen,go,openrouter,deepseek,moonshot,colab",
+        help=f"Comma-separated providers (overrides config). Known: {','.join(PROVIDER_META)}",
     )
     parser.add_argument(
         "--view",
@@ -1926,6 +1997,9 @@ def main() -> int:
     if provider_browsers is None:
         parser.error("--provider-browser expects KEY=NAME with a known provider key")
     with _config_scope():  # one parse of config.toml for selection and show_user
+        # Resolve the shared thresholds from the same snapshot, so tables and
+        # JSON never render against a different read than provider selection.
+        display_thresholds()
         keys = _resolve_keys(args, all_providers)
         if keys is None:
             return 2
@@ -1956,6 +2030,9 @@ def main() -> int:
     try:
         with Live(console=console, refresh_per_second=4, screen=True) as live:
             while True:
+                # The settings page can retune the shared [display] thresholds
+                # between frames; re-read them so a long --watch follows.
+                reset_display_thresholds()
                 statuses = fetch_all(providers, browsers, provider_browsers)
                 live.update(render_tables(statuses, show_user=show_user))
                 time.sleep(interval)

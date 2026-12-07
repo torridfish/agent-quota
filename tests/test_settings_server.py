@@ -21,6 +21,7 @@ import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
+from xml.etree import ElementTree
 
 REPO = Path(__file__).resolve().parent.parent
 SERVER_PATH = REPO / "gnome-shell-extension" / "settings_server.py"
@@ -184,6 +185,11 @@ class LayoutValidationTests(unittest.TestCase):
 
 
 class TomlValueTests(unittest.TestCase):
+    def test_the_helpers_come_from_toml_edit(self) -> None:
+        # One TOML editor module: the server imports the renderer, never a copy.
+        self.assertIs(server.toml_value, toml_edit.toml_value)
+        self.assertIs(server.toml_string, toml_edit.toml_string)
+
     def test_scalars(self) -> None:
         self.assertEqual(server.toml_value(True), "true")
         self.assertEqual(server.toml_value(False), "false")
@@ -936,9 +942,26 @@ class ApplyCliConfigTests(unittest.TestCase):
             self.assertEqual(app.backend.values["providers"], ["codex"])
             self.assertEqual(app.backend.values["provider-order"], ["codex", "claude"])
 
-    def test_unknown_provider_ids_in_file_are_rejected_and_left_alone(self) -> None:
+    def test_removed_provider_references_in_file_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(
+                'enabled = ["claude", "removed-provider"]\n[gnome]\n'
+                'providers = ["removed-provider", "codex"]\n'
+                'provider-order = ["codex", "removed-provider", "claude"]\n'
+                'hidden-metrics = ["removed-provider:Balance", "codex:5h"]\n'
+                'show-reset-when-full-removed-provider = true\n'
+            )
+            app = self.app(path)
+            app._apply_cli_config()
+            self.assertEqual(app.backend.values["providers"], ["codex"])
+            self.assertEqual(app.backend.values["provider-order"], ["codex", "claude"])
+            self.assertEqual(app.backend.values["hidden-metrics"], ["codex:5h"])
+            self.assertNotIn("show-reset-when-full-removed-provider", path.read_text())
+
+    def test_invalid_provider_lists_in_file_are_rejected_and_left_alone(self) -> None:
         for key in ("providers", "provider-order"):
-            for bad in ('["bogus"]', '["claude", "../x"]', '["codex:ws-1"]', '[""]', '"claude"', "[1]"):
+            for bad in ('"claude"', "[1]"):
                 with self.subTest(key=key, bad=bad), tempfile.TemporaryDirectory() as temporary:
                     path = Path(temporary) / "config.toml"
                     path.write_text(f'enabled = ["claude"]\n[gnome]\n{key} = {bad}\n')
@@ -1550,7 +1573,9 @@ class PersistOwnedKeysTests(unittest.TestCase):
             self.assertNotIn("someone@example.com", text)
             self.assertIn("# mine", text)
             gnome = tomllib.loads(text)["gnome"]
-            self.assertEqual(gnome["warning-threshold"], 25)
+            # warning-threshold retired from the schema: the stale [gnome]
+            # copy is dropped together with the leaked owned keys.
+            self.assertNotIn("warning-threshold", gnome)
             self.assertNotIn("codex-workspace-options", gnome)
 
     def test_persist_without_changes_does_not_rewrite_the_file(self) -> None:
@@ -1660,6 +1685,80 @@ class FakeGio:
 
 class FakeGLib:
     Variant = FakeVariant
+
+
+class CardTitleSettingsTests(unittest.TestCase):
+    key = "show-card-title"
+
+    def setUp(self) -> None:
+        extension = SERVER_PATH.parent
+        schema_dir = extension / "schemas"
+        schema_file = schema_dir / f"{server.SCHEMA_ID}.gschema.xml"
+        xml = ElementTree.parse(schema_file)
+        defaults = {}
+        schema_keys = {}
+        for key in (self.key, "show-org-name", "show-user-info"):
+            element = xml.find(f"schema/key[@name='{key}']")
+            self.assertIsNotNone(element)
+            defaults[key] = json.loads(element.findtext("default"))
+            schema_keys[key] = FakeSchemaKey(element.attrib["type"], None, None)
+        self.assertIs(defaults[self.key], True)
+        self.assertEqual(schema_keys[self.key].type_string, "b")
+        self.defaults = defaults
+
+        self.gio = mock.Mock()
+        schema = self.gio.SettingsSchemaSource.new_from_directory.return_value.lookup.return_value
+        schema.list_keys.return_value = list(schema_keys)
+        schema.get_key.side_effect = schema_keys.__getitem__
+        self.enterContext(mock.patch.multiple(server, Gio=self.gio, GLib=FakeGLib))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = directory / "config.toml"
+        self.args = server.parse_args([
+            "--schema-dir", str(schema_dir), "--web-dir", str(extension / "web-settings"),
+            "--icons-dir", str(extension / "icons"), "--cache-dir", str(directory),
+            "--config-dir", str(directory),
+        ])
+
+    def start_app(self) -> "server.App":
+        stored = self.defaults.copy()
+        self.gio.Settings.new_full.side_effect = lambda *_: FakeGSettings(stored=stored)
+        return server.App(self.args)
+
+    def test_default_is_mirrored_and_saved_choice_is_restored_at_startup(self) -> None:
+        self.config.write_text('enabled = ["claude"]\n')
+        app = self.start_app()
+        self.assertEqual(app.state()["keys"][self.key], "b")
+        self.assertIs(app.state()["settings"][self.key], True)
+        self.assertIs(server.read_gnome_section(self.config)[self.key], True)
+        self.assertIs(app.set_setting(self.key, False), False)
+        self.assertIs(server.read_gnome_section(self.config)[self.key], False)
+        restarted = self.start_app()
+        self.assertIs(restarted.state()["settings"][self.key], False)
+        self.assertIs(restarted.set_setting(self.key, True), True)
+        self.assertIs(server.read_gnome_section(self.config)[self.key], True)
+
+    def test_batch_updates_title_and_organization_without_touching_user_info(self) -> None:
+        self.config.write_text('[gnome]\nshow-user-info = false\n')
+        app = self.start_app()
+        changes = {self.key: False, "show-org-name": False}
+        self.assertEqual(app.set_settings_batch({"settings": changes}), changes)
+        expected = {**changes, "show-user-info": False}
+        self.assertEqual(server.read_gnome_section(self.config), expected)
+        # state() merges the shared [display] thresholds into settings.
+        self.assertEqual(
+            self.start_app().state()["settings"],
+            {**expected, "warning-threshold": 30, "critical-threshold": 10},
+        )
+
+    def test_non_booleans_do_not_change_state_or_config(self) -> None:
+        self.config.write_text(f"[gnome]\n{self.key} = false\n")
+        app = self.start_app()
+        before = self.config.read_bytes()
+        for value in (0, "true", None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "expects a boolean"):
+                app.set_setting(self.key, value)
+        self.assertIs(app.state()["settings"][self.key], False)
+        self.assertEqual(self.config.read_bytes(), before)
 
 
 class SettingsBackendSetTests(unittest.TestCase):
@@ -2233,20 +2332,40 @@ class ConfigErrorReportingTests(unittest.TestCase):
             self.assertIsNone(app.state()["configError"])
             self.assertFalse(path.exists())
 
-    def test_state_parses_config_once_for_both_fields(self) -> None:
+    def test_state_ignores_removed_providers_in_saved_lists(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["removed-provider", "claude"]\n')
+            app = self.app(path)
+            app.backend.values.update({
+                "providers": ["removed-provider", "claude"],
+                "provider-order": ["removed-provider"],
+                "hidden-metrics": ["removed-provider:Balance", "claude:7d"],
+                "metric-options": ["removed-provider:Balance", "claude:7d"],
+            })
+            state = app.state()
+            self.assertEqual(state["cliEnabled"], ["claude"])
+            self.assertEqual(state["settings"]["providers"], ["claude"])
+            self.assertEqual(state["settings"]["provider-order"], [])
+            self.assertEqual(state["settings"]["hidden-metrics"], ["claude:7d"])
+            self.assertEqual(state["metricOptions"], {"claude": ["7d"]})
+
+    def test_state_reads_the_file_once_per_table(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "config.toml"
             path.write_text('enabled = ["claude", 3]\n')
             app = self.app(path)
             with mock.patch.object(server.tomllib, "load", wraps=server.tomllib.load) as load:
                 state = app.state()
-            self.assertEqual(load.call_count, 1)
+            # Two parses: one feeds cliEnabled and configError, one reads the
+            # shared [display] thresholds. No third read for either field.
+            self.assertEqual(load.call_count, 2)
             self.assertEqual(state["cliEnabled"], ["claude"])
             self.assertIsNone(state["configError"])
             path.write_text("[gnome\n")
             with mock.patch.object(server.tomllib, "load", wraps=server.tomllib.load) as load:
                 state = app.state()
-            self.assertEqual(load.call_count, 1)
+            self.assertEqual(load.call_count, 2)
             self.assertIsNone(state["cliEnabled"])
             self.assertIn("could not be parsed", state["configError"])
 
@@ -2678,7 +2797,7 @@ class MalformedRequestTargetTests(unittest.TestCase):
 
 
 class SharedModuleRouteTests(unittest.TestCase):
-    ROUTES = ("/layout-model.js", "/meter-layout.js", "/workspace-selection.js")
+    ROUTES = ("/layout-model.js", "/meter-layout.js", "/provider-header.js", "/workspace-selection.js")
 
     def serve(self, extension_dir: Path):
         import http.client
@@ -2879,8 +2998,8 @@ class LogRedactionTests(unittest.TestCase):
 
 
 class ServerVersionTests(unittest.TestCase):
-    def test_version_is_two_and_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 2)
+    def test_version_matches_what_prefs_js_parses(self) -> None:
+        self.assertEqual(server.SERVER_VERSION, 5)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)
@@ -3050,3 +3169,428 @@ class RetiredKeysTests(unittest.TestCase):
                 app._apply_cli_config()
             self.assertEqual(tomllib.loads(path.read_text())["gnome"]["popup-width"], 500)
             self.assertNotIn("retired", stderr.getvalue())
+
+
+class TopbarMetricOptionsTests(unittest.TestCase):
+    """The popup publishes friendly labels; the server only parses and dedupes."""
+
+    def test_labels_are_parsed_and_deduped(self) -> None:
+        options = server.topbar_metric_options([
+            json.dumps({"key": "claude:Team:5h", "label": "Team · you@example.com · 5h"}),
+            json.dumps({"key": "claude:Team:5h", "label": "duplicate"}),
+            json.dumps({"key": "claude:Team:7d", "label": 42}),
+            json.dumps({"label": "no key"}),
+            "not-json",
+        ])
+        self.assertEqual(options, [
+            {"key": "claude:Team:5h", "label": "Team · you@example.com · 5h"},
+            {"key": "claude:Team:7d", "label": "claude:Team:7d"},
+        ])
+
+    def test_empty_list(self) -> None:
+        self.assertEqual(server.topbar_metric_options([]), [])
+
+
+class DisplayThresholdTests(unittest.TestCase):
+    """The shared thresholds live in [display]; dconf has no copy of them."""
+
+    def read(self, text: str) -> dict[str, int]:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(text)
+            return server.display_thresholds(path)
+
+    def test_defaults_when_the_table_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            missing = Path(temporary) / "config.toml"
+            self.assertEqual(server.display_thresholds(missing), server.DISPLAY_DEFAULTS)
+
+    def test_defaults_when_the_table_is_absent(self) -> None:
+        self.assertEqual(self.read('enabled = ["claude"]\n'), server.DISPLAY_DEFAULTS)
+
+    def test_reads_dashed_and_underscore_spellings(self) -> None:
+        self.assertEqual(
+            self.read('[display]\nwarning-threshold = 45\ncritical-threshold = 20\n'),
+            {"warning-threshold": 45, "critical-threshold": 20},
+        )
+        self.assertEqual(
+            self.read('[display]\nwarning_threshold = 45\n'),
+            {"warning-threshold": 45, "critical-threshold": 10},
+        )
+
+    def test_non_integers_fall_back_to_defaults(self) -> None:
+        for raw in ('"25"', "25.9", "inf", "nan", "true", "[25]"):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    self.read(f"[display]\nwarning-threshold = {raw}\n"),
+                    server.DISPLAY_DEFAULTS,
+                )
+
+    def test_values_are_clamped(self) -> None:
+        self.assertEqual(
+            self.read('[display]\nwarning-threshold = 500\ncritical-threshold = -4\n'),
+            {"warning-threshold": 99, "critical-threshold": 0},
+        )
+
+    def test_an_inverted_pair_is_normalized(self) -> None:
+        # The CLI normalizes what it reads; the server must not report a pair
+        # that differs from what the CLI will actually use.
+        self.assertEqual(
+            self.read('[display]\nwarning-threshold = 5\ncritical-threshold = 20\n'),
+            {"warning-threshold": 20, "critical-threshold": 5},
+        )
+
+    def test_an_equal_pair_is_normalized(self) -> None:
+        self.assertEqual(
+            self.read('[display]\nwarning-threshold = 10\ncritical-threshold = 10\n'),
+            {"warning-threshold": 10, "critical-threshold": 9},
+        )
+
+    def test_an_unreadable_file_falls_back_to_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_bytes(b"\xff\xfe not utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(server.display_thresholds(path), server.DISPLAY_DEFAULTS)
+
+    def test_check_rejects_floats_bools_and_unknown_keys(self) -> None:
+        for key, value in (
+            ("warning-threshold", 25.9),
+            ("warning-threshold", True),
+            ("warning-threshold", "25"),
+            ("critical-threshold", None),
+            ("no-such-key", 25),
+        ):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(ValueError):
+                    server.check_display_threshold(key, value)
+
+    def test_write_creates_a_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            self.assertEqual(server.write_display_threshold(path, "warning-threshold", 45), 45)
+            parsed = tomllib.loads(path.read_text())
+            self.assertEqual(parsed["display"], {"warning-threshold": 45, "critical-threshold": 10})
+
+    def test_write_creates_a_missing_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "nested" / "config.toml"
+            self.assertEqual(server.write_display_threshold(path, "warning-threshold", 45), 45)
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"]["warning-threshold"], 45
+            )
+
+    def test_write_updates_one_key_and_keeps_the_other(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n\n[display]\nwarning-threshold = 30\ncritical-threshold = 10\n')
+            server.write_display_threshold(path, "critical-threshold", 4)
+            parsed = tomllib.loads(path.read_text())
+            self.assertEqual(parsed["display"], {"warning-threshold": 30, "critical-threshold": 4})
+            self.assertEqual(parsed["enabled"], ["claude"])
+
+    def test_write_preserves_other_tables_and_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(
+                "# top\n"
+                'enabled = ["claude"]\n'
+                "\n[gnome]\n"
+                "layout-gap = 6 # keep\n"
+                "\n[display]\n"
+                "warning-threshold = 30\n"
+                "# trailing\n"
+            )
+            server.write_display_threshold(path, "warning-threshold", 20)
+            text = path.read_text()
+            parsed = tomllib.loads(text)
+            self.assertEqual(parsed["gnome"], {"layout-gap": 6})
+            self.assertEqual(parsed["display"], {"warning-threshold": 20, "critical-threshold": 10})
+            self.assertIn("# top\n", text)
+            self.assertIn("layout-gap = 6 # keep\n", text)
+            # A comment inside the owned [display] table is replaced with it.
+            self.assertNotIn("# trailing\n", text)
+
+    def test_write_clamps(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            # The saved pair starts at 30/10; clamping critical to 98 pushes
+            # warning just above it, like the page's sliders do.
+            self.assertEqual(server.write_display_threshold(path, "critical-threshold", 999), 98)
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 99, "critical-threshold": 98},
+            )
+
+    def test_write_pushes_the_sibling_to_keep_red_below_amber(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("[display]\nwarning-threshold = 30\ncritical-threshold = 10\n")
+            self.assertEqual(server.write_display_threshold(path, "critical-threshold", 35), 35)
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 36, "critical-threshold": 35},
+            )
+            # Dragging back restores, because the push always starts from the
+            # file's current pair.
+            server.write_display_threshold(path, "critical-threshold", 10)
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 36, "critical-threshold": 10},
+            )
+
+    def test_write_pushes_critical_when_warning_drops_below_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("[display]\nwarning-threshold = 30\ncritical-threshold = 10\n")
+            server.write_display_threshold(path, "warning-threshold", 5)
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 5, "critical-threshold": 4},
+            )
+
+    def test_write_refuses_an_ambiguous_file(self) -> None:
+        for text in ('display = {a = 1}\n', "[[display]]\na = 1\n", "[display]\na = 1\n[display]\nb = 2\n"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "config.toml"
+                path.write_text(text)
+                with self.assertRaises(server.DisplayConfigError) as caught:
+                    server.write_display_threshold(path, "warning-threshold", 20)
+                self.assertFalse(caught.exception.mirror_failed)
+                # Nothing was written: the file is exactly as it was.
+                self.assertEqual(path.read_text(), text)
+
+    def test_write_reports_an_unparseable_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("enabled = [\n")
+            with self.assertRaises(server.DisplayConfigError):
+                server.write_display_threshold(path, "warning-threshold", 20)
+            self.assertEqual(path.read_text(), "enabled = [\n")
+
+
+class DisplayRoutingTests(unittest.TestCase):
+    """set_setting and the batch endpoint route the thresholds to [display]."""
+
+    def app(self, path: Path) -> "server.App":
+        app = object.__new__(server.App)
+        app.backend = FakeBackend()
+        app.cli_config_path = path
+        app.provider_ids = {"claude", "codex"}
+        app.providers = []
+        app.browsers = [""]
+        app.secrets = mock.Mock()
+        app.secrets.configured.return_value = False
+        return app
+
+    def test_single_key_write_bypasses_dconf(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n')
+            app = self.app(path)
+            with mock.patch.object(server, "write_gnome_section") as mirror:
+                result = app.set_setting("warning-threshold", 45)
+            self.assertEqual(result, 45)
+            self.assertEqual(app.backend.writes, [])
+            mirror.assert_not_called()
+            parsed = tomllib.loads(path.read_text())
+            self.assertEqual(parsed["display"]["warning-threshold"], 45)
+            self.assertNotIn("gnome", parsed)
+
+    def test_batch_mixes_dconf_keys_and_display_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n')
+            app = self.app(path)
+            result = app.set_settings_batch({"settings": {
+                "layout-gap": 8,
+                "warning-threshold": 40,
+                "critical-threshold": 8,
+            }})
+            self.assertEqual(result, {
+                "layout-gap": 8,
+                "warning-threshold": 40,
+                "critical-threshold": 8,
+            })
+            self.assertEqual(app.backend.applies, 1)
+            self.assertEqual(app.backend.writes, ["layout-gap"])
+            parsed = tomllib.loads(path.read_text())
+            self.assertEqual(parsed["display"], {"warning-threshold": 40, "critical-threshold": 8})
+
+    def test_batch_rejects_an_invalid_display_value_before_anything_is_written(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n')
+            app = self.app(path)
+            before = dict(app.backend.values)
+            with mock.patch.object(server, "write_gnome_section") as mirror:
+                with self.assertRaises(ValueError):
+                    app.set_settings_batch({"settings": {"layout-gap": 8, "warning-threshold": 2.5}})
+            self.assertEqual(app.backend.writes, [])
+            self.assertEqual(app.backend.values, before)
+            mirror.assert_not_called()
+            self.assertEqual(path.read_text(), 'enabled = ["claude"]\n')
+
+    def test_state_reports_the_thresholds_and_topbar_options(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('[display]\nwarning-threshold = 55\n')
+            app = self.app(path)
+            app.backend.values["topbar-metric-options"] = [
+                json.dumps({"key": "claude:Team:5h", "label": "Team · 5h"})
+            ]
+            state = app.state()
+            self.assertEqual(state["settings"]["warning-threshold"], 55)
+            self.assertEqual(state["settings"]["critical-threshold"], 10)
+            # Thresholds are not schema keys: they must not look like dconf keys.
+            self.assertNotIn("warning-threshold", state["keys"])
+            self.assertEqual(
+                state["topbarMetricOptions"],
+                [{"key": "claude:Team:5h", "label": "Team · 5h"}],
+            )
+
+    def test_stale_gnome_threshold_copies_are_retired(self) -> None:
+        # The schema no longer defines the threshold keys, so a [gnome] copy is
+        # dropped on the next write (with no unknown-key warning) and never
+        # pushed into dconf.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(
+                'enabled = ["claude"]\n\n[gnome]\n'
+                "layout-gap = 6\n"
+                "warning-threshold = 25\n"
+                "critical-threshold = 5\n"
+            )
+            app = self.app(path)
+            with mock.patch.object(server.sys, "stderr", io.StringIO()) as stderr:
+                app._apply_cli_config()
+            gnome = tomllib.loads(path.read_text())["gnome"]
+            self.assertNotIn("warning-threshold", gnome)
+            self.assertNotIn("critical-threshold", gnome)
+            self.assertEqual(gnome["layout-gap"], 6)
+            self.assertNotIn("unknown setting", stderr.getvalue())
+            self.assertIn("retired", stderr.getvalue())
+
+    def test_retired_keys_list_covers_the_thresholds(self) -> None:
+        self.assertIn("warning-threshold", server.RETIRED_KEYS)
+        self.assertIn("critical-threshold", server.RETIRED_KEYS)
+        # And the schema really lacks them.
+        schema = (REPO / "gnome-shell-extension" / "schemas"
+                  / "org.gnome.shell.extensions.agent-quota.gschema.xml").read_text()
+        self.assertNotIn('name="warning-threshold"', schema)
+        self.assertNotIn('name="critical-threshold"', schema)
+        for key in ("topbar-icon-mode", "topbar-metrics", "topbar-metric-options"):
+            self.assertIn(f'name="{key}"', schema)
+
+
+class TopbarMetricsFilterTests(unittest.TestCase):
+    """Saved top bar pins follow the provider registry, like hidden-metrics."""
+
+    def app(self, path: Path) -> "server.App":
+        app = object.__new__(server.App)
+        app.backend = FakeBackend()
+        app.cli_config_path = path
+        app.provider_ids = {"claude", "codex"}
+        app.providers = []
+        app.browsers = [""]
+        app.secrets = mock.Mock()
+        app.secrets.configured.return_value = False
+        return app
+
+    def test_pins_of_removed_providers_are_pruned_failing_ones_survive(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text(
+                "[gnome]\n"
+                "topbar-metrics = ["
+                '"claude:Team:5h", "moonshot:Credits", "codex:ws_1:5h"\n]\n'
+            )
+            app = self.app(path)
+            # The fake backend models the live schema, which now has the key.
+            app.backend.keys = app.backend.keys | {"topbar-metrics"}
+            app.backend.values["topbar-metrics"] = []
+            with mock.patch.object(server.sys, "stderr", io.StringIO()):
+                app._apply_cli_config()
+            # moonshot left the registry: its pin is noise. codex is known:
+            # a failing fetch keeps its pin.
+            self.assertEqual(
+                app.backend.values["topbar-metrics"],
+                ["claude:Team:5h", "codex:ws_1:5h"],
+            )
+
+
+class BatchedDisplayWriteTests(unittest.TestCase):
+    """A threshold batch is one atomic write with the persisted values back."""
+
+    def app(self, path: Path) -> "server.App":
+        app = object.__new__(server.App)
+        app.backend = FakeBackend()
+        app.cli_config_path = path
+        app.provider_ids = {"claude", "codex"}
+        app.providers = []
+        app.browsers = [""]
+        app.secrets = mock.Mock()
+        app.secrets.configured.return_value = False
+        return app
+
+    def test_pure_threshold_batch_skips_dconf_and_gnome_mirror(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n\n[display]\nwarning-threshold = 30\n')
+            app = self.app(path)
+            with mock.patch.object(server, "write_gnome_section") as mirror:
+                result = app.set_settings_batch({"settings": {"warning-threshold": 40}})
+            self.assertEqual(result, {"warning-threshold": 40})
+            # No dconf batch (an empty one would needlessly wake the extension)
+            # and no [gnome] write (the mirror owns no threshold).
+            self.assertEqual((app.backend.applies, app.backend.writes), (0, []))
+            mirror.assert_not_called()
+            parsed = tomllib.loads(path.read_text())
+            self.assertEqual(parsed["display"], {"warning-threshold": 40, "critical-threshold": 10})
+            self.assertNotIn("gnome", parsed)
+
+    def test_both_keys_are_one_atomic_table_write(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n')
+            app = self.app(path)
+            with mock.patch.object(
+                server, "replace_tables", wraps=server.replace_tables
+            ) as replace:
+                result = app.set_settings_batch({"settings": {
+                    "warning-threshold": 20, "critical-threshold": 5,
+                }})
+            # One [display] write for the whole batch: one lock, one rename.
+            self.assertEqual(replace.call_count, 1)
+            self.assertEqual(result, {"warning-threshold": 20, "critical-threshold": 5})
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 20, "critical-threshold": 5},
+            )
+
+    def test_returned_values_are_the_persisted_ones(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text("[display]\nwarning-threshold = 30\ncritical-threshold = 10\n")
+            app = self.app(path)
+            # Clamped: 999 persists as 99; the sibling (10) is already below,
+            # so it stays.
+            result = app.set_settings_batch({"settings": {"warning-threshold": 999}})
+            self.assertEqual(result, {"warning-threshold": 99})
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 99, "critical-threshold": 10},
+            )
+
+    def test_an_inverted_pair_written_as_one_batch_is_swapped_not_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            app = self.app(path)
+            result = app.set_settings_batch({"settings": {
+                "warning-threshold": 5, "critical-threshold": 20,
+            }})
+            self.assertEqual(result, {"warning-threshold": 20, "critical-threshold": 5})
+            self.assertEqual(
+                tomllib.loads(path.read_text())["display"],
+                {"warning-threshold": 20, "critical-threshold": 5},
+            )

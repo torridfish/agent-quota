@@ -18,7 +18,7 @@ import {
     shouldShowReset,
     shouldShowResetGlobal,
 } from './reset-display.js';
-import {providerFailureMessage, providerPlan, providerUser} from './provider-header.js';
+import {providerFailureMessage, providerHeaderLabels, providerTitleOverflows} from './provider-header.js';
 import {
     assignLayoutIds,
     expandFailedWorkspaceStatuses,
@@ -44,8 +44,10 @@ import {
     parseWorkspaceOptions,
     normalizeGaugePercentMode,
     orderProviderStatuses,
+    stateFromRemaining,
     textMetricCellHeight,
-    thresholdState,
+    topbarIconState,
+    topbarMetricKey,
     widgetCellHeight,
 } from './meter-layout.js';
 
@@ -53,8 +55,8 @@ const DEFAULT_REFRESH_SECONDS = 60;
 const SUBPROCESS_TIMEOUT_SECONDS = 35;
 const MAX_STDERR_LOG_CHARS = 4000;
 const COMMAND = 'agent-quota';
-const UI_REVISION = 'provider-widget-v37';
-const PROVIDER_KEYS = ['claude', 'codex', 'copilot', 'zai', 'gemini', 'go', 'zen', 'openrouter', 'deepseek', 'moonshot', 'colab'];
+const UI_REVISION = 'provider-widget-v38';
+const PROVIDER_KEYS = ['claude', 'codex', 'copilot', 'zai', 'gemini', 'go', 'zen', 'openrouter', 'deepseek', 'moonshot'];
 const PROVIDER_NAMES = {
     claude: 'Claude',
     codex: 'Codex',
@@ -66,7 +68,6 @@ const PROVIDER_NAMES = {
     openrouter: 'OpenRouter',
     deepseek: 'DeepSeek',
     moonshot: 'Kimi',
-    colab: 'Colab',
 };
 // Providers whose cookie-auth backend still honours --browser.  OpenCode Go
 // migrated to the official API (opencode auth login) and ignores it.
@@ -120,7 +121,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         };
         this._migratingLayout = false;
         this._settingsSignal = this._settings.connect('changed', (_settings, key) => {
-            if (key === 'codex-workspace-options' || key === 'metric-options')
+            if (key === 'codex-workspace-options' || key === 'metric-options' || key === 'topbar-metric-options')
                 return;
             // Our own layout-id migration write: the render that triggered it
             // reads the migrated value itself, a nested render would duplicate
@@ -137,6 +138,9 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             }
             this._renderCurrent();
         });
+        // The title fit depends on the current Shell font and theme scale.
+        this._themeContext = St.ThemeContext.get_for_stage(global.stage);
+        this._themeSignal = this._themeContext.connect_after('changed', () => this._renderCurrent());
 
         this.menu.connect('open-state-changed', (_menu, open) => {
             if (open)
@@ -180,13 +184,14 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         this._refreshPending = false;
         const overrideProviders = this._settings.get_boolean('override-providers') || !this._settings.get_boolean('use-cli-config');
         if (overrideProviders) {
-            const providers = this._settings.get_strv('providers');
+            const providers = this._settings.get_strv('providers')
+                .filter(provider => PROVIDER_KEYS.includes(provider));
             Promise.allSettled(providers.map(provider => this._runAgentQuota(provider)))
                 .then(settled => {
                     if (this._destroyed)
                         return;
                     if (settled.length && settled.every(item => item.status === 'rejected')) {
-                        this._setIconState('ok');
+                        this._setIconState('neutral');
                         this._replaceMenu('Cannot run agent-quota', settled[0].reason?.message ?? String(settled[0].reason));
                         this._finishRefresh();
                         return;
@@ -207,7 +212,12 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                         .filter(item => item.status === 'fulfilled' && item.value.stderr)
                         .map(item => item.value.stderr)
                         .join('\n');
-                    this._render({statuses}, stderr);
+                    // Every subprocess reads the same config.toml, so the first
+                    // payload that carries thresholds describes all of them.
+                    const display = settled
+                        .map(item => item.status === 'fulfilled' ? item.value.payload.display : null)
+                        .find(candidate => candidate) ?? null;
+                    this._render({statuses, display}, stderr);
                     this._finishRefresh();
                 });
             return;
@@ -223,7 +233,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             .catch(error => {
                 if (this._destroyed)
                     return;
-                this._setIconState('ok');
+                this._setIconState('neutral');
                 this._replaceMenu('Cannot run agent-quota', error.message);
                 this._finishRefresh();
             });
@@ -318,7 +328,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     }
 
     _renderPayload(payload) {
-        let statuses = payload.statuses ?? [];
+        let statuses = (payload.statuses ?? []).filter(status => PROVIDER_KEYS.includes(status.key));
         // Remember first: the layout-id migration below reads the remembered
         // workspace list, so the first success after install must have
         // stored it by then.
@@ -344,43 +354,38 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             this._settings.get_strv('codex-workspaces'),
         );
         this._rememberMetricOptions(statuses);
-        statuses = filterVisibleMetrics(
+        this._rememberTopbarMetricOptions(statuses);
+        const visible = filterVisibleMetrics(
             statuses,
             this._settings.get_strv('hidden-metrics'),
         );
-        const failed = statuses.filter(status => status.state !== 'ok');
-        // Muted and insufficient (zero-balance) gauges render grey, so they
-        // must not count as healthy percentages in the tray icon or average.
-        // With nothing left to average, `average` stays null and the icon
-        // falls back to the neutral 'ok' state.
-        const metrics = statuses.flatMap(status => status.metrics ?? [])
-            .filter(metric => metric.pct !== null && metric.pct !== undefined &&
-                !metric.muted && !metric.insufficient);
-        const average = metrics.length
-            ? Math.round(metrics.reduce((sum, metric) => sum + metric.pct, 0) / metrics.length)
-            : null;
+        const failed = visible.filter(status => status.state !== 'ok');
 
-        // A red gauge means quota is exhausted.  Keep that meaning even when
-        // a provider request failed, and add a small badge for the failure.
-        this._setIconState(this._meterState(average));
+        // The icon colour follows the same severity rules as the popup. A
+        // pinned gauge keeps driving the icon even when the popup hides it
+        // (the pin list is the icon's own scope); an empty list follows the
+        // gauges the popup actually shows.  A red icon means quota is
+        // exhausted.  Keep that meaning even when a provider request failed,
+        // and add a small badge for the failure.
+        const iconScope = this._settings.get_strv('topbar-metrics').length ? statuses : visible;
+        this._setIconState(this._iconState(iconScope));
         this._setErrorBadge(failed.length > 0);
 
         this._hideErrorTooltip();
         this.menu.removeAll();
-        if (!statuses.length) {
+        if (!visible.length) {
             this.menu.addMenuItem(new PopupMenu.PopupMenuItem('No providers enabled'));
             this._appendSettingsAction();
             return;
         }
 
-        const showUserInfo = this._settings.get_boolean('show-user-info');
-        const showOrgName = this._settings.get_boolean('show-org-name');
         // Failed providers keep their card shape with grey placeholder
         // gauges, so one broken fetch never reflows the whole popup.
         try {
-            this._renderWidgetPopup(statuses, {
-                showUserInfo,
-                showOrgName,
+            this._renderWidgetPopup(visible, {
+                showCardTitle: this._settings.get_boolean('show-card-title'),
+                showUserInfo: this._settings.get_boolean('show-user-info'),
+                showOrgName: this._settings.get_boolean('show-org-name'),
                 spacing: this._settings.get_int('circle-metric-spacing'),
                 circleRadius: this._settings.get_int('circle-radius'),
                 gaugePercentMode: normalizeGaugePercentMode(this._settings.get_string('gauge-percent')),
@@ -394,29 +399,52 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         }
     }
 
-    _providerHeader(status, showUserInfo, showOrgName) {
-        const titleRow = new St.BoxLayout({x_expand: true});
-        const providerIcon = this._providerIcon(status.key);
+    _addProviderHeader(container, provider, status, options) {
+        const {title, user} = providerHeaderLabels(status, options);
+        const {x, y, width, height} = provider.header;
+        const titleRow = new St.BoxLayout({
+            x, y, height,
+            x_expand: true,
+            style_class: title || user ? 'agent-quota-header-with-label' : '',
+        });
+        container.add_child(titleRow);
+        const providerIcon = this._providerIcon(status.key, status.name || PROVIDER_NAMES[status.key]);
         if (providerIcon)
             titleRow.add_child(providerIcon);
-        // The icon already identifies the provider, so the plan takes the
-        // provider name's bold slot and the name is no longer shown.
-        const providerLabel = new St.Label({
-            text: providerPlan(status, showOrgName),
-            style_class: status.state === 'ok' ? 'agent-quota-provider' : 'agent-quota-error',
-            x_expand: true,
-            y_expand: true,
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        providerLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
-        providerLabel.clutter_text.single_line_mode = true;
-        titleRow.add_child(providerLabel);
-        // Presentation only: the user stays on the right and is dropped
-        // entirely when the switch is off.
-        const userText = providerUser(status, showUserInfo);
-        if (userText) {
+        const singleColumnTitle = provider.w === 1 && Boolean(title);
+        let hideTitle = false;
+        if (title) {
+            const providerLabel = new St.Label({
+                text: title,
+                style_class: status.state === 'ok' ? 'agent-quota-provider' : 'agent-quota-error',
+                x_expand: true,
+                y_expand: true,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            providerLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+            providerLabel.clutter_text.single_line_mode = true;
+            titleRow.add_child(providerLabel);
+            if (singleColumnTitle) {
+                // Resolve the style even if the popup is still closed. Measure
+                // before setting a fixed width or adding the account label.
+                titleRow.ensure_style();
+                providerIcon?.ensure_style();
+                providerLabel.ensure_style();
+                const [, naturalWidth] = titleRow.get_preferred_width(-1);
+                hideTitle = providerTitleOverflows(provider.w, naturalWidth, width);
+                if (hideTitle) {
+                    providerLabel.destroy();
+                    titleRow.remove_style_class_name('agent-quota-header-with-label');
+                } else {
+                    // The account label can give up space before the title does.
+                    const [, titleWidth] = providerLabel.get_preferred_width(-1);
+                    providerLabel.min_width = titleWidth;
+                }
+            }
+        }
+        if (user && !hideTitle) {
             const sourceLabel = new St.Label({
-                text: userText,
+                text: user,
                 style_class: 'agent-quota-source',
                 y_expand: true,
                 y_align: Clutter.ActorAlign.CENTER,
@@ -424,11 +452,15 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             sourceLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
             sourceLabel.clutter_text.single_line_mode = true;
             titleRow.add_child(sourceLabel);
+            if (singleColumnTitle) {
+                sourceLabel.ensure_style();
+                const [minimumWidth] = titleRow.get_preferred_width(-1);
+                if (minimumWidth > width)
+                    sourceLabel.destroy();
+            }
         }
-        // Widget layout: the failure reason appears in a hover tooltip over
-        // the whole header row (name and user label alike), so the card shape
-        // never changes and the long message stays reachable even when the
-        // user label is shown.
+        titleRow.width = width;
+        // The whole header remains a tooltip target, including in icon-only mode.
         const failure = providerFailureMessage(status);
         if (failure) {
             titleRow.reactive = true;
@@ -440,7 +472,6 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                     this._hideErrorTooltip();
             });
         }
-        return titleRow;
     }
 
     _widgetCellHeight(statuses, spacing, radius) {
@@ -487,8 +518,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     }
 
     _renderWidgetPopup(shownStatuses, options) {
-        const {showUserInfo, showOrgName, spacing, circleRadius,
-            gaugePercentMode} = options;
+        const {spacing, circleRadius, gaugePercentMode} = options;
         // A failed Codex fetch has no workspace id.  Expand it into one
         // placeholder per remembered (and selected) workspace that did not
         // respond, so every card keeps its saved id, position and shape.
@@ -587,8 +617,16 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             height: grid.height,
             style_class: 'agent-quota-widget-grid',
         });
-        const statusById = new Map(statuses.map((status, index) => [layoutIds[index], status]));
+        const item = new PopupMenu.PopupBaseMenuItem({
+            reactive: false,
+            can_focus: false,
+            style_class: 'agent-quota-widget-menu-item',
+        });
+        item.style = `width: ${grid.width}px; padding: 0;`;
+        item.add_child(container);
+        this.menu.addMenuItem(item);
 
+        const statusById = new Map(statuses.map((status, index) => [layoutIds[index], status]));
         for (const provider of grid.providers) {
             const status = statusById.get(provider.id);
             if (!status)
@@ -605,12 +643,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             });
             container.add_child(card);
 
-            const header = this._providerHeader(status, showUserInfo, showOrgName);
-            header.x = provider.header.x;
-            header.y = provider.header.y;
-            header.width = provider.header.width;
-            header.height = provider.header.height;
-            container.add_child(header);
+            this._addProviderHeader(container, provider, status, options);
 
             for (const gauge of provider.gauges) {
                 const failed = status.state !== 'ok';
@@ -637,15 +670,6 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                 container.add_child(cell);
             }
         }
-
-        const item = new PopupMenu.PopupBaseMenuItem({
-            reactive: false,
-            can_focus: false,
-            style_class: 'agent-quota-widget-menu-item',
-        });
-        item.style = `width: ${grid.width}px; padding: 0;`;
-        item.add_child(container);
-        this.menu.addMenuItem(item);
     }
 
     _appendSettingsAction() {
@@ -664,6 +688,31 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         const unique = mergeMetricOptions(current, statuses, PROVIDER_KEYS);
         if (current.length !== unique.length || current.some((value, index) => value !== unique[index]))
             this._settings.set_strv('metric-options', unique);
+    }
+
+    _rememberTopbarMetricOptions(statuses) {
+        // Rebuilt every render: the popup is the only source of the friendly
+        // labels (plan · account · gauge), so the settings page never parses
+        // the provider:workspace:label keys itself.  Only gauges the icon can
+        // actually judge are offered: a text balance (no percentage) and a
+        // zero-balance gauge (insufficient, rendered grey) would be dead
+        // checkboxes that never affect the icon colour.
+        const options = [];
+        for (const status of statuses) {
+            const title = [status.plan || status.name, status.user].filter(Boolean).join(' · ');
+            for (const metric of status.metrics ?? []) {
+                if (!metric.label || metric.pct === null || metric.pct === undefined || metric.insufficient)
+                    continue;
+                options.push(JSON.stringify({
+                    key: topbarMetricKey(status, metric.label),
+                    label: title ? `${title} · ${metric.label}` : metric.label,
+                }));
+            }
+        }
+        const unique = [...new Set(options)];
+        const current = this._settings.get_strv('topbar-metric-options');
+        if (current.length !== unique.length || current.some((value, index) => value !== unique[index]))
+            this._settings.set_strv('topbar-metric-options', unique);
     }
 
     _rememberCodexWorkspaces(statuses) {
@@ -801,7 +850,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         }
     }
 
-    _providerIcon(provider) {
+    _providerIcon(provider, accessibleName) {
         const file = this._extensionDir.get_child('icons')
             .get_child(`provider-${provider}-symbolic.svg`);
         if (!file.query_exists(null))
@@ -819,6 +868,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         });
         box.add_child(new St.Icon({
             gicon: Gio.FileIcon.new(file),
+            accessible_name: accessibleName,
             icon_size: 18,
             style_class: 'agent-quota-provider-icon',
             x_align: Clutter.ActorAlign.CENTER,
@@ -883,7 +933,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // The gauge-to-label gap follows the metric spacing setting instead of
         // the fixed CSS value.
         cell.style = `spacing: ${spacing}px;`;
-        const ring = this._circleMeter(metric.pct, metric.is_remaining, metric.muted, circleRadius, metric.insufficient, gaugePercentMode, failed);
+        const ring = this._circleMeter(metric.pct, metric.is_remaining, metric.muted, circleRadius, metric.insufficient, gaugePercentMode, failed, metric.state);
         if (below)
             ring.x_align = Clutter.ActorAlign.CENTER;
         cell.add_child(ring);
@@ -936,16 +986,18 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         return cell;
     }
 
-    _circleMeter(pct, isRemaining, muted = false, circleRadius = 16, insufficient = false, gaugePercentMode = 'percent', failed = false) {
+    _circleMeter(pct, isRemaining, muted = false, circleRadius = 16, insufficient = false, gaugePercentMode = 'percent', failed = false, backendState = null) {
         // The arc and its number use the same floored value.  A failed fetch
         // renders the full arc in grey with no number: same shape, no data.
         const displayPct = failed ? 100 : flooredPercent(pct);
         // The colour follows the raw value, like the CLI bar and the tray
         // icon: 30.9% left must not turn amber at a threshold of 30 just
-        // because the number is floored to 30.
-        const state = this._meterState(failed || pct === null || pct === undefined
-            ? displayPct
-            : Math.max(0, Math.min(100, pct)));
+        // because the number is floored to 30.  The backend's own `state`
+        // wins when present, so the gauges never re-derive the polarity.
+        const state = !failed && backendState ? backendState
+            : this._meterState(failed || pct === null || pct === undefined
+                ? displayPct
+                : Math.max(0, Math.min(100, pct)), isRemaining);
         const [r, g, b, a] = failed
             ? [0x8a / 255, 0x8a / 255, 0x8a / 255, 1.0]
             : meterFillColor(state, isRemaining, muted, insufficient);
@@ -1034,23 +1086,34 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     _setIconState(state) {
         for (const name of ['ok', 'warning', 'critical', 'error'])
             this._icon.remove_style_class_name(`agent-quota-${name}`);
-        this._icon.add_style_class_name(`agent-quota-${state}`);
+        // 'neutral' (and null) keeps the Shell's default symbolic colour: an
+        // uncoloured icon must not read as the healthy green.
+        if (state && state !== 'neutral')
+            this._icon.add_style_class_name(`agent-quota-${state}`);
     }
 
-    _meterState(pct) {
+    _meterState(pct, isRemaining = true) {
         if (pct === null || pct === undefined)
             return 'ok';
-        return thresholdState(
-            pct,
-            this._settings.get_int('warning-threshold'),
-            this._settings.get_int('critical-threshold'),
-        );
+        // Fallback for backends that predate per-metric state: mirror the
+        // backend rule through the same helper, polarity flip included.
+        const remaining = isRemaining ? Number(pct) : 100 - Number(pct);
+        return stateFromRemaining(remaining, this._lastPayload?.display ?? null);
+    }
+
+    _iconState(statuses) {
+        return topbarIconState(statuses, {
+            mode: this._settings.get_string('topbar-icon-mode'),
+            pinned: this._settings.get_strv('topbar-metrics'),
+            thresholds: this._lastPayload?.display ?? null,
+        });
     }
 
     destroy() {
         this._destroyed = true;
         if (this._settingsSignal)
             this._settings.disconnect(this._settingsSignal);
+        this._themeContext.disconnect(this._themeSignal);
         if (this._refreshId)
             GLib.source_remove(this._refreshId);
         for (const timeoutId of this._timeoutIds)
