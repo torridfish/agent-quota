@@ -13,7 +13,7 @@ import {
     saveSetting,
     state,
 } from './store.js';
-import {constrainThresholdEdit, gaugeHoverText, normalizeThresholds} from '../meter-layout.js';
+import {constrainThresholdEdit, gaugeHoverText, isPercentageMetric, normalizeThresholds} from '../meter-layout.js';
 import {MAX_LAYOUT_COLUMNS, normalizeLayoutColumns} from '../layout-model.js';
 import {providerHeaderLabels, providerTitleOverflows} from '../provider-header.js';
 import {gaugeColours, previewGrid, previewHeader, previewHeaderCompact, sampleGaugeContent, unavailableGauge} from './gauge-preview.js';
@@ -252,9 +252,9 @@ function liveSampleCard() {
             for (const gauge of provider.gauges) {
                 const metric = samples.get(provider.id).get(gauge.label);
                 const content = sampleGaugeContent(metric, geometry, settings, colours);
-                const ring = content[0];
+                const ring = isPercentageMetric(metric) ? content[0] : null;
                 const hoverText = gaugeHoverText({...metric, is_remaining: true}, settings['gauge-percent']);
-                if (typeof ring?.getContext === 'function' && hoverText
+                if (ring && hoverText
                     && (!collapsed || provider === grid.providers[0])) {
                     const target = {canvas: ring, text: hoverText};
                     ring.tabIndex = 0;

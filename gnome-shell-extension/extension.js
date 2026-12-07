@@ -455,7 +455,6 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         const failure = providerFailureMessage(status);
         if (failure)
             this._trackTooltip(titleRow, failure, true);
-        return titleRow;
     }
 
     _widgetCellHeight(statuses, spacing, radius) {
