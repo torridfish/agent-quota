@@ -6,12 +6,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+from rich.console import Console
+
 from agent_quota import (
+    _WindowUsageLine,
     _adapt_gemini,
+    _apply_provider_constraints,
     _build_providers,
     _classify,
     _plan_gemini,
+    _status_json,
     _user_gemini,
+    fetch_one,
 )
 from providers import antigravity
 from providers.antigravity import (
@@ -77,14 +83,43 @@ class ParseSummaryTests(unittest.TestCase):
     def test_groups_and_buckets_are_normalized(self) -> None:
         groups = _parse_summary(SAMPLE_PAYLOAD)
 
-        self.assertEqual(len(groups), 3)
-        self.assertEqual(groups[0]["name"], "Gemini Models")
+        self.assertEqual(
+            [group["name"] for group in groups], ["Gemini Models", "Claude and GPT models"]
+        )
         buckets = groups[0]["buckets"]
         self.assertEqual(len(buckets), 2)
         self.assertEqual(buckets[0]["bucket_id"], "gemini-weekly")
         self.assertEqual(buckets[0]["window"], "weekly")
         self.assertAlmostEqual(buckets[0]["usage_percent"], 41.7)
         self.assertAlmostEqual(buckets[1]["usage_percent"], 14.7)
+
+    def test_argon_buckets_are_skipped_in_a_supported_group(self) -> None:
+        payload = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {"bucketId": "gemini-weekly", "remainingFraction": 0.583},
+                        {"bucketId": "gemini-jargon-5h", "remainingFraction": 0.5},
+                        {"bucketId": "gemini_ARGON_weekly", "remainingFraction": 0.9},
+                        {"displayName": "Argon Weekly Limit", "remainingFraction": 0.8},
+                        {"window": "ARGON.weekly", "remainingFraction": 0.7},
+                    ],
+                },
+            ],
+        }
+
+        groups = _parse_summary(payload)
+        metrics = _adapt_gemini({"groups": groups})
+
+        self.assertEqual(
+            [bucket["bucket_id"] for bucket in groups[0]["buckets"]],
+            ["gemini-weekly", "gemini-jargon-5h"],
+        )
+        self.assertEqual(
+            [(metric.label, metric.value) for metric in metrics],
+            [("Gemini 5h", "50%"), ("Gemini 7d", "58%")],
+        )
 
     def test_missing_fraction_and_malformed_entries_are_skipped(self) -> None:
         payload = {
@@ -113,7 +148,6 @@ class WindowLabelTests(unittest.TestCase):
     def test_group_names_are_shortened(self) -> None:
         self.assertEqual(_short_group_name("Gemini Models"), "Gemini")
         self.assertEqual(_short_group_name("Claude and GPT models"), "C/C")
-        self.assertEqual(_short_group_name("Gemini 4 Argon"), "Argon")
         self.assertEqual(_short_group_name("Something Else"), "Something")
 
     def test_window_label_from_window_and_bucket_id(self) -> None:
@@ -128,10 +162,10 @@ class WindowLabelTests(unittest.TestCase):
 
         self.assertEqual(
             labels,
-            ["Gemini 5h", "Gemini 7d", "C/C 7d", "Argon 7d"],
+            ["Gemini 5h", "Gemini 7d", "C/C 7d"],
         )
 
-    def test_full_five_window_order_is_gemini_cc_argon_with_5h_before_7d(self) -> None:
+    def test_full_window_order_is_gemini_then_cc_with_5h_before_7d(self) -> None:
         payload = {
             "groups": [
                 SAMPLE_PAYLOAD["groups"][0],
@@ -159,20 +193,38 @@ class WindowLabelTests(unittest.TestCase):
 
         self.assertEqual(
             labels,
-            ["Gemini 5h", "C/C 5h", "Gemini 7d", "C/C 7d", "Argon 7d"],
+            ["Gemini 5h", "C/C 5h", "Gemini 7d", "C/C 7d"],
         )
 
     def test_every_pool_renders_weekly_window_as_7d(self) -> None:
         labels = [label for label, _ in gemini_usage_windows({"groups": _parse_summary(SAMPLE_PAYLOAD)})]
 
         self.assertFalse(any("weekly" in label.lower() for label in labels))
-        self.assertEqual(sum(label.endswith(" 7d") for label in labels), 3)
+        self.assertEqual(sum(label.endswith(" 7d") for label in labels), 2)
 
-    def test_argon_weekly_does_not_collide_with_gemini_weekly(self) -> None:
-        labels = [label for label, _ in gemini_usage_windows({"groups": _parse_summary(SAMPLE_PAYLOAD)})]
+    def test_cached_argon_groups_and_buckets_do_not_emit_windows(self) -> None:
+        usage = {
+            "groups": [
+                {
+                    "name": "Gemini 4 aRgOn",
+                    "buckets": [{"window": "weekly", "usage_percent": 2.3}],
+                },
+                {"name": "Claude and GPT models", "buckets": 1},
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"bucket_id": "gemini-weekly", "usage_percent": 41.7},
+                        {"bucket_id": "gemini-argon-weekly", "usage_percent": 2.3},
+                        {"display_name": "ARGON Weekly Limit", "usage_percent": 2.3},
+                        {"window": "Argon_weekly", "usage_percent": 2.3},
+                    ],
+                },
+            ],
+        }
 
-        self.assertEqual(labels.count("Gemini 7d"), 1)
-        self.assertIn("Argon 7d", labels)
+        labels = [label for label, _ in gemini_usage_windows(usage)]
+
+        self.assertEqual(labels, ["Gemini 7d"])
 
 
 class AdapterTests(unittest.TestCase):
@@ -181,14 +233,122 @@ class AdapterTests(unittest.TestCase):
 
         self.assertEqual(
             [m.label for m in metrics],
-            ["Gemini 5h", "Gemini 7d", "C/C 7d", "Argon 7d"],
+            ["Gemini 5h", "Gemini 7d", "C/C 7d"],
         )
-        self.assertEqual([m.value for m in metrics], ["85%", "58%", "89%", "98%"])
-        self.assertFalse(metrics[0].is_blocking_period)
-        self.assertTrue(metrics[1].is_blocking_period)
-        self.assertTrue(metrics[3].is_blocking_period)
+        self.assertEqual([m.value for m in metrics], ["85%", "58%", "89%"])
+        self.assertEqual([m.is_blocking_period for m in metrics], [False, True, True])
         # resetTime carries a trailing Z; format_eta handles the ISO form.
         self.assertNotEqual(metrics[0].reset, "—")
+
+    def test_fetch_and_json_mute_only_pools_with_exhausted_weekly_windows(self) -> None:
+        provider = _build_providers()["gemini"]
+        for gemini_exhausted, cc_exhausted in (
+            (False, False),
+            (False, True),
+            (True, False),
+            (True, True),
+        ):
+            with self.subTest(gemini=gemini_exhausted, cc=cc_exhausted):
+                # The source groups are in a different order from the gauges.
+                # The weekly bucket IDs identify the week for both groups.
+                groups = [
+                    {
+                        "displayName": name,
+                        "buckets": [
+                            {"window": "5h", "remainingFraction": 0.85},
+                            {
+                                "bucketId": f"{bucket_prefix}-weekly",
+                                "remainingFraction": 0 if exhausted else 0.25,
+                            },
+                        ],
+                    }
+                    for name, bucket_prefix, exhausted in (
+                        ("Claude and GPT models", "3p", cc_exhausted),
+                        ("Gemini Models", "gemini", gemini_exhausted),
+                    )
+                ]
+                raw = {"groups": _parse_summary({"groups": groups})}
+                with mock.patch.object(provider, "fetch", return_value=raw):
+                    statuses = fetch_one("gemini", provider, None)
+
+                self.assertEqual(statuses[0].state, "ok")
+                metrics = _status_json(statuses)["statuses"][0]["metrics"]
+                self.assertEqual(
+                    {metric["label"]: metric["muted"] for metric in metrics},
+                    {
+                        "Gemini 5h": gemini_exhausted,
+                        "C/C 5h": cc_exhausted,
+                        "Gemini 7d": False,
+                        "C/C 7d": False,
+                    },
+                )
+                for metric in metrics:
+                    self.assertNotIn("constraint_group", metric)
+
+    def test_split_groups_use_the_same_pool_after_reordering(self) -> None:
+        groups = [
+            {"name": name, "buckets": [{"window": window, "usage_percent": used}]}
+            for name, window, used in (
+                ("Claude and GPT", "5h", 20),
+                ("Gemini Models", "weekly", 25),
+                ("Claude and GPT models", "weekly", 100),
+                (" gemini ", "5h", 20),
+            )
+        ]
+        console = Console(width=30, color_system="truecolor")
+        for ordered_groups in (groups, list(reversed(groups))):
+            with self.subTest(groups=ordered_groups):
+                metrics = _apply_provider_constraints(
+                    _adapt_gemini({"groups": ordered_groups})
+                )
+                self.assertEqual(
+                    {metric.label: metric.muted for metric in metrics},
+                    {
+                        "Gemini 5h": False,
+                        "C/C 5h": True,
+                        "Gemini 7d": False,
+                        "C/C 7d": False,
+                    },
+                )
+                short_bars = {}
+                for metric in metrics[:2]:
+                    segments = console.render(_WindowUsageLine(metric, len(metric.label)))
+                    short_bars[metric.label] = next(
+                        segment.style.bgcolor.name
+                        for segment in segments
+                        if segment.style and segment.style.bgcolor
+                    )
+                self.assertEqual(short_bars, {"Gemini 5h": "green", "C/C 5h": "#6f8f78"})
+
+    def test_exhausted_short_window_leaves_both_pools_unmuted(self) -> None:
+        raw = {"groups": _parse_summary(SAMPLE_PAYLOAD)}
+        raw["groups"][0]["buckets"][1]["usage_percent"] = 100
+        raw["groups"][1]["buckets"].append({"window": "5h", "usage_percent": 20})
+
+        metrics = _apply_provider_constraints(_adapt_gemini(raw))
+
+        self.assertEqual(len(metrics), 4)
+        self.assertEqual(metrics[0].pct, 0)
+        self.assertFalse(any(metric.muted for metric in metrics))
+
+    def test_unrecognized_group_with_a_matching_label_stays_separate(self) -> None:
+        raw = {
+            "groups": [
+                {
+                    "name": "Gemini Research",
+                    "buckets": [{"window": "5h", "usage_percent": 30}],
+                },
+                {
+                    "name": "Gemini Models",
+                    "buckets": [{"window": "weekly", "usage_percent": 100}],
+                },
+            ]
+        }
+
+        metrics = _apply_provider_constraints(_adapt_gemini(raw))
+
+        self.assertEqual([metric.label for metric in metrics], ["Gemini 5h", "Gemini 7d"])
+        self.assertFalse(any(metric.muted for metric in metrics))
 
     def test_empty_payload_yields_no_metrics(self) -> None:
         self.assertEqual(_adapt_gemini({}), [])
@@ -225,6 +385,7 @@ class GeminiPoolFallbackTests(unittest.TestCase):
         "gemini-3.8-flash-tiered": {
             "quotaInfo": {"remainingFraction": 0.9, "resetTime": "2026-10-22T12:01:06Z"}
         },
+        "gemini-4-argon": {"quotaInfo": {"remainingFraction": 0.1}},
         "gemini-broken": {"quotaInfo": {"remainingFraction": "NaN-ish"}},
         "gemini-empty": {},
     }
@@ -238,7 +399,10 @@ class GeminiPoolFallbackTests(unittest.TestCase):
         self.assertEqual(bucket["reset_at"], "2026-10-22T12:01:06Z")
 
     def test_worst_bucket_returns_none_without_gemini_data(self) -> None:
-        models = {"claude-opus": {"quotaInfo": {"remainingFraction": 1}}}
+        models = {
+            "claude-opus": {"quotaInfo": {"remainingFraction": 1}},
+            "gemini_4_ARGON": {"quotaInfo": {"remainingFraction": 0.1}},
+        }
         self.assertIsNone(_worst_gemini_bucket(models))
         self.assertIsNone(_worst_gemini_bucket({}))
 
@@ -288,6 +452,28 @@ class GeminiPoolFallbackTests(unittest.TestCase):
 
         self.assertEqual(len(merged), 1)
         self.assertEqual(len(merged[0]["buckets"]), 1)
+
+    def test_backfilled_short_window_follows_weekly_window_in_another_group(self) -> None:
+        groups = [
+            {"name": "Gemini", "buckets": []},
+            {
+                "name": "Gemini Models",
+                "buckets": [{"window": "weekly", "usage_percent": 100}],
+            },
+        ]
+        merged = _ensure_gemini_pool(
+            groups,
+            "token",
+            "project",
+            fetch_model_fractions=lambda token, project: self.PER_MODEL,
+        )
+
+        metrics = _apply_provider_constraints(_adapt_gemini({"groups": merged}))
+
+        self.assertEqual(
+            [(metric.label, metric.muted) for metric in metrics],
+            [("Gemini 5h", True), ("Gemini 7d", False)],
+        )
 
     def test_fetch_failure_leaves_groups_untouched(self) -> None:
         merged = _ensure_gemini_pool(
@@ -456,6 +642,21 @@ class CodeAssistTests(unittest.TestCase):
 
         summary.assert_called_once_with("tok", "aicode-consumers")
         self.assertEqual(usage["identity"]["plan"], "pro")
+
+    def test_argon_only_summary_can_fall_back_to_the_gemini_5h_pool(self) -> None:
+        payload = {"groups": [SAMPLE_PAYLOAD["groups"][2]]}
+        with (
+            mock.patch.object(antigravity, "_load_token_data", return_value={"token": {}}),
+            mock.patch.object(antigravity, "_resolve_access_token", return_value="tok"),
+            mock.patch.object(antigravity, "_fetch_code_assist", return_value=self.INFO),
+            mock.patch.object(antigravity, "_fetch_quota_summary", return_value=payload),
+            mock.patch.object(
+                antigravity, "_fetch_model_fractions", return_value=GeminiPoolFallbackTests.PER_MODEL
+            ),
+        ):
+            usage = antigravity._fetch_gemini_usage_uncached()
+
+        self.assertEqual([metric.label for metric in _adapt_gemini(usage)], ["Gemini 5h"])
 
     def test_quota_request_falls_back_to_the_cached_project(self) -> None:
         payload = {"groups": [SAMPLE_PAYLOAD["groups"][0]]}

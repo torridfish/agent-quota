@@ -27,18 +27,15 @@ The quota itself comes from the internal Cloud Code endpoint::
     POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary
     Body: {"project": "<project id>"}
 
-which returns one group per quota pool: ``Gemini Models`` and ``Claude and
-GPT models`` (each with a ``5h`` and a ``weekly`` window) plus
-``Gemini 4 Argon`` (``weekly`` only, paid plans).
+The endpoint returns groups such as ``Gemini Models`` and ``Claude and GPT
+models``. Each group can include a ``5h`` and a ``weekly`` window.
 
 The request carries the Code Assist project from
 ``v1internal:loadCodeAssist`` (``cloudaicompanionProject``), which is what
 the CLI uses; the cache file only holds the CLI's workspace project and is
 kept as a fallback. Both the summary call and that lookup are gated on the
-client identity in the User-Agent: only ``antigravity/cli/<semver>`` gets
-the Gemini and Argon pools, and a version below the server's floor silently
-drops Argon. The version is therefore read from ``agy --version`` rather
-than pinned here.
+client identity in the User-Agent. To receive the Gemini pool, requests use
+``antigravity/cli/<semver>`` with the version reported by ``agy --version``.
 """
 
 from __future__ import annotations
@@ -103,12 +100,8 @@ _CLIENT_SECRET_RE = re.compile(rb"GOCSPX-[0-9a-zA-Z_-]{28}")
 CACHE_TTL = 120
 REQUEST_TIMEOUT = 15
 MAX_REQUEST_ATTEMPTS = 3
-# The Cloud Code endpoints gate on the client identity in the User-Agent:
-# anything but ``antigravity/cli/<semver>`` only returns the third-party
-# pool, and a version below the server's floor silently drops the Argon
-# pool (HTTP 200 either way). Mirror the installed CLI's version instead of
-# pinning one; the constant below is only a fallback for machines where
-# ``agy`` is not on PATH.
+# The Gemini pool requires ``antigravity/cli/<semver>`` in the User-Agent.
+# Use the installed CLI's version when available.
 _AGY_UA_FALLBACK_VERSION = "1.4.5"
 _AGY_UA_CLIENT = "1004422050"
 _AGY_UA_TIMEOUT = 8
@@ -647,14 +640,11 @@ def _fetch_model_fractions(access_token: str, project: str) -> dict | None:
 
 
 def _worst_gemini_bucket(models: dict) -> dict | None:
-    """Pick the lowest remainingFraction across gemini-* models.
-
-    All Gemini models share one 5h pool, so per-model fractions agree; the
-    minimum is the honest value when they ever drift.
-    """
+    """Pick the lowest remainingFraction for models in the Gemini 5h pool."""
     worst: dict | None = None
     for model_id, entry in models.items():
-        if "gemini" not in str(model_id).lower():
+        model_name = str(model_id)
+        if "gemini" not in model_name.lower() or _is_argon_quota(model_name):
             continue
         if not isinstance(entry, dict):
             continue
@@ -693,7 +683,7 @@ def _ensure_gemini_pool(
     def is_gemini_group(group: object) -> bool:
         return (
             isinstance(group, dict)
-            and _short_group_name(str(group.get("name") or "")) == "Gemini"
+            and _known_quota_pool(str(group.get("name") or "")) == "Gemini"
         )
 
     for group in groups:
@@ -783,22 +773,31 @@ def _normalize_plan_id(tier_id: str) -> str:
 # ==================== Normalization ====================
 
 
-def _short_group_name(display_name: str) -> str:
-    """Map a quota group title to a compact label fragment.
+# Group names and bucket IDs use spaces, hyphens, or underscores as separators.
+_ARGON_TOKEN = re.compile(r"(?<![a-z0-9])argon(?![a-z0-9])", re.IGNORECASE | re.ASCII)
 
-    ``Gemini Models`` -> ``Gemini``; ``Claude and GPT models`` ->
-    ``C/C``; ``Gemini 4 Argon`` -> ``Argon``; anything else keeps its
-    first word.
-    """
-    known = {
-        "gemini models": "Gemini",
-        "claude and gpt models": "C/C",
-        "claude and gpt": "C/C",
-        "gemini 4 argon": "Argon",
-    }
-    lowered = display_name.strip().lower()
-    if lowered in known:
-        return known[lowered]
+
+def _is_argon_quota(*identifiers: str) -> bool:
+    return any(_ARGON_TOKEN.search(identifier) for identifier in identifiers)
+
+
+_QUOTA_POOL_ALIASES = {
+    "gemini": "Gemini",
+    "gemini models": "Gemini",
+    "c/c": "C/C",
+    "claude and gpt": "C/C",
+    "claude and gpt models": "C/C",
+}
+
+
+def _known_quota_pool(name: str) -> str | None:
+    return _QUOTA_POOL_ALIASES.get(" ".join(name.casefold().split()))
+
+
+def _short_group_name(display_name: str) -> str:
+    """Use the canonical pool name or the first word of the group title."""
+    if pool := _known_quota_pool(display_name):
+        return pool
     return display_name.strip().split()[0] if display_name.strip() else "Quota"
 
 
@@ -822,11 +821,18 @@ def _parse_summary(payload: dict) -> list[dict]:
         if not isinstance(raw_group, dict):
             continue
         name = str(raw_group.get("displayName") or "Quota")
+        if _is_argon_quota(name):
+            continue
         buckets: list[dict] = []
         raw_buckets = raw_group.get("buckets")
         if isinstance(raw_buckets, list):
             for raw_bucket in raw_buckets:
                 if not isinstance(raw_bucket, dict):
+                    continue
+                bucket_id = str(raw_bucket.get("bucketId") or "")
+                display_name = str(raw_bucket.get("displayName") or "")
+                window = str(raw_bucket.get("window") or "")
+                if _is_argon_quota(bucket_id, display_name, window):
                     continue
                 fraction = raw_bucket.get("remainingFraction")
                 if fraction is None:
@@ -837,9 +843,9 @@ def _parse_summary(payload: dict) -> list[dict]:
                     continue
                 buckets.append(
                     {
-                        "bucket_id": str(raw_bucket.get("bucketId") or ""),
-                        "display_name": str(raw_bucket.get("displayName") or ""),
-                        "window": str(raw_bucket.get("window") or ""),
+                        "bucket_id": bucket_id,
+                        "display_name": display_name,
+                        "window": window,
                         "reset_at": str(raw_bucket.get("resetTime") or ""),
                         "usage_percent": round((1.0 - remaining) * 100.0, 2),
                     }
@@ -848,16 +854,18 @@ def _parse_summary(payload: dict) -> list[dict]:
     return groups
 
 
-_GROUP_ORDER = {"Gemini": 0, "C/C": 1, "Argon": 2}
+_GROUP_ORDER = {"Gemini": 0, "C/C": 1}
 _WINDOW_ORDER = {"5h": 0, "7d": 1}
 
 
 def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
-    """Return all parsed windows as ``(label, window)`` rows for renderers.
+    """Return supported windows as ``(label, window)`` rows for renderers.
 
-    Labels are prefixed with the (shortened) group name so multiple pools
-    stay unambiguous and ordered as ``Gemini 5h``, ``C/C 5h``,
-    ``Gemini 7d``, ``C/C 7d``, ``Argon 7d``.
+    Sort 5h windows before 7d windows. Within each window, put Gemini
+    first, C/C second, and any other pools after them. Each window has
+    a constraint group and a flag that marks weekly windows as blocking.
+    Known pool aliases share one group. Each unknown source group has
+    its own index as its constraint group.
     """
     groups = usage.get("groups") if isinstance(usage, dict) else None
     if not isinstance(groups, list):
@@ -866,10 +874,24 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
     for group_idx, group in enumerate(groups):
         if not isinstance(group, dict):
             continue
-        prefix = _short_group_name(str(group.get("name") or ""))
+        # The cache can contain quota groups written by older versions.
+        name = str(group.get("name") or "")
+        if _is_argon_quota(name):
+            continue
+        pool = _known_quota_pool(name)
+        prefix = pool or _short_group_name(name)
         group_rank = _GROUP_ORDER.get(prefix, len(_GROUP_ORDER))
-        for bucket_idx, bucket in enumerate(group.get("buckets") or []):
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        for bucket_idx, bucket in enumerate(buckets):
             if not isinstance(bucket, dict) or "usage_percent" not in bucket:
+                continue
+            if _is_argon_quota(
+                str(bucket.get("bucket_id") or ""),
+                str(bucket.get("display_name") or ""),
+                str(bucket.get("window") or ""),
+            ):
                 continue
             win = _window_label(bucket)
             win_rank = _WINDOW_ORDER.get(win, len(_WINDOW_ORDER))
@@ -877,7 +899,11 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
                 (
                     (win_rank, group_rank, group_idx, bucket_idx),
                     f"{prefix} {win}",
-                    bucket,
+                    {
+                        **bucket,
+                        "constraint_group": pool if pool is not None else group_idx,
+                        "is_blocking_period": win == "7d",
+                    },
                 )
             )
     sortable.sort(key=lambda item: item[0])
@@ -909,13 +935,12 @@ def _fetch_gemini_usage_uncached() -> dict:
     for attempt in range(MAX_REQUEST_ATTEMPTS):
         try:
             payload = _fetch_quota_summary(access_token, project)
-            groups = _parse_summary(payload)
+            groups = _ensure_gemini_pool(_parse_summary(payload), access_token, project)
             if not groups:
                 raise RuntimeError(
                     "Could not parse any quota groups from "
                     "retrieveUserQuotaSummary."
                 )
-            groups = _ensure_gemini_pool(groups, access_token, project)
             return {
                 "groups": groups,
                 "identity": _api_identity(token_data, code_assist),

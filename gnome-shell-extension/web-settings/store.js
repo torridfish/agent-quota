@@ -12,7 +12,7 @@ import {
     parseLayout,
     providerGridSpan,
 } from '../layout-model.js';
-import {normalizeProviderOrder, parseMetricOptions} from '../meter-layout.js';
+import {isRetiredMetricLabel, normalizeProviderOrder, parseMetricOptions} from '../meter-layout.js';
 import {effectiveWorkspaceIds, selectionAfterWorkspaceToggle} from '../workspace-selection.js';
 
 export const state = {
@@ -414,7 +414,11 @@ export function adaptSavedLayout(raw, {
     }
     if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.providers))
         return raw;
-    let entries = parsed.providers.filter(entry => entry && typeof entry === 'object');
+    let entries = parsed.providers.filter(entry => entry && typeof entry === 'object')
+        .map(entry => Array.isArray(entry.order) ? {
+            ...entry,
+            order: entry.order.filter(label => !isRetiredMetricLabel(entry.id, label)),
+        } : entry);
     if (legacyCardId && cardIds.includes(legacyCardId)
         && !entries.some(entry => entry.id === legacyCardId)) {
         const bare = entries.findIndex(entry => entry.id === 'codex');

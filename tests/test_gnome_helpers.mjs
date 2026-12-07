@@ -620,6 +620,27 @@ test('label migrator migrates the layout and reports errors without throwing', (
     assert.equal(errors.length, 2);
 });
 
+test('label migrator removes retired Gemini gauges from all saved keys once', () => {
+    const settings = fakeSettings({
+        'hidden-metrics': ['gemini:Argon 7d', 'gemini:Gemini 5h', 'claude:Argon 7d'],
+        'metric-options': ['gemini:ARGON 7d', 'gemini:C/C 7d', 'gemini:Jargon 7d'],
+        'popup-layout': JSON.stringify({columns: 3, providers: [
+            {id: 'gemini', col: 1, order: ['Argon 7d 2', 'Gemini 5h', 'Claude/GPT 7d']},
+            {id: 'claude', col: 0, order: ['Argon 7d']},
+        ]}),
+    });
+    const migrate = createMetricLabelMigrator(settings);
+
+    assert.equal(migrate(), 3);
+    assert.deepEqual(settings.values['hidden-metrics'], ['gemini:Gemini 5h', 'claude:Argon 7d']);
+    assert.deepEqual(settings.values['metric-options'], ['gemini:C/C 7d', 'gemini:Jargon 7d']);
+    assert.deepEqual(JSON.parse(settings.values['popup-layout']), {columns: 3, providers: [
+        {id: 'gemini', col: 1, order: ['Gemini 5h', 'C/C 7d']},
+        {id: 'claude', col: 0, order: ['Argon 7d']},
+    ]});
+    assert.equal(migrate(), 0);
+});
+
 test('normalizeThresholds keeps red strictly below amber', () => {
     assert.deepEqual(normalizeThresholds(30, 10), {warning: 30, critical: 10});
     assert.deepEqual(normalizeThresholds(30, 90), {warning: 90, critical: 30});
@@ -697,6 +718,19 @@ test('mergeMetricOptions replaces fresh providers, keeps failed ones, ignores em
         ['claude:5h', 'claude:7d', 'codex:5h'],
     );
     assert.deepEqual(mergeMetricOptions(current, [], KNOWN), current);
+});
+
+test('retired Gemini gauges stay hidden and disappear from metric options', () => {
+    const remembered = ['gemini:Argon 7d', 'gemini:C/C 7d', 'claude:Argon 7d'];
+    const reported = [okStatus('gemini', 'Argon 7d', 'C/C 7d'), okStatus('claude', 'Argon 7d')];
+    const failed = [{key: 'gemini', state: 'net_err', metrics: []}];
+
+    assert.deepEqual(filterVisibleMetrics(reported), [okStatus('gemini', 'C/C 7d'), reported[1]]);
+    assert.deepEqual(parseMetricOptions(remembered), new Map([
+        ['gemini', ['C/C 7d']], ['claude', ['Argon 7d']],
+    ]));
+    assert.deepEqual(mergeMetricOptions(remembered, reported), remembered.slice(1));
+    assert.deepEqual(mergeMetricOptions(remembered, failed), remembered.slice(1));
 });
 
 // --- mergeWorkspaceOptions keeps workspaces whose fetch failed this cycle ---

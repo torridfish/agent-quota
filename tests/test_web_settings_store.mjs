@@ -1167,6 +1167,24 @@ test('the popup and the settings page apply layout-columns to a saved layout ide
     }
 });
 
+test('a saved or imported layout ignores retired Gemini gauges before the first fetch', () => {
+    const ids = ['gemini', 'claude'];
+    const raw = JSON.stringify({columns: 3, providers: [
+        {id: 'gemini', gaugeColumns: 2, order: ['Argon 7d', 'Gemini 7d'], col: 0, row: 0},
+        {id: 'claude', order: ['Argon 7d'], col: 1, row: 0},
+    ]});
+    const metrics = new Map();
+    const options = {enabledIds: ids, cardIds: ids, knownProviderIds: ids, columns: 3, metrics};
+    const saved = JSON.parse(store.adaptSavedLayout(raw, options));
+    const imported = store.planLayoutImport(raw, options);
+
+    for (const layout of [saved, imported.layout]) {
+        assert.deepEqual(layout.providers.map(({id, order}) => [id, order]), [
+            ['gemini', ['Gemini 7d']], ['claude', ['Argon 7d']],
+        ]);
+    }
+});
+
 // ---- save indicator ----
 
 test('saveStatusView: a successful save shows Saving then Saved', () => {

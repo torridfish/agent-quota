@@ -100,7 +100,7 @@ Open **Settings** at the bottom of the popup, or run `gnome-extensions prefs age
 | **OpenAI Codex** | Browser cookies | Standard-seat 5-hour/7-day windows; workspace credit allowance when spend controls expose it; legacy usage-based seats show credits only |
 | **GitHub Copilot** | GitHub PAT or browser cookies | Monthly included Copilot quota and remaining allowance |
 | **Z.ai** | API token (web JWT or GLM Coding Plan key) | Quota windows and remaining allowance |
-| **Gemini (Antigravity)** | `agy` OAuth credentials | Per-pool 5-hour and 7-day windows (Gemini, C/C, Argon, and other reported pools) |
+| **Gemini (Antigravity)** | `agy` OAuth credentials | 5-hour and 7-day windows for Gemini, C/C, and other supported pools |
 | **OpenCode Go** | `opencode auth login` | 5-hour, 7-day, and 30-day windows |
 | **OpenCode Zen** | Browser cookies | Workspace credit balance |
 | **OpenRouter** | Management API key | Credit balance |
@@ -194,7 +194,7 @@ The balance endpoint does not report a currency, so the host is used to infer it
 
 No config file is required. When the stored access token expires, the refresh uses OAuth client credentials embedded in the installed `agy` binary. A `401 Unauthorized` from the quota endpoint triggers one forced refresh and retry. Refreshed tokens are cached at `~/.cache/agent-quota/gemini-token.json` with `0600` permissions; the record is tied to a SHA-256 digest of the refresh token, so signing in as another account invalidates it. The keyring and `agy` token files remain read-only.
 
-Antigravity shares quota across model families. Each reported pool (`Gemini`, `C/C`, and `Argon` on paid plans, plus any others the account exposes) has its own 5-hour and 7-day windows, consumed in proportion to token cost. The plan comes from the paid tier (`g1-pro-tier` → Pro, `g1-ultra-tier` → Ultra), not from a generic free label.
+Antigravity shares quota across model families. Supported pools, including `Gemini` and `C/C`, can report 5-hour and 7-day windows. Usage within a pool is proportional to token cost. When available, the paid tier identifies the plan (Pro for `g1-pro-tier` or Ultra for `g1-ultra-tier`).
 
 Override the embedded OAuth client credentials only if needed:
 
