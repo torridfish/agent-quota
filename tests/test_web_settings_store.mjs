@@ -123,6 +123,7 @@ class AppearanceElement extends EventTarget {
     disabled = false;
     children = [];
     attributes = new Map();
+    dataset = {};
     classes = new Set();
     style = {cssText: '', setProperty() {}};
     classList = {
