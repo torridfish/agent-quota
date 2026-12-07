@@ -116,13 +116,22 @@ test('the layout ignores removed providers in old selections, cards, and hidden 
     assert.deepEqual(state.layout.providers.map(card => [card.id, card.order]), [['claude', ['5h']]]);
 });
 
-// Only the DOM operations used by the Appearance view. Canvas drawing is
-// covered separately by the gauge preview tests.
+// Only the DOM operations used by the Appearance view.
 class AppearanceElement extends EventTarget {
     static naturalHeaderWidth = 0;
     checked = false;
     disabled = false;
+    hidden = false;
+    focusVisible = false;
+    offsetWidth = 90;
+    offsetHeight = 24;
+    clientWidth = 300;
+    clientHeight = 250;
+    clientTop = 0;
+    clientLeft = 0;
+    scrollTop = 0;
     children = [];
+    drawnText = [];
     attributes = new Map();
     dataset = {};
     removed = false;
@@ -144,14 +153,22 @@ class AppearanceElement extends EventTarget {
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
     getBoundingClientRect() {
-        return {top: 0, width: this.classes.has('sample-header') ? AppearanceElement.naturalHeaderWidth : 0};
+        return {
+            top: 100, bottom: 350, left: 25,
+            width: this.classes.has('sample-header') ? AppearanceElement.naturalHeaderWidth : 300,
+        };
     }
     remove() { this.removed = true; }
     getContext() {
-        return {setTransform() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {}, fillText() {}};
+        return {
+            setTransform() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {},
+            fillText: text => this.drawnText.push(text),
+        };
     }
 
     matches(selector) {
+        if (selector === ':focus-visible')
+            return this.focusVisible;
         return selector.split(', ').some(part => part.startsWith('.')
             ? this.classes.has(part.slice(1)) : this.tag === part);
     }
@@ -165,20 +182,29 @@ class AppearanceElement extends EventTarget {
     querySelector(selector) { return this.querySelectorAll(selector)[0]; }
 }
 
-test('Appearance renders and saves icon-only headers and restores dependent choices', async t => {
-    const {renderAppearance} = await import('../gnome-shell-extension/web-settings/appearance.js');
+function installAppearanceDom(t) {
     const original = {window, document, Node: globalThis.Node};
     t.after(() => Object.assign(globalThis, original));
     globalThis.Node = AppearanceElement;
-    globalThis.window = {...window, matchMedia: () => ({matches: false}), addEventListener() {}};
+    globalThis.window = {
+        ...window,
+        matchMedia: () => ({matches: false}),
+        addEventListener() {},
+        removeEventListener() {},
+    };
     globalThis.document = {
         ...document,
         createElement: tag => new AppearanceElement(tag),
         createTextNode: text => Object.assign(new AppearanceElement('#text'), {textContent: text}),
     };
+    return new AppearanceElement('main');
+}
+
+test('Appearance renders and saves icon-only headers and restores dependent choices', async t => {
+    const {renderAppearance} = await import('../gnome-shell-extension/web-settings/appearance.js');
+    const content = installAppearanceDom(t);
     const log = installServer();
     hydrate(workspaceData({'show-org-name': false}));
-    const content = new AppearanceElement('main');
     renderAppearance(content);
 
     const switchFor = name => content.querySelectorAll('.row')
@@ -348,6 +374,101 @@ test('saved metric order still seeds a provider with no remembered metrics', () 
     assert.equal(codex.id, 'codex');
     assert.deepEqual(codex.order, ['7d', '5h']);
     assert.equal(codex.gaugeColumns, 2);
+});
+
+test('Appearance keeps hidden rings blank and displays usage on pointer hover', async t => {
+    const {renderAppearance} = await import('../gnome-shell-extension/web-settings/appearance.js');
+    const content = installAppearanceDom(t);
+    hydrate(workspaceData({'gauge-percent': 'hidden'}));
+    renderAppearance(content);
+
+    const [first, second] = content.querySelectorAll('canvas');
+    second.getBoundingClientRect = () => ({top: 160, bottom: 190, left: 75, width: 32});
+    const tooltip = content.querySelector('.sample-gauge-tooltip');
+    assert.deepEqual([first.drawnText, second.drawnText], [[], []]);
+    assert.equal(tooltip.hidden, true);
+    second.dispatchEvent(Object.assign(new Event('pointerenter'), {pointerType: 'touch'}));
+    assert.equal(tooltip.hidden, true);
+    second.dispatchEvent(new Event('pointerenter'));
+    assert.equal(tooltip.hidden, false);
+    assert.equal(tooltip.textContent, '8.4% remaining');
+    assert.equal(tooltip.style.left, '21px');
+    assert.equal(tooltip.style.top, '30px');
+    first.dispatchEvent(new Event('pointerenter'));
+    second.dispatchEvent(new Event('pointerleave'));
+    assert.equal(tooltip.textContent, '24% remaining');
+    assert.equal(tooltip.hidden, false);
+    first.dispatchEvent(new Event('pointerleave'));
+    assert.equal(tooltip.hidden, true);
+
+    first.dispatchEvent(new Event('pointerenter'));
+    assert.equal(tooltip.textContent, '24% remaining');
+    content.querySelector('.appearance-sample-stack').dispatchEvent(new Event('scroll'));
+    assert.equal(tooltip.hidden, true);
+
+    first.dispatchEvent(new Event('pointerenter'));
+    content.querySelector('.preview-cap').dispatchEvent(new Event('click'));
+    assert.equal(tooltip.hidden, true);
+    assert.notEqual(content.querySelector('canvas'), first);
+    const focusable = content.querySelectorAll('canvas').filter(ring => ring.tabIndex === 0);
+    assert.equal(focusable.length, 2, 'only the first card is reachable when collapsed');
+    content.querySelector('.preview-cap').dispatchEvent(new Event('click'));
+});
+
+test('Appearance shows the focused ring usage and dismisses it with Escape or blur', async t => {
+    const {renderAppearance} = await import('../gnome-shell-extension/web-settings/appearance.js');
+    const content = installAppearanceDom(t);
+    hydrate(workspaceData({'gauge-percent': 'hidden'}));
+    renderAppearance(content);
+    const preview = content.querySelector('.appearance-preview');
+    const [first, second] = preview.querySelectorAll('canvas');
+    const tooltip = preview.querySelector('.sample-gauge-tooltip');
+    first.getBoundingClientRect = () => ({top: 103, bottom: 132, left: 25, width: 32});
+    second.getBoundingClientRect = () => ({top: 180, bottom: 209, left: 293, width: 32});
+    assert.equal(first.tabIndex, 0);
+    assert.equal(first.attributes.get('aria-label'), 'Claude, 5h, 24% remaining');
+
+    first.dispatchEvent(new Event('focus'));
+    assert.equal(tooltip.hidden, true, 'pointer focus does not keep usage visible');
+    first.focusVisible = true;
+    first.dispatchEvent(new Event('focus'));
+    assert.equal(tooltip.hidden, false);
+    assert.equal(tooltip.textContent, '24% remaining');
+    assert.equal(tooltip.style.left, '4px');
+    assert.equal(tooltip.style.top, '38px', 'tooltip falls below a ring at the top edge');
+    second.dispatchEvent(new Event('pointerenter'));
+    assert.equal(tooltip.textContent, '8.4% remaining');
+    assert.equal(tooltip.style.left, '206px');
+    second.dispatchEvent(new Event('pointerleave'));
+    assert.equal(tooltip.textContent, '24% remaining');
+
+    const escape = Object.assign(new Event('keydown'), {key: 'Escape'});
+    let stopped = false;
+    escape.stopPropagation = () => { stopped = true; };
+    preview.dispatchEvent(escape);
+    assert.equal(tooltip.hidden, true);
+    assert.equal(stopped, true, 'Escape is consumed by the preview');
+    first.dispatchEvent(new Event('blur'));
+    second.focusVisible = true;
+    second.dispatchEvent(new Event('focus'));
+    assert.equal(tooltip.hidden, false);
+    second.dispatchEvent(new Event('blur'));
+    assert.equal(tooltip.hidden, true);
+});
+
+test('Appearance draws visible gauge numbers without a hover duplicate', async t => {
+    const {renderAppearance} = await import('../gnome-shell-extension/web-settings/appearance.js');
+    const content = installAppearanceDom(t);
+    for (const [mode, expected] of [['percent', '8%'], ['number', '8']]) {
+        hydrate(workspaceData({'gauge-percent': mode}));
+        renderAppearance(content);
+        const [, ring] = content.querySelectorAll('canvas');
+        assert.deepEqual(ring.drawnText, [expected]);
+        assert.notEqual(ring.tabIndex, 0);
+        ring.dispatchEvent(new Event('focus'));
+        ring.dispatchEvent(new Event('pointerenter'));
+        assert.equal(content.querySelector('.sample-gauge-tooltip').hidden, true);
+    }
 });
 
 test('saveSetting rolls back to the confirmed value even after the control pre-mutated', async () => {

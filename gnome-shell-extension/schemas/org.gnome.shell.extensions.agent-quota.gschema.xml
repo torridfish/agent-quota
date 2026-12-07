@@ -123,7 +123,7 @@
         <choice value="hidden"/>
       </choices>
       <summary>Gauge percentage text</summary>
-      <description>Show the value in the gauge opening as 99%, 99, or not at all.</description>
+      <description>Show the value in the gauge opening as 99% or 99, or show the usage only when the pointer is over the gauge.</description>
     </key>
     <key name="gauge-percent-offset" type="i">
       <default>35</default>
