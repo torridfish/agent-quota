@@ -1417,6 +1417,25 @@ select { min-width: 160px; cursor: pointer; }
   justify-content: flex-start;
 }
 .sample-gauge canvas { display: block; flex: 0 0 auto; }
+.sample-gauge canvas:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.8);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.sample-gauge-tooltip {
+  position: absolute;
+  z-index: 1;
+  width: max-content;
+  max-width: calc(100% - 8px);
+  overflow-wrap: anywhere;
+  padding: 4px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 8px;
+  background: rgba(30, 30, 30, 0.96);
+  color: rgba(255, 255, 255, 0.94);
+  font-size: 12px;
+  pointer-events: none;
+}
 .preview-gauge-label,
 .preview-gauge-value,
 .preview-gauge-reset {

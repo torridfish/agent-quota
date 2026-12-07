@@ -92,7 +92,7 @@ function sampleReset(provider, label) {
     }
 }
 
-const SAMPLE_PERCENTS = [24, 8, 100, 64, 91, 45];
+const SAMPLE_PERCENTS = [24, 8.4, 100, 64, 91, 45];
 
 export function previewGrid(layout, metrics, settings) {
     const prefs = {has: key => key in settings, getBoolean: key => Boolean(settings[key])};
