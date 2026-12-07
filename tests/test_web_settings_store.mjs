@@ -442,8 +442,11 @@ test('Appearance shows the focused ring usage and dismisses it with Escape or bl
     second.dispatchEvent(new Event('pointerleave'));
     assert.equal(tooltip.textContent, '24% remaining');
 
-    preview.dispatchEvent(Object.assign(new Event('keydown'), {key: 'Escape'}));
+    let escapedToParent = false;
+    content.addEventListener('keydown', () => { escapedToParent = true; });
+    preview.dispatchEvent(Object.assign(new Event('keydown', {bubbles: true}), {key: 'Escape'}));
     assert.equal(tooltip.hidden, true);
+    assert.equal(escapedToParent, false, 'Escape is consumed by the preview');
     first.dispatchEvent(new Event('blur'));
     second.focusVisible = true;
     second.dispatchEvent(new Event('focus'));

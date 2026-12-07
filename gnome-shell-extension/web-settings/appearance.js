@@ -122,6 +122,7 @@ function liveSampleCard() {
     preview.addEventListener('scroll', clearHover);
     preview.addEventListener('keydown', event => {
         if (event.key === 'Escape' && !tooltip.hidden) {
+            event.stopPropagation();
             hoveredGauge = null;
             focusedGauge = null;
             updateTooltip();
