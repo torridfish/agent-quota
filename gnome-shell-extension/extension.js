@@ -426,7 +426,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             titleRow.add_child(providerLabel);
             if (singleColumnTitle) {
                 // Resolve the style even if the popup is still closed. Measure
-                // before setting a fixed width or adding the account label.
+                // before setting a fixed width.
                 titleRow.ensure_style();
                 providerIcon?.ensure_style();
                 providerLabel.ensure_style();
@@ -435,14 +435,10 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                 if (hideTitle) {
                     providerLabel.destroy();
                     titleRow.remove_style_class_name('agent-quota-header-with-label');
-                } else {
-                    // The account label can give up space before the title does.
-                    const [, titleWidth] = providerLabel.get_preferred_width(-1);
-                    providerLabel.min_width = titleWidth;
                 }
             }
         }
-        if (user && !hideTitle) {
+        if (user && !hideTitle && provider.w !== 1) {
             const sourceLabel = new St.Label({
                 text: user,
                 style_class: 'agent-quota-source',
@@ -452,12 +448,6 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             sourceLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
             sourceLabel.clutter_text.single_line_mode = true;
             titleRow.add_child(sourceLabel);
-            if (singleColumnTitle) {
-                sourceLabel.ensure_style();
-                const [minimumWidth] = titleRow.get_preferred_width(-1);
-                if (minimumWidth > width)
-                    sourceLabel.destroy();
-            }
         }
         titleRow.width = width;
         // The whole header remains a tooltip target, including in icon-only mode.

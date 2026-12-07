@@ -119,11 +119,13 @@ test('the layout ignores removed providers in old selections, cards, and hidden 
 // Only the DOM operations used by the Appearance view. Canvas drawing is
 // covered separately by the gauge preview tests.
 class AppearanceElement extends EventTarget {
+    static naturalHeaderWidth = 0;
     checked = false;
     disabled = false;
     children = [];
     attributes = new Map();
     dataset = {};
+    removed = false;
     classes = new Set();
     style = {cssText: '', setProperty() {}};
     classList = {
@@ -141,7 +143,10 @@ class AppearanceElement extends EventTarget {
     setAttribute(name, value) { this.attributes.set(name, value); }
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
-    getBoundingClientRect() { return {top: 0}; }
+    getBoundingClientRect() {
+        return {top: 0, width: this.classes.has('sample-header') ? AppearanceElement.naturalHeaderWidth : 0};
+    }
+    remove() { this.removed = true; }
     getContext() {
         return {setTransform() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {}, fillText() {}};
     }
@@ -152,7 +157,7 @@ class AppearanceElement extends EventTarget {
     }
 
     querySelectorAll(selector) {
-        return this.children.flatMap(child => [
+        return this.children.flatMap(child => child.removed ? [] : [
             ...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector),
         ]);
     }
@@ -224,6 +229,51 @@ test('Appearance renders and saves icon-only headers and restores dependent choi
     assert.deepEqual(log.finished, [false, true].map(value => ({
         path: '/api/settings', payload: {key: 'show-card-title', value},
     })));
+});
+
+test('Appearance measures a one-column header against the popup width', async t => {
+    const {renderAppearance} = await import('../gnome-shell-extension/web-settings/appearance.js');
+    const {previewGrid} = await import('../gnome-shell-extension/web-settings/gauge-preview.js');
+    const original = {window, document, Node: globalThis.Node};
+    t.after(() => {
+        Object.assign(globalThis, original);
+        AppearanceElement.naturalHeaderWidth = 0;
+    });
+    globalThis.Node = AppearanceElement;
+    globalThis.window = {...window, matchMedia: () => ({matches: false}), addEventListener() {}, removeEventListener() {}};
+    globalThis.document = {
+        ...document,
+        createElement: tag => new AppearanceElement(tag),
+        createTextNode: text => Object.assign(new AppearanceElement('#text'), {textContent: text}),
+    };
+    const data = baseData({
+        providers: ['claude'],
+        'provider-order': ['claude'],
+        'popup-layout': JSON.stringify({columns: 3, providers: [{id: 'claude', gaugeColumns: 1, order: ['5h']}]}),
+        'metric-options': ['claude:5h'],
+    });
+    data.providers = [{id: 'claude'}];
+    hydrate(data);
+    const {grid} = previewGrid(state.layout, store.metricMap(), state.settings);
+    const width = grid.providers.find(card => card.id === 'claude').header.width;
+
+    const render = naturalWidth => {
+        AppearanceElement.naturalHeaderWidth = naturalWidth;
+        const content = new AppearanceElement('main');
+        renderAppearance(content);
+        return content;
+    };
+
+    let content = render(width - 1);
+    let header = content.querySelector('.sample-header');
+    assert.equal(header.style.width, `${width}px`);
+    assert.ok(content.querySelector('.sample-plan'), 'a fitting title stays');
+    assert.equal(content.querySelector('.sample-user'), undefined, 'one-column cards have no account label');
+
+    content = render(width + 1);
+    header = content.querySelector('.sample-header');
+    assert.equal(header.style.width, `${width}px`);
+    assert.equal(content.querySelector('.sample-plan'), undefined, 'an overflowing title is removed');
 });
 
 test('providers with no remembered metrics get a preview placeholder without persisting a gauge', async () => {

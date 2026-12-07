@@ -84,7 +84,7 @@
     <key name="show-user-info" type="b">
       <default>true</default>
       <summary>Show user information in provider headers</summary>
-      <description>Show the account name next to each provider plan in the popup. Turn off to show only the plan.</description>
+      <description>Show the account name next to each provider plan in the popup on cards wider than one column. Turn off to show only the plan.</description>
     </key>
     <key name="show-org-name" type="b">
       <default>true</default>

@@ -187,16 +187,18 @@ function liveSampleCard() {
             const compact = previewHeaderCompact(provider, SAMPLE_PLANS);
             const header = h('div', {
                 class: singleColumnTitle ? 'sample-header single-column' : 'sample-header',
-            }, icon(providerId, providerTitle(providerId)), planLabel, singleColumnTitle ? null : userLabel);
+            }, icon(providerId, providerTitle(providerId)), planLabel, userLabel);
             header.classList.toggle('preview-header-compact', compact);
-            const {x, y, width, height} = previewHeader(provider);
+            // A compact header is deliberately wider than the popup's inset;
+            // a full one must measure against the same width the popup uses.
+            const {x, y, width, height} = compact ? previewHeader(provider) : provider.header;
             header.style.cssText = `left:${x}px;top:${y}px;height:${height}px;`;
             header.style.width = singleColumnTitle && !compact ? 'max-content' : `${width}px`;
             inner.append(header);
             if (provider.placeholder)
                 inner.append(unavailableGauge(provider.placeholder, geometry, settings));
             else if (singleColumnTitle && !compact)
-                narrowHeaders.push({provider, header, planLabel, userLabel, width});
+                narrowHeaders.push({provider, header, planLabel, width});
 
             for (const gauge of provider.gauges) {
                 const metric = samples.get(provider.id).get(gauge.label);
@@ -219,12 +221,10 @@ function liveSampleCard() {
         // the header or applying the preview scale.
         const previewWidth = stack.clientWidth;
         const naturalWidths = narrowHeaders.map(({header}) => header.getBoundingClientRect().width);
-        narrowHeaders.forEach(({provider, header, planLabel, userLabel, width}, index) => {
+        narrowHeaders.forEach(({provider, header, planLabel, width}, index) => {
             header.style.width = `${width}px`;
             if (providerTitleOverflows(provider.w, naturalWidths[index], width))
                 planLabel.remove();
-            else if (userLabel)
-                header.append(userLabel);
         });
         applyScale(previewWidth);
 
@@ -587,7 +587,7 @@ export function renderAppearance(container) {
                 saving.catch(() => {});
             })),
         row('Show user information',
-            'Display the signed-in account or email on each provider card.', userSwitch),
+            'Display the signed-in account or email on provider cards wider than one column.', userSwitch),
         row('Show organization name',
             'Include the Claude or Codex workspace name on Team and Business plans.', orgSwitch),
         row('Show reset time at 100%',
