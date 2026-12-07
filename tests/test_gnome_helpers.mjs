@@ -272,14 +272,17 @@ test('the popup applies the overflow rule to titled one-column headers', () => {
     assert.match(extensionSource, /provider\.w === 1 && Boolean\(title\)/);
     assert.match(extensionSource, /hideTitle = providerTitleOverflows\(provider\.w, naturalWidth, width\)/);
     assert.match(extensionSource, /providerLabel\.destroy\(\);\s*titleRow\.remove_style_class_name\('agent-quota-header-with-label'\)/);
-    assert.match(extensionSource, /if \(user && !hideTitle\)/);
+    assert.match(extensionSource, /if \(user && !hideTitle && provider\.w !== 1\)/);
+    assert.ok(!/sourceLabel\.destroy\(\)/.test(extensionSource), 'one-column headers keep no user label to destroy');
     assert.match(extensionSource, /accessible_name: accessibleName/);
 });
 
 test('Appearance measures titled one-column headers before applying the preview scale', () => {
     assert.match(appearanceSource, /provider\.w === 1 && Boolean\(title\)/);
     assert.match(appearanceSource, /stack\.replaceChildren\(viewport\);[\s\S]*?header\.getBoundingClientRect\(\)\.width[\s\S]*?applyScale\(previewWidth\);/);
-    assert.match(appearanceSource, /if \(providerTitleOverflows\(provider\.w, naturalWidths\[index\], width\)\)\s*planLabel\.remove\(\);\s*else if \(userLabel\)/);
+    assert.match(appearanceSource, /if \(providerTitleOverflows\(provider\.w, naturalWidths\[index\], width\)\)\s*planLabel\.remove\(\);/);
+    assert.ok(!/else if \(userLabel\)/.test(appearanceSource), 'the user label is not appended on one-column cards');
+    assert.match(appearanceSource, /const \{x, y, width, height\} = compact \? previewHeader\(provider\) : provider\.header;/);
     assert.match(appearanceSource, /icon\(providerId, providerTitle\(providerId\)\)/);
 });
 

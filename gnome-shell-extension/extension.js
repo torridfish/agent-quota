@@ -442,7 +442,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                 }
             }
         }
-        if (user && !hideTitle) {
+        if (user && !hideTitle && provider.w !== 1) {
             const sourceLabel = new St.Label({
                 text: user,
                 style_class: 'agent-quota-source',
@@ -452,12 +452,6 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             sourceLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
             sourceLabel.clutter_text.single_line_mode = true;
             titleRow.add_child(sourceLabel);
-            if (singleColumnTitle) {
-                sourceLabel.ensure_style();
-                const [minimumWidth] = titleRow.get_preferred_width(-1);
-                if (minimumWidth > width)
-                    sourceLabel.destroy();
-            }
         }
         titleRow.width = width;
         // The whole header remains a tooltip target, including in icon-only mode.
