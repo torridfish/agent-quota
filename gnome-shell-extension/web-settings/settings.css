@@ -955,6 +955,11 @@ select { min-width: 160px; cursor: pointer; }
   opacity: 0.6;
   transition: opacity 0.12s, background 0.12s, color 0.12s;
 }
+.layout-card > .card-remove-btn {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+}
 .card-remove-btn .ui-icon,
 .gauge-hide-btn .ui-icon { width: 12px; height: 12px; }
 .layout-card:hover .card-remove-btn,
@@ -1064,21 +1069,18 @@ select { min-width: 160px; cursor: pointer; }
   z-index: 2;
 }
 .layout-gauge canvas { display: block; flex: 0 0 auto; }
-.layout-gauge-label {
-  flex: 0 0 auto;
+.preview-gauge-unavailable {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
   line-height: 1.25;
-  color: rgba(255, 255, 255, 0.88);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  letter-spacing: -0.01em;
+  color: rgba(255, 255, 255, 0.68);
+  pointer-events: none;
 }
-.layout-gauge-reset {
-  flex: 0 0 auto;
-  line-height: 1.25;
-  color: rgba(255, 255, 255, 0.55);
-}
+.preview-gauge-unavailable canvas { display: block; flex: 0 0 auto; }
+
 .layout-empty {
   padding: 46px 24px;
   text-align: center;
@@ -1386,6 +1388,28 @@ select { min-width: 160px; cursor: pointer; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.preview-header-compact {
+  justify-content: center;
+  padding-right: 0;
+  text-align: center;
+}
+.preview-header-compact img,
+.preview-header-compact .sample-user { display: none; }
+.preview-header-compact .layout-provider-title,
+.preview-header-compact .sample-plan {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 11px;
+  line-height: 12px;
+  overflow: hidden;
+  white-space: normal;
+  text-overflow: ellipsis;
+}
+.layout-header.preview-header-compact + .card-remove-btn {
+  top: -6px;
+  right: -6px;
+}
 .sample-gauge {
   position: absolute;
   display: flex;
@@ -1394,8 +1418,10 @@ select { min-width: 160px; cursor: pointer; }
   justify-content: flex-start;
 }
 .sample-gauge canvas { display: block; flex: 0 0 auto; }
-.sample-gauge-label,
-.sample-gauge-reset {
+.preview-gauge-label,
+.preview-gauge-value,
+.preview-gauge-reset {
+  flex: 0 0 auto;
   width: 100%;
   text-align: center;
   line-height: 1.3;
@@ -1403,8 +1429,10 @@ select { min-width: 160px; cursor: pointer; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.sample-gauge-label { color: rgba(255, 255, 255, 0.85); }
-.sample-gauge-reset { color: rgba(255, 255, 255, 0.48); margin-top: 1px; }
+.preview-gauge-label { color: rgba(255, 255, 255, 0.85); }
+.preview-gauge-value { color: rgba(255, 255, 255, 0.92); font-weight: 700; }
+.preview-gauge-reset { color: rgba(255, 255, 255, 0.55); margin-top: 1px; }
+.preview-gauge-wrap { white-space: normal; overflow-wrap: anywhere; }
 .sample-footer {
   display: flex;
   align-items: center;

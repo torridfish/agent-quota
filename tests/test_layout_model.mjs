@@ -25,6 +25,7 @@ const {
     parseLayout,
     parseLayoutAtColumns,
     placeProvider,
+    PREVIEW_METRICS_UNAVAILABLE,
     providerGridSpan,
     removeProvider,
     setProviderGaugeColumns,
@@ -68,6 +69,27 @@ test('a provider with no metrics is a header-only card', () => {
     assert.equal(span.w, 1);
     assert.equal(span.h, 1);
     assert.equal(span.gaugeRows, 0);
+});
+
+test('a preview placeholder uses a gauge row and fits within the grid columns', () => {
+    const previewMetrics = new Map([['copilot', PREVIEW_METRICS_UNAVAILABLE]]);
+    const geometry = {
+        cellWidth: 80, columnGap: 6, rowGap: 6, headerHeight: 48, cellHeight: 92, padding: 12, cardGap: 12,
+    };
+    // Narrow (1), typical (3) and wide (5) grids: the placeholder is at most
+    // two cells wide, so a wide grid leaves room for other cards beside it.
+    for (const columns of [1, 3, 5]) {
+        const layout = defaultLayout(['copilot'], previewMetrics, {columns});
+        const [card] = layoutGrid(layout, previewMetrics, geometry).providers;
+        assert.equal(card.w, Math.min(2, columns));
+        assert.equal(card.h, 2);
+        assert.equal(card.placeholder.width, card.header.width);
+        assert.equal(card.placeholder.height, 68);
+        assert.ok(card.placeholder.y >= card.header.y + card.header.height);
+        assert.ok(card.placeholder.y + card.placeholder.height <= card.card.y + card.card.height);
+        assert.deepEqual(card.gauges, []);
+        assert.deepEqual(card.order, []);
+    }
 });
 
 test('default layout packs cards without overlap', () => {
@@ -618,7 +640,7 @@ test('expandFailedWorkspaceStatuses falls back to the bare card when it cannot e
 
 test('settings preview and popup share one cell-height formula', async () => {
     const {widgetCellHeight} = await import('../gnome-shell-extension/meter-layout.js');
-    const {gridOptions, popupGeometry} = await import(
+    const {popupGeometry} = await import(
         '../gnome-shell-extension/web-settings/gauge-preview.js');
     const samples = [
         {},
@@ -641,13 +663,13 @@ test('settings preview and popup share one cell-height formula', async () => {
             hasReset: true,
         }) + 2 * padding;
         assert.equal(popupGeometry(settings).cellHeight, expected);
-        assert.equal(gridOptions(settings).cellHeight, expected);
     }
     // The reset row is only reserved when a gauge shows a reset.
     const withReset = widgetCellHeight({radius: 16, resetFontSize: 10, hasReset: true});
     const without = widgetCellHeight({radius: 16, resetFontSize: 10, hasReset: false});
     assert.equal(withReset - without, Math.ceil(withReset - without));
     assert.ok(withReset > without);
+    assert.equal(popupGeometry({}, false).cellHeight, without);
     // Lower-arc height, not the full ring diameter.
     assert.ok(without < 2 * 16 + 20);
 });

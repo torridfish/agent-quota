@@ -1,7 +1,6 @@
 import {
     defaultLayout,
     insertGauge,
-    layoutGrid,
     layoutReadingOrder,
     moveGauge,
     normalizeLayoutColumns,
@@ -13,7 +12,7 @@ import {
 } from '../layout-model.js';
 import {normalizeProviderOrder} from '../meter-layout.js';
 import {createEditHistory} from './edit-history.js';
-import {drawGauge, gridOptions} from './gauge-preview.js';
+import {gaugeColours, previewGrid, previewHeader, previewHeaderCompact, sampleGaugeContent, unavailableGauge} from './gauge-preview.js';
 import {
     adaptSavedLayout,
     addProviderEntry,
@@ -41,7 +40,6 @@ import {
     uiIcon,
 } from './ui.js';
 
-const SAMPLE_PERCENT = 72;
 // Module level, so it survives re-renders; edit-history.js drops it as soon as
 // the settings it covers change outside the editor, and a server reload
 // (hydrate) starts it over.
@@ -50,6 +48,26 @@ subscribe('reload', () => history.reset());
 
 function clamp(value, lower, upper) {
     return Math.max(lower, Math.min(upper, value));
+}
+
+/**
+ * Width controls the editor offers for one grid card, shared by the desktop
+ * resize handle and the narrow-screen row.  A placeholder card (no gauge
+ * data yet) keeps a fixed span: its saved gauge columns describe gauges it
+ * does not have, so a column badge would be wrong and a resize would
+ * persist a stale `gaugeColumns`.  `maxWidth` never drops below one so a
+ * header-only card reads "Maximum width is 1", never 0.
+ */
+export function cardWidthControls(gridProvider, columns) {
+    const width = Math.max(1, Math.round(gridProvider.w));
+    if (gridProvider.placeholder)
+        return {placeholder: true, width, maxWidth: width, showResizeHandle: false};
+    return {
+        placeholder: false,
+        width,
+        maxWidth: Math.max(1, Math.min(normalizeLayoutColumns(columns), gridProvider.order.length)),
+        showResizeHandle: gridProvider.order.length > 1 || gridProvider.gaugeColumns > 1,
+    };
 }
 
 function rowOffsets(rowHeights, gap) {
@@ -123,7 +141,7 @@ function isInsideRect(clientX, clientY, rect, margin = 0) {
         && clientY <= rect.bottom + margin;
 }
 
-function makeGauge(provider, gauge, options, handlers) {
+function makeGauge(provider, gauge, content, handlers) {
     const element = h('div', {
         class: 'layout-gauge',
         dataset: {provider: provider.id, label: gauge.label},
@@ -135,8 +153,6 @@ function makeGauge(provider, gauge, options, handlers) {
     element.style.width = `${gauge.width}px`;
     element.style.height = `${gauge.height}px`;
 
-    const canvas = h('canvas');
-    drawGauge(canvas, options, state.settings, SAMPLE_PERCENT);
     const hideBtn = h('button', {
         class: 'gauge-hide-btn',
         type: 'button',
@@ -147,23 +163,7 @@ function makeGauge(provider, gauge, options, handlers) {
         },
     }, uiIcon('close'));
 
-    element.append(
-        hideBtn,
-        canvas,
-        h('div', {
-            class: 'layout-gauge-label',
-            style: `font-size:${options.labelFont}px;margin-top:${options.metricSpacing}px;`,
-            'data-font-size': String(options.labelFont),
-            text: gauge.label,
-            title: gauge.label,
-        }),
-        h('div', {
-            class: 'layout-gauge-reset',
-            style: `font-size:${options.resetFont}px;`,
-            'data-font-size': String(options.resetFont),
-            text: '2h',
-        }),
-    );
+    element.append(hideBtn, ...content);
     element.addEventListener('pointerdown', event => {
         if (event.button !== 0 || event.target.closest('button'))
             return;
@@ -172,20 +172,24 @@ function makeGauge(provider, gauge, options, handlers) {
     return element;
 }
 
-function providerHeader(provider, gridProvider, onRemove) {
+// Compact headers keep the remove button outside the title row.
+function providerHeader(provider, gridProvider, card, onRemove) {
     const header = h('div', {
         class: 'layout-header',
         title: 'Drag to move this card on the grid',
     });
-    header.style.left = `${gridProvider.header.x - gridProvider.card.x}px`;
-    header.style.top = `${gridProvider.header.y - gridProvider.card.y}px`;
-    header.style.width = `${gridProvider.header.width}px`;
-    header.style.height = `${gridProvider.header.height}px`;
+    const compact = previewHeaderCompact(gridProvider);
+    header.classList.toggle('preview-header-compact', compact);
+    const {x, y, width, height} = previewHeader(gridProvider);
+    header.style.left = `${x - gridProvider.card.x}px`;
+    header.style.top = `${y - gridProvider.card.y}px`;
+    header.style.width = `${width}px`;
+    header.style.height = `${height}px`;
     header.append(icon(provider.providerId));
     const text = h('div', {class: 'layout-header-copy'});
-    text.append(h('div', {class: 'layout-provider-title', text: provider.title}));
+    text.append(h('div', {class: 'layout-provider-title', text: provider.title, title: provider.title}));
     header.append(text);
-    header.append(h('button', {
+    const remove = h('button', {
         class: 'card-remove-btn',
         type: 'button',
         title: `Remove ${provider.title} from popup`,
@@ -193,8 +197,12 @@ function providerHeader(provider, gridProvider, onRemove) {
             event.stopPropagation();
             onRemove(provider.id);
         },
-    }, uiIcon('close')));
-    return header;
+    }, uiIcon('close'));
+    card.append(header);
+    if (gridProvider.placeholder || compact)
+        card.append(remove);
+    else
+        header.append(remove);
 }
 
 /**
@@ -263,17 +271,8 @@ export function renderLayout(container) {
     const layout = fitLayoutToColumns(state.layout, metrics, maxColumns);
     const info = id => cardInfo(id, data);
 
-    const options = gridOptions(settings);
-    const grid = layoutGrid(layout, metrics, {
-        cellWidth: options.cellWidth,
-        columnGap: options.gaugeSpacing,
-        rowGap: options.gaugeSpacing,
-        headerHeight: options.headerHeight,
-        cellHeight: options.cellHeight,
-        padding: options.padding,
-        cardGap: options.cardGap,
-    });
-
+    const {grid, geometry: options, samples} = previewGrid(layout, metrics, settings);
+    const colours = gaugeColours();
 
     const commit = (nextLayout, extraSettings = {}) => {
         const before = snapshot();
@@ -333,6 +332,10 @@ export function renderLayout(container) {
     };
 
     const setCardColumns = (providerId, columns) => {
+        // A placeholder card has no gauges to span; its width is decided by
+        // the placeholder until gauge data arrives.
+        if (grid.providers.find(provider => provider.id === providerId)?.placeholder)
+            return;
         const normalized = clamp(Number.isInteger(columns) ? columns : 1, 1, grid.columns);
         const next = setProviderGaugeColumns(layout, providerId, normalized, layout.columns);
         commit(next);
@@ -475,7 +478,7 @@ export function renderLayout(container) {
 
     // 2. Dragging a card's right edge to change how many gauge columns it spans.
     const startCardResize = (event, card, gridProvider, badge) => {
-        if (event.button !== 0)
+        if (event.button !== 0 || gridProvider.placeholder)
             return;
         event.preventDefault();
         event.stopPropagation();
@@ -620,7 +623,7 @@ export function renderLayout(container) {
         const startX = event.clientX;
         const startY = event.clientY;
         const span = providerGridSpan(
-            {id: provider.id, gaugeColumns: layout.columns, order: metrics.get(provider.id) ?? []},
+            {id: provider.id, gaugeColumns: layout.columns},
             metrics.get(provider.id) ?? null,
             layout.columns,
         );
@@ -752,20 +755,24 @@ export function renderLayout(container) {
         card.addEventListener('pointerdown', event => startCardDrag(event, card, gridProvider));
         canvas.append(card);
 
-        const header = providerHeader(provider, gridProvider, removeCard);
-        card.append(header);
+        providerHeader(provider, gridProvider, card, removeCard);
+        if (gridProvider.placeholder)
+            card.append(unavailableGauge(gridProvider.placeholder, options, settings, gridProvider.card));
 
         for (const gauge of gridProvider.gauges) {
-            card.append(makeGauge(gridProvider, gauge, options, {
+            const metric = samples.get(gridProvider.id).get(gauge.label);
+            const content = sampleGaugeContent(metric, options, settings, colours);
+            card.append(makeGauge(gridProvider, gauge, content, {
                 startGaugeDrag,
                 hideGauge,
             }));
         }
 
-        if (gridProvider.order.length > 1 || gridProvider.gaugeColumns > 1) {
+        const controls = cardWidthControls(gridProvider, layout.columns);
+        if (controls.showResizeHandle) {
             const badge = h('span', {
                 class: 'resize-badge',
-                text: `${gridProvider.gaugeColumns} col${gridProvider.gaugeColumns === 1 ? '' : 's'}`,
+                text: `${controls.width} col${controls.width === 1 ? '' : 's'}`,
             });
             const handle = h('div', {
                 class: 'layout-resize-handle',
@@ -834,14 +841,30 @@ export function renderLayout(container) {
     if (narrowScreen) {
         const cardRows = grid.providers.map(gridProvider => {
             const provider = info(gridProvider.id);
-            const width = Math.round(gridProvider.w);
-            const maxWidth = Math.min(layout.columns, gridProvider.order.length);
+            const controls = cardWidthControls(gridProvider, layout.columns);
+            const fixedTitle = 'Width is fixed until gauge data is available';
             return h('div', {class: 'card-row'},
                 icon(provider.providerId),
                 h('span', {class: 'card-row-name', text: provider.title}),
-                button('', {className: 'button ghost icon-only', iconName: 'minus', title: width <= 1 ? 'Already one column wide' : 'Narrower', disabled: width <= 1, onClick: () => setCardColumns(gridProvider.id, width - 1)}),
-                h('span', {class: 'card-row-width', title: `Spans ${width} column${width === 1 ? '' : 's'}`, text: `${width}`}),
-                button('', {className: 'button ghost icon-only', iconName: 'plus', title: width >= maxWidth ? `Maximum width is ${maxWidth}` : 'Wider', disabled: width >= maxWidth, onClick: () => setCardColumns(gridProvider.id, width + 1)}),
+                button('', {
+                    className: 'button ghost icon-only', iconName: 'minus',
+                    title: controls.placeholder ? fixedTitle
+                        : controls.width <= 1 ? 'Already one column wide' : 'Narrower',
+                    disabled: controls.placeholder || controls.width <= 1,
+                    onClick: () => setCardColumns(gridProvider.id, controls.width - 1),
+                }),
+                h('span', {
+                    class: 'card-row-width',
+                    title: `Spans ${controls.width} column${controls.width === 1 ? '' : 's'}`,
+                    text: `${controls.width}`,
+                }),
+                button('', {
+                    className: 'button ghost icon-only', iconName: 'plus',
+                    title: controls.placeholder ? fixedTitle
+                        : controls.width >= controls.maxWidth ? `Maximum width is ${controls.maxWidth}` : 'Wider',
+                    disabled: controls.placeholder || controls.width >= controls.maxWidth,
+                    onClick: () => setCardColumns(gridProvider.id, controls.width + 1),
+                }),
                 button('', {className: 'button ghost icon-only card-row-remove', iconName: 'close', title: `Remove ${provider.title} from the popup`, onClick: () => removeCard(gridProvider.id)}));
         });
         tray.append(h('div', {class: 'tray-section'},
@@ -963,16 +986,15 @@ export function renderLayout(container) {
             ? 1
             : Math.min(1, Math.max(minScale, availableWidth / Math.max(1, grid.width)));
         canvas.dataset.scale = String(scale);
-        // The popup replica is scaled as a whole; counter-scale its text so the
-        // labels stay legible instead of shrinking with the geometry.
+        // The popup replica is scaled as a whole; counter-scale its text so
+        // the labels stay legible instead of shrinking with the geometry.
+        // Wrapped text balances wrap to the fixed cell height instead, so
+        // only single-line captions and reset countdowns are counter-scaled.
         const labelFloor = scale < 0.9 ? 1 / scale : 1;
-        for (const label of canvas.querySelectorAll('.layout-gauge-label')) {
-            if (label.dataset.fontSize)
-                label.style.fontSize = `${Number(label.dataset.fontSize) * labelFloor}px`;
-        }
-        for (const label of canvas.querySelectorAll('.layout-gauge-reset')) {
-            if (label.dataset.fontSize)
-                label.style.fontSize = `${Number(label.dataset.fontSize) * labelFloor}px`;
+        for (const caption of canvas.querySelectorAll(
+            '.layout-gauge .preview-gauge-label:not(.preview-gauge-wrap),'
+            + ' .layout-gauge .preview-gauge-reset')) {
+            caption.style.fontSize = `${caption.dataset.fontSize * labelFloor}px`;
         }
         stage.style.width = `${Math.round(grid.width * scale)}px`;
         stage.style.height = `${Math.round(Math.max(140, grid.height) * scale)}px`;
