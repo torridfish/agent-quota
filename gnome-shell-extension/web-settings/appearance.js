@@ -587,7 +587,7 @@ export function renderAppearance(container) {
                 saving.catch(() => {});
             })),
         row('Show user information',
-            'Display the signed-in account or email on each provider card.', userSwitch),
+            'Display the signed-in account or email on provider cards wider than one column.', userSwitch),
         row('Show organization name',
             'Include the Claude or Codex workspace name on Team and Business plans.', orgSwitch),
         row('Show reset time at 100%',
