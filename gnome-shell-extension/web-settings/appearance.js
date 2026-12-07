@@ -195,15 +195,15 @@ function liveSampleCard() {
             inner.append(card);
 
             const providerId = cardProviderId(provider.id);
-            const title = cardInfo(provider.id).title;
-            let plan = provider.placeholder ? title : (SAMPLE_PLANS[providerId] ?? title);
+            const providerName = cardInfo(provider.id).title;
+            let plan = provider.placeholder ? providerName : (SAMPLE_PLANS[providerId] ?? providerName);
             if (!provider.placeholder && (providerId === 'claude' || providerId === 'codex'))
                 plan = `${plan} (Acme)`;
-            const {title: headerTitle, user} = providerHeaderLabels(
+            const {title, user} = providerHeaderLabels(
                 {key: providerId, plan, user: 'you@example.com'}, headerOptions);
-            const singleColumnTitle = provider.w === 1 && Boolean(headerTitle);
-            const planLabel = headerTitle
-                ? h('span', {class: 'sample-plan', text: headerTitle, title: headerTitle}) : null;
+            const singleColumnTitle = provider.w === 1 && Boolean(title);
+            const planLabel = title
+                ? h('span', {class: 'sample-plan', text: title, title}) : null;
             const userLabel = user && !provider.placeholder
                 ? h('span', {class: 'sample-user', text: user}) : null;
             const header = h('div', {

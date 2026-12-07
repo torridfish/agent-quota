@@ -2356,6 +2356,7 @@ class ConfigErrorReportingTests(unittest.TestCase):
             path.write_text('enabled = ["copilot", "codex", "claude"]\n')
             app = self.app(path)
             app.providers = [{"id": provider} for provider in ("copilot", "codex", "claude")]
+            app.provider_ids = {"copilot", "codex", "claude"}
             app.backend.values["codex-workspace-options"] = ['{"id": "team", "label": "Codex Team"}']
 
             state = app.state()
