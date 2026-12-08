@@ -975,6 +975,24 @@ export async function saveSecret(provider, key, value) {
     }
 }
 
+/** Replace the saved OpenCode Go account list (keys are never returned). */
+export async function saveGoAccounts(accounts, expected = null) {
+    setSaving(1);
+    let succeeded = false;
+    try {
+        const response = await api.goAccounts(accounts, expected);
+        state.data.goAccounts = response.accounts;
+        state.data.goAccountsError = null;
+        succeeded = true;
+        return response.accounts;
+    } catch (error) {
+        showToast(error.message, true);
+        throw error;
+    } finally {
+        setSaving(-1, succeeded);
+    }
+}
+
 export async function stopServer() {
     try {
         await api.stop();

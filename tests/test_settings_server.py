@@ -33,6 +33,7 @@ spec.loader.exec_module(server)
 # settings_server puts the directory holding toml_edit.py on sys.path itself,
 # which is also what makes it importable from a checkout.
 toml_edit = importlib.import_module("toml_edit")
+go_accounts = importlib.import_module("go_accounts")
 
 _HOME = tempfile.TemporaryDirectory()
 # The lock directory comes from the home directory (XDG_CACHE_HOME is ignored),
@@ -219,6 +220,141 @@ class TomlValueTests(unittest.TestCase):
     def test_unsupported_type_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             server.toml_value({"nope": 1})
+
+
+class GoAccountStoreTests(unittest.TestCase):
+    def store(self, directory: Path, providers=None) -> "server.SecretStore":
+        return server.SecretStore(
+            providers or [{"id": "go", "title": "OpenCode Go"}], directory
+        )
+
+    def test_add_rename_remove_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = self.store(directory)
+            self.assertEqual(store.go_accounts(), [])
+            self.assertEqual(
+                store.set_go_accounts([{"key": "k1", "title": "Personal"}], []),
+                [{"index": 1, "title": "Personal"}],
+            )
+            self.assertEqual(
+                store.set_go_accounts([{"index": 1, "title": "Work"}, {"key": "k2"}],
+                    [{"index": 1, "title": "Personal"}]),
+                [{"index": 1, "title": "Work"}, {"index": 2, "title": "Go"}],
+            )
+            text = (directory / "go.conf").read_text(encoding="utf-8")
+            self.assertIn("GO_API_KEY_1=k1", text)
+            self.assertIn("GO_API_KEY_2=k2", text)
+            for account in store.go_accounts():
+                self.assertNotIn("key", account)
+            self.assertEqual(
+                store.set_go_accounts([], [{"index": 1, "title": "Work"}, {"index": 2, "title": "Go"}]),
+                [],
+            )
+            text = (directory / "go.conf").read_text(encoding="utf-8")
+            self.assertNotIn("GO_API_KEY_1", text)
+            self.assertNotIn("k1", text)
+
+    def test_unknown_index_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "unknown account index"):
+                store.set_go_accounts([{"index": 4, "title": "Work"}], [])
+
+    def test_bad_saved_title_names_its_account(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "go.conf").write_text(
+                "GO_API_KEY_1=k1\nGO_TITLE_1=ok\n"
+                f"GO_API_KEY_2=k2\nGO_TITLE_2={'x' * 50}\n",
+                encoding="utf-8",
+            )
+            store = self.store(directory)
+            expected = [
+                {"index": 1, "title": "ok"},
+                {"index": 2, "title": "x" * 50},
+            ]
+            with self.assertRaisesRegex(ValueError, r"account 2: .*longer than"):
+                store.set_go_accounts([{"index": 2, "title": "x" * 50}], expected)
+
+    def test_expected_is_required(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "expected must be"):
+                store.set_go_accounts([{"key": "k1", "title": "A"}])
+            store.set_go_accounts([{"key": "k1", "title": "A"}], [])
+            with self.assertRaisesRegex(ValueError, "expected must be"):
+                store.set_go_accounts([{"index": 1, "title": "B"}])
+
+    def test_duplicate_or_boolean_index_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            store.set_go_accounts(
+                [{"key": "k1", "title": "A"}, {"key": "k2", "title": "B"}], []
+            )
+            expected = [{"index": 1, "title": "A"}, {"index": 2, "title": "B"}]
+            with self.assertRaisesRegex(ValueError, "duplicate account index"):
+                store.set_go_accounts(
+                    [{"index": 1, "title": "A"}, {"index": 1, "title": "B"}], expected
+                )
+            with self.assertRaisesRegex(ValueError, "unknown account index"):
+                store.set_go_accounts([{"index": True, "title": "A"}], expected)
+
+    def test_new_account_needs_a_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "needs an API key"):
+                store.set_go_accounts([{"title": "Work"}], [])
+
+    def test_title_limits_are_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, r"new account: .*longer than"):
+                store.set_go_accounts([{"key": "k", "title": "x" * 41}], [])
+            with self.assertRaisesRegex(ValueError, r"new account: .*printable"):
+                store.set_go_accounts([{"key": "k", "title": "a\nb"}], [])
+            with self.assertRaisesRegex(ValueError, r"new account: .*printable"):
+                store.set_go_accounts([{"key": "k", "title": "a\u2028b"}], [])
+
+    def test_a_rejected_title_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = self.store(directory)
+            store.set_go_accounts([{"key": "k1", "title": "ok"}], [])
+            before = (directory / "go.conf").read_text(encoding="utf-8")
+            with self.assertRaises(ValueError):
+                store.set_go_accounts(
+                    [{"index": 1, "title": "ok"}, {"key": "k2", "title": "a\u2028b"}],
+                    [{"index": 1, "title": "ok"}],
+                )
+            self.assertEqual((directory / "go.conf").read_text(encoding="utf-8"), before)
+
+    def test_stale_expected_list_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            store.set_go_accounts([{"key": "k1", "title": "A"}], [])
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                store.set_go_accounts([], [{"index": 1, "title": "B"}])
+            self.assertEqual(
+                store.set_go_accounts([{"index": 1, "title": "C"}], [{"index": 1, "title": "A"}]),
+                [{"index": 1, "title": "C"}],
+            )
+
+    def test_account_limit_is_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "at most"):
+                store.set_go_accounts(
+                    [{"key": f"k{index}"} for index in range(go_accounts.MAX_ACCOUNTS + 1)],
+                    [],
+                )
+
+    def test_provider_without_go_has_no_accounts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp), providers=[{"id": "zai"}])
+            self.assertEqual(store.go_accounts(), [])
+            with self.assertRaisesRegex(ValueError, "not a known provider"):
+                store.set_go_accounts([])
 
 
 class GnomeSectionTests(unittest.TestCase):
@@ -3016,7 +3152,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 6)
+        self.assertEqual(server.SERVER_VERSION, 7)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)

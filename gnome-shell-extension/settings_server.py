@@ -65,6 +65,11 @@ from toml_edit import (  # noqa: E402
     toml_string,
     toml_value,
 )
+from go_accounts import (  # noqa: E402
+    load_saved_accounts,
+    public_accounts,
+    update_go_accounts,
+)
 
 GIO_IMPORT_ERROR: Exception | None = None
 try:
@@ -83,9 +88,10 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # Bumped whenever the HTTP API changes in a way the bundled page depends on, so
 # that prefs.js (which reads this very line from the installed file) restarts a
 # server that outlived a reinstall.  Bumped for the [display] threshold keys in
-# state()'s settings, the topbarMetricOptions list the Appearance page uses, and
-# the shared /reset-display.js preview asset.
-SERVER_VERSION = 6
+# state()'s settings, the topbarMetricOptions list the Appearance page uses, the
+# shared /reset-display.js preview asset, and the goAccounts state plus
+# /api/go-accounts endpoint.
+SERVER_VERSION = 7
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -462,6 +468,44 @@ class SecretStore:
                 # file's other settings and comments.  It was left untouched.
                 raise CredentialFileError(str(error)) from error
         return bool(value.strip())
+
+    def _go_path(self) -> Path:
+        return self._file("go")
+
+    def go_accounts(self) -> list[dict]:
+        """Saved OpenCode Go accounts, titles resolved, keys never included."""
+        if "go" not in self.by_id:
+            return []
+        try:
+            accounts = load_saved_accounts(self._go_path())
+        except (OSError, UnicodeDecodeError) as error:
+            raise CredentialFileError(
+                f"{self._go_path()} could not be read: {error}"
+            ) from error
+        return public_accounts(accounts)
+
+    def set_go_accounts(self, entries: object, expected: object = None) -> list[dict]:
+        """Replace the saved OpenCode Go account list.
+
+        Each entry keeps an existing account by ``index`` (with a new title),
+        or adds one with a new ``key``.  Accounts not listed are removed, and
+        their lines are deleted from go.conf.  An empty list reverts the provider
+        to the single key in opencode's auth.json.  Keys are never returned.
+
+        ``expected`` is the account list the page rendered (index and title).
+        When it no longer matches the file, the request is refused instead of
+        applying an index-based edit to a different account.  The merge runs
+        inside the credential-file lock, so a concurrent CLI write cannot be
+        overwritten by a stale read.
+        """
+        if "go" not in self.by_id:
+            raise ValueError("go is not a known provider")
+        with WRITE_LOCK:
+            ensure_private_dir(self.directory)
+            try:
+                return update_go_accounts(entries, expected, self._go_path())
+            except SecretFileUnreadable as error:
+                raise CredentialFileError(str(error)) from error
 
 
 def _normalize_display_pair(warning: int, critical: int) -> tuple[int, int]:
@@ -1245,6 +1289,12 @@ class App:
         with self._error_lock:
             data, problem = self._read_config()
             config_error = self._classify_config_error(data is not None or problem is not None, problem)
+        try:
+            go_accounts = self.secrets.go_accounts()
+            go_accounts_error = None
+        except CredentialFileError as error:
+            go_accounts = []
+            go_accounts_error = str(error)
         return {
             "version": SERVER_VERSION,
             "settings": values,
@@ -1256,6 +1306,8 @@ class App:
                 for provider in self.providers
                 if provider.get("secret")
             },
+            "goAccounts": go_accounts,
+            "goAccountsError": go_accounts_error,
             "metricOptions": metric_options(values.get("metric-options", [])),
             "topbarMetricOptions": topbar_metric_options(values.get("topbar-metric-options", [])),
             "workspaces": workspace_options(values.get("codex-workspace-options", [])),
@@ -1617,6 +1669,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("provider, key, and value are required")
                 configured = self.app.secrets.set(provider, key, value)
                 self._json(HTTPStatus.OK, {"configured": configured})
+                return
+            if route == "/api/go-accounts":
+                accounts = self.app.secrets.set_go_accounts(
+                    payload.get("accounts"), payload.get("expected")
+                )
+                self._json(HTTPStatus.OK, {"accounts": accounts})
                 return
             if route == "/api/stop":
                 self._json(HTTPStatus.OK, {"ok": True})

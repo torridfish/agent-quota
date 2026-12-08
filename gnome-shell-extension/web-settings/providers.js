@@ -3,6 +3,7 @@ import {
     followsConfigFile,
     providerSelectionSettings,
     saveChange,
+    saveGoAccounts,
     saveSecret,
     saveSetting,
     showToast,
@@ -26,6 +27,9 @@ import {
 
 // Which provider cards are expanded survives re-renders (e.g. after a save).
 const openIds = new Set();
+// A Go account write is in flight. Module scope so a re-render cannot reset
+// it and let a second request carry a stale expected list.
+let goAccountsBusy = false;
 
 const REFRESH_PRESETS = [
     [30, '30 seconds'],
@@ -49,6 +53,14 @@ function signInBrowserText(browser) {
 
 /** One short line saying how this provider authenticates, and whether it is ready. */
 function connectionSummary(provider) {
+    if (provider.id === 'go') {
+        if (state.data.goAccountsError)
+            return {text: 'go.conf could not be read', tone: 'warn'};
+        const count = state.data.goAccounts?.length ?? 0;
+        if (count)
+            return {text: `${count} account${count === 1 ? '' : 's'} from go.conf`, tone: ''};
+        return {text: 'Single key from opencode auth.json', tone: 'muted'};
+    }
     if (provider.secret) {
         const configured = Boolean(state.data.secrets[provider.id]);
         if (configured)
@@ -186,6 +198,166 @@ function browserEditor(provider) {
         }));
 }
 
+function goAccountsEditor() {
+    const accounts = state.data.goAccounts ?? [];
+    // The page's view of the list, sent with every write so a stale tab cannot
+    // edit a different account after the indexes were renumbered.
+    const expected = () => accounts.map(account => ({index: account.index, title: account.title}));
+    // Titles here are the resolved ones, so saving a row makes its default
+    // explicit; that keeps the title stable when another account is removed.
+    const keptEntries = list => list.map(account => ({index: account.index, title: account.title}));
+    // One write at a time: a second request would carry the expected list from
+    // before the first one landed and be refused as stale.
+    const mark = (node, baseDisabled = false) => {
+        node.dataset.goAccountControl = '1';
+        node.dataset.goDisabled = baseDisabled ? '1' : '0';
+        node.disabled = baseDisabled || goAccountsBusy;
+        return node;
+    };
+    const setBusy = value => {
+        goAccountsBusy = value;
+        for (const control of document.querySelectorAll('[data-go-account-control]'))
+            control.disabled = value || control.dataset.goDisabled === '1';
+    };
+    const once = async action => {
+        if (goAccountsBusy)
+            return;
+        setBusy(true);
+        try {
+            await action();
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const accountRows = accounts.map(account => {
+        const input = h('input', {
+            type: 'text',
+            value: account.title,
+            maxlength: 40,
+            'aria-label': `Title for OpenCode Go account ${account.index}`,
+        });
+        const rename = mark(button('Rename', {
+            className: 'button',
+            onClick: () => once(async () => {
+                const title = input.value.trim();
+                if (!title) {
+                    showToast('Enter a title first.', true);
+                    return;
+                }
+                try {
+                    await saveGoAccounts(keptEntries(accounts).map(entry =>
+                        entry.index === account.index ? {...entry, title} : entry), expected());
+                    showToast(`Account ${account.index} renamed to ${title}.`);
+                    rerender();
+                } catch (_error) {
+                    // saveGoAccounts already surfaced the error.
+                }
+            }),
+        });
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter')
+                rename.click();
+        });
+        return h('div', {class: 'row sub-row'},
+            h('div', {class: 'row-copy'},
+                h('div', {class: 'row-title', text: `Account ${account.index}`}),
+                h('div', {class: 'row-desc', text: 'API key saved. The title is shown on its popup card.'})),
+            h('div', {class: 'secret-controls'},
+                input,
+                rename,
+                mark(button('Remove', {
+                    className: 'button danger',
+                    onClick: () => once(async () => {
+                        try {
+                            await saveGoAccounts(keptEntries(accounts)
+                                .filter(entry => entry.index !== account.index), expected());
+                            showToast(`Account ${account.index} removed.`);
+                            rerender();
+                        } catch (_error) {
+                            // saveGoAccounts already surfaced the error.
+                        }
+                    }),
+                })));
+    });
+
+    const keyInput = h('input', {
+        type: 'password',
+        placeholder: 'Paste API key',
+        autocomplete: 'new-password',
+        spellcheck: false,
+    });
+    const titleInput = h('input', {
+        type: 'text',
+        placeholder: 'Title (optional)',
+        maxlength: 40,
+    });
+    const add = mark(button('Add account', {
+        className: 'button primary',
+        onClick: () => once(async () => {
+            const key = keyInput.value.trim();
+            if (!key) {
+                showToast('Paste an API key first.', true);
+                return;
+            }
+            const title = titleInput.value.trim();
+            try {
+                await saveGoAccounts([
+                    ...keptEntries(accounts),
+                    title ? {key, title} : {key},
+                ], expected());
+                showToast('OpenCode Go account added.');
+                rerender();
+            } catch (_error) {
+                // saveGoAccounts already surfaced the error.
+            }
+        }),
+    }), Boolean(state.data.goAccountsError));
+    keyInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter')
+            add.click();
+    });
+    titleInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter')
+            add.click();
+    });
+
+    const errorRow = state.data.goAccountsError
+        ? row('Account file', state.data.goAccountsError, statusPill('Error', 'warn'))
+        : null;
+    const count = accounts.length;
+    return h('div', {class: 'workspace-group'},
+        row('OpenCode Go accounts',
+            state.data.goAccountsError
+                ? 'go.conf could not be read. Fix its permissions or contents, then reload.'
+                : count
+                    ? `${count} key${count === 1 ? '' : 's'} saved in ~/.config/agent-quota/go.conf.`
+                    : 'No extra keys saved: the single key in opencode auth.json is used.',
+            state.data.goAccountsError
+                ? null
+                : count
+                    ? mark(button('Use auth.json only', {
+                        className: 'button ghost',
+                        onClick: () => once(async () => {
+                            try {
+                                await saveGoAccounts([], expected());
+                                showToast('Saved OpenCode Go accounts removed.');
+                                rerender();
+                            } catch (_error) {
+                                // saveGoAccounts already surfaced the error.
+                            }
+                        }),
+                    }))
+                : null),
+        errorRow,
+        accountRows,
+        h('div', {class: 'row sub-row'},
+            h('div', {class: 'row-copy'},
+                h('div', {class: 'row-title', text: 'Add an account'}),
+                h('div', {class: 'row-desc', text: 'Each key becomes its own card, titled by you.'})),
+            h('div', {class: 'secret-controls'}, keyInput, titleInput, add)));
+}
+
 function providerBody(provider) {
     const parts = [];
     if (provider.login) {
@@ -221,6 +393,8 @@ function providerBody(provider) {
         parts.push(browser);
     if (provider.secret)
         parts.push(secretEditor(provider));
+    if (provider.id === 'go')
+        parts.push(goAccountsEditor());
     if (provider.id === 'codex')
         parts.push(workspaceEditor());
     return h('div', {class: 'provider-body'}, parts);
