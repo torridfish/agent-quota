@@ -530,6 +530,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                 mock.patch.object(agent_quota.sys, "stderr", stderr), \
                 mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
                 mock.patch.object(agent_quota.Confirm, "ask", return_value=True) as ask:
             # A stale snapshot from before the edit must not feed the prompts.
             stale = agent_quota._ConfigSnapshot(path, {"enabled": ["codex"]}, None)
@@ -554,6 +555,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
         with mock.patch.object(agent_quota, "CONFIG_PATH", path), \
                 mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
                 mock.patch.object(agent_quota.Confirm, "ask", side_effect=ask):
             self.assertEqual(agent_quota.run_setup(), 0)
         enable_defaults = [value for prompt, value in defaults.items() if prompt.startswith("  Enable ")]
@@ -578,6 +580,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                 mock.patch.object(agent_quota, "render_tables",
                                   side_effect=lambda s, show_user: rendered.append(show_user)), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
                 mock.patch.object(agent_quota, "Console", return_value=console), \
                 mock.patch.object(agent_quota.Confirm, "ask", side_effect=ask), \
                 mock.patch.object(agent_quota.sys.stdin, "isatty", return_value=True), \
