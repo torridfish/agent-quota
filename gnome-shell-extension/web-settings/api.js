@@ -82,6 +82,9 @@ export const api = {
     settingsBatch: settings => request('/api/settings/batch', {method: 'POST', body: {settings}}),
     layout: (layout, settings) => request('/api/layout', {method: 'POST', body: {layout, settings}}),
     secret: (provider, key, value) => request('/api/secret', {method: 'POST', body: {provider, key, value}}),
+    // Replace-all: entries keep an existing account by index or add one with a key.
+    // `expected` is the list the page rendered, so the server can refuse a stale edit.
+    goAccounts: (accounts, expected) => request('/api/go-accounts', {method: 'POST', body: {accounts, expected}}),
     health: () => request('/api/health'),
     stop: async () => {
         const result = await request('/api/stop', {method: 'POST', body: {}});

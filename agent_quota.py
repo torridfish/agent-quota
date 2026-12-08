@@ -93,7 +93,8 @@ PROVIDER_META: dict[str, ProviderMeta] = {
     ),
     "go": ProviderMeta(
         "OpenCode",
-        "OpenCode Go 5h / 7d / monthly subscription usage (opencode auth)",
+        "OpenCode Go 5h / 7d / monthly subscription usage "
+        "(auth.json, or multiple keys in go.conf)",
         "usage",
     ),
     "zen": ProviderMeta(
@@ -602,6 +603,10 @@ def _plan_go(raw: dict) -> str:
     identity = raw.get("identity") or {}
     value = identity.get("plan")
     if value not in (None, ""):
+        # A user-chosen account title is shown verbatim; only the plan label
+        # from auth.json goes through the plan-name formatting.
+        if identity.get("workspace_id"):
+            return str(value)
         return _format_plan_value(value)
     # OpenCode "Go" is the plan label for this provider.
     return "Go"
@@ -1200,6 +1205,93 @@ def _maybe_prompt_for_provider_secret(console: Console, meta: ProviderMeta) -> N
     console.print(f"  [green]✓ saved[/] [dim]{meta.secret_path}[/]")
 
 
+def _maybe_prompt_for_go_accounts(console: Console) -> None:
+    """Prompt for one or more OpenCode Go keys, each with a card title."""
+    from go_accounts import (
+        GO_CONFIG_PATH,
+        MAX_ACCOUNTS,
+        account_titles,
+        check_title,
+        load_saved_accounts,
+        save_go_accounts,
+    )
+
+    try:
+        saved = load_saved_accounts()
+    except (OSError, UnicodeDecodeError) as exc:
+        console.print(f"  [red]✗[/] could not read go.conf: {exc}")
+        return
+    if saved:
+        console.print(
+            f"  [dim]Saved OpenCode Go accounts: {', '.join(account_titles(saved))}[/]"
+        )
+
+    if not Confirm.ask(
+        "  Replace all saved OpenCode Go API keys? "
+        "(opencode auth.json is used when none are saved)",
+        default=False,
+    ):
+        return
+
+    accounts: list[dict] = []
+    console.print(
+        "  [dim]Enter each API key and a title. Leave the key blank to finish.[/]"
+    )
+    while len(accounts) < MAX_ACCOUNTS:
+        number = len(accounts) + 1
+        used_keys = {account["key"] for account in accounts}
+        while True:
+            key = Prompt.ask(
+                f"  API key {number}", password=True, default="", show_default=False
+            ).strip()
+            if not key:
+                break
+            if key in used_keys:
+                console.print("  [red]✗[/] this API key is already entered")
+                continue
+            try:
+                toml_edit.check_secret_value(key)
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+                continue
+            break
+        if not key:
+            break
+        # Same first-free default as the display layer, so leaving it blank
+        # never creates a duplicate title.
+        default_title = account_titles([
+            *accounts, {"title": "", "index": number}
+        ])[-1]
+        used = {account["title"] for account in accounts}
+        while True:
+            try:
+                title = check_title(
+                    Prompt.ask(f"  Title {number}", default=default_title)
+                ) or default_title
+                if title in used:
+                    raise ValueError(f"title already used: {title}")
+                break
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+        accounts.append({"key": key, "title": title})
+
+    if not accounts and not saved:
+        console.print("  [yellow]No change.[/]")
+        return
+    if not accounts and not Confirm.ask(
+        "  Remove all saved OpenCode Go accounts?", default=False
+    ):
+        console.print("  [yellow]No change.[/]")
+        return
+
+    try:
+        save_go_accounts(accounts)
+    except (ConfigError, OSError, ValueError) as exc:
+        console.print(f"  [red]✗[/] {exc}")
+        return
+    console.print(f"  [green]✓ saved[/] [dim]{GO_CONFIG_PATH}[/]")
+
+
 def run_setup() -> int:
     """Interactive picker for enabled providers. Writes config.toml and returns 0."""
     console = Console()
@@ -1235,7 +1327,10 @@ def run_setup() -> int:
         console.print(f"  [bold]{name:<8}[/]  [dim]{desc}[/]")
         if Confirm.ask(f"  Enable {name}?", default=key in existing):
             enabled.append(key)
-            _maybe_prompt_for_provider_secret(console, meta)
+            if key == "go":
+                _maybe_prompt_for_go_accounts(console)
+            else:
+                _maybe_prompt_for_provider_secret(console, meta)
         console.print()
 
     if not enabled:
@@ -1361,6 +1456,24 @@ def fetch_one(
     statuses: list[ProviderStatus] = []
     for raw_item in raw_items:
         item_status = ProviderStatus(key=key, name=prov.name, mode=prov.mode)
+        raw_error = raw_item.get("_error") if isinstance(raw_item, dict) else None
+        if isinstance(raw_error, dict):
+            # One account failed while the others answered: keep its card and
+            # show the reason instead of dropping it from the list.
+            message = str(raw_error.get("message") or "fetch failed")
+            item_status.state = _classify(RuntimeError(message))
+            item_status.error = message.splitlines()[0][:120]
+            identity = raw_item.get("identity") or {}
+            item_status.workspace_id = str(identity.get("workspace_id") or "")
+            item_status.source = str(
+                raw_item.get("source") or identity.get("source") or ""
+            )
+            if prov.plan:
+                item_status.plan = prov.plan(raw_item)
+            if prov.user:
+                item_status.user = prov.user(raw_item)
+            statuses.append(item_status)
+            continue
         try:
             item_status.metrics = _apply_provider_constraints(prov.adapt(raw_item))
             if isinstance(raw_item, dict):

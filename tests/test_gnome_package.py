@@ -72,6 +72,12 @@ class GnomePackageTests(unittest.TestCase):
         self.assertIn("toml_edit", (EXTENSION_DIR / "settings_server.py").read_text())
         self.assertTrue((REPO / "toml_edit.py").is_file())
         self.assertIn('"toml_edit.py"', (REPO / "pyproject.toml").read_text())
+        # The server also imports the shared Go account helper.
+        self.assertIn("go_accounts.py", packaged)
+        self.assertRegex(INSTALLER.read_text(), r'cp [^\n]*"\$\{repo_dir\}/go_accounts\.py"')
+        self.assertIn("go_accounts", (EXTENSION_DIR / "settings_server.py").read_text())
+        self.assertTrue((REPO / "go_accounts.py").is_file())
+        self.assertIn('"go_accounts.py"', (REPO / "pyproject.toml").read_text())
         # The launcher points at the packaged server and web directory.
         prefs = (EXTENSION_DIR / "prefs.js").read_text()
         self.assertIn("settings_server.py", prefs)

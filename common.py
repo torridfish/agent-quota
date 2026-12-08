@@ -25,10 +25,21 @@ CACHE_TTL = 60  # Cache valid for 60 seconds
 T = TypeVar("T")
 
 
+def _effective_ttl(ttl: int, ttl_for: Callable[[object], int] | None, data: object) -> int:
+    """The shorter of the cache TTL and the entry's own TTL, if it has one."""
+    if ttl_for is None:
+        return ttl
+    try:
+        return min(ttl, ttl_for(data))
+    except Exception:
+        return ttl
+
+
 def get_cached_or_fetch(
     cache_name: str,
     fetch_func: Callable[[], T],
-    ttl: int = CACHE_TTL
+    ttl: int = CACHE_TTL,
+    ttl_for: Callable[[T], int] | None = None,
 ) -> T:
     """
     Get data from cache if fresh, otherwise fetch and cache.
@@ -40,6 +51,9 @@ def get_cached_or_fetch(
         cache_name: Name of cache file (e.g., "claude", "codex")
         fetch_func: Function to call to fetch fresh data
         ttl: Cache time-to-live in seconds
+        ttl_for: Optional per-entry TTL. Called with the cached value; the
+            smaller of it and `ttl` decides freshness. Used for results that
+            should expire sooner, such as an error that deserves a retry.
 
     Returns:
         Cached or freshly fetched data
@@ -52,14 +66,19 @@ def get_cached_or_fetch(
     # Check if cache is fresh
     if cache_file.exists():
         cache_age = time.time() - cache_file.stat().st_mtime
-        if cache_age < ttl:
-            # Cache is fresh, use it
-            try:
-                with open(cache_file, 'r') as f:
-                    return cast(T, json.load(f))
-            except Exception:
-                # Cache file corrupted, proceed to fetch
-                pass
+        cached: T | None = None
+        loaded = False
+        try:
+            with open(cache_file, 'r') as f:
+                cached = cast(T, json.load(f))
+            loaded = True
+        except Exception:
+            # Cache file corrupted, proceed to fetch
+            pass
+        if loaded:
+            effective_ttl = _effective_ttl(ttl, ttl_for, cached)
+            if cache_age < effective_ttl:
+                return cached  # type: ignore[return-value]
 
     # Check if another process is already updating
     if updating_file.exists():
@@ -71,12 +90,16 @@ def get_cached_or_fetch(
                 time.sleep(0.5)
                 if cache_file.exists():
                     cache_age = time.time() - cache_file.stat().st_mtime
-                    if cache_age < ttl + 10:  # Accept slightly older cache when waiting
-                        try:
-                            with open(cache_file, 'r') as f:
-                                return cast(T, json.load(f))
-                        except Exception:
-                            pass
+                    try:
+                        with open(cache_file, 'r') as f:
+                            waiting_data = json.load(f)
+                    except Exception:
+                        continue
+                    effective_ttl = _effective_ttl(ttl, ttl_for, waiting_data)
+                    # A forced refresh (ttl=0) never accepts the other
+                    # process's cache; it waits, then fetches itself.
+                    if effective_ttl > 0 and cache_age < effective_ttl + 10:
+                        return cast(T, waiting_data)
 
     # Need to fetch fresh data
     # Create updating marker

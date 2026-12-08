@@ -103,7 +103,7 @@ Open **Settings** at the bottom of the popup, or run `gnome-extensions prefs age
 | **GitHub Copilot** | GitHub PAT or browser cookies | Monthly included Copilot quota and remaining allowance |
 | **Z.ai** | API token (web JWT or GLM Coding Plan key) | Quota windows and remaining allowance |
 | **Gemini (Antigravity)** | `agy` OAuth credentials | 5-hour and 7-day windows for Gemini, C/C, and other supported pools |
-| **OpenCode Go** | `opencode auth login` | 5-hour, 7-day, and 30-day windows |
+| **OpenCode Go** | `opencode auth login`, or several API keys in `go.conf` | 5-hour, 7-day, and 30-day windows per account |
 | **OpenCode Zen** | Browser cookies | Workspace credit balance |
 | **OpenRouter** | Management API key | Credit balance |
 | **DeepSeek** | API key | Prepaid credit balance |
@@ -120,7 +120,7 @@ Pay-as-you-go balances are secondary to subscription windows, but remain first-c
 | Copilot | Put a GitHub PAT with **Plan (read)** permission in `~/.config/agent-quota/copilot.conf`, or be logged into github.com for org-managed Copilot. |
 | Z.ai | Put a web JWT or GLM Coding Plan API key in `~/.config/agent-quota/zai.conf`. |
 | Gemini (Antigravity) | Be signed in through the `agy` CLI. No token file is needed; expired access tokens are refreshed from `agy`'s embedded OAuth client credentials and cached under `~/.cache/agent-quota/`. |
-| OpenCode Go | Run `opencode auth login` once; the key is read from `~/.local/share/opencode/auth.json`. |
+| OpenCode Go | Run `opencode auth login` once; the key is read from `~/.local/share/opencode/auth.json`. For several accounts, add keys to `~/.config/agent-quota/go.conf` (see below). |
 | OpenCode Zen | Be logged into [opencode.ai](https://opencode.ai/zen). |
 | OpenRouter | Put a management key in `~/.config/agent-quota/openrouter.conf`. |
 | DeepSeek | Put an API key in `~/.config/agent-quota/deepseek.conf`. |
@@ -218,6 +218,19 @@ The credentials are intentionally not shipped with `agent-quota`; publishing an 
 Standard-seat Codex reports its included 5-hour and 7-day windows. When workspace spend controls expose one, it also shows the monthly credit allowance used after included usage is exhausted. Legacy usage-based Codex seats have no included windows, so the workspace credit allowance replaces them. Both seat types use `Business (<workspace name>)` for the plan label.
 
 After Codex has loaded once, open **Providers → Codex → Displayed workspaces** in the browser settings page to choose which ChatGPT workspaces appear in the popup. Leaving every detected workspace selected preserves the default behaviour and automatically includes newly discovered workspaces.
+
+### OpenCode Go accounts
+
+By default the Go provider reads the single key that `opencode auth login` stores in `~/.local/share/opencode/auth.json`. To show several subscriptions at once, list each key in `~/.config/agent-quota/go.conf`:
+
+```ini
+GO_API_KEY_1=sk-...
+GO_TITLE_1=Personal
+GO_API_KEY_2=sk-...
+GO_TITLE_2=Work
+```
+
+Each key becomes its own card. `GO_TITLE_<n>` is the card title and must be unique; without it the first free `Go N` is used. `agent-quota setup`, or **Providers → OpenCode** in the GNOME settings page, writes this file for you and asks for a title with every key. The editors add up to 10 accounts; more keys in the file are still shown. Stale spellings such as `GO_API_KEY_0` or `GO_API_KEY_01` are ignored and removed on the next save.
 
 ### OpenCode Zen workspace
 
