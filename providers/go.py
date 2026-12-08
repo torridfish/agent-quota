@@ -25,6 +25,12 @@ from pathlib import Path
 from curl_cffi import requests
 
 from common import format_eta, get_cached_or_fetch
+from go_accounts import (
+    account_titles as go_account_titles,
+    key_fingerprint,
+    load_saved_accounts,
+    workspace_ids as _workspace_ids,
+)
 
 
 GO_DOMAIN = "opencode.ai"
@@ -36,12 +42,33 @@ BASE_HEADERS = {
 }
 
 CACHE_TTL = 120
+# A result with a failed account is retried much sooner than a good one, so a
+# transient error does not sit on the card for the full TTL.
+ERROR_TTL = 15
 REQUEST_TIMEOUT = 25
 MAX_REQUEST_ATTEMPTS = 3
 
 # auth.json keys tried in order; "opencode" holds the same key value but
 # "opencode-go" is the canonical name for Go plan credentials.
 _AUTH_ENTRIES = ("opencode-go", "opencode")
+
+# Multi-account credentials live in go_accounts.py, shared with the GNOME
+# settings server (which cannot import this module: it pulls in curl_cffi).
+
+
+def load_go_accounts(
+    config_path: Path | None = None, *, fallback_to_auth: bool = True
+) -> list[dict]:
+    """OpenCode Go accounts, from go.conf first and auth.json as the fallback.
+
+    Each item is ``{"key", "title", "index"}``; an empty title means "use the
+    default" (the plan name, or `Go <n>` for later accounts).  With no saved
+    keys the single auth.json key is used, keeping the old behaviour.
+    """
+    accounts = load_saved_accounts(config_path)
+    if accounts or not fallback_to_auth:
+        return accounts
+    return [{"key": _load_api_key(), "title": "", "index": 1, "source": "auth.json"}]
 
 
 class _FatalUsageError(RuntimeError):
@@ -127,21 +154,23 @@ def _parse_usage_payload(payload: object) -> dict[str, dict]:
     return windows
 
 
-def _api_identity() -> dict:
-    # The usage endpoint does not expose workspace/team details; the plan
-    # label is all the CLI needs (agent_quota defaults to "Go" anyway).
+def _api_identity(title: str = "Go", workspace_id: str = "", fingerprint: str = "") -> dict:
+    # The usage endpoint does not expose workspace/team details; the saved
+    # account title is the only identity the CLI needs.  The fingerprint lets
+    # the cache notice a replaced key without storing the key itself.
     return {
-        "plan": "Go",
+        "plan": title,
         "team_name": "",
         "organization_id": "",
         "user_name": "",
         "account_name": "",
         "source": "official_api",
+        "workspace_id": workspace_id,
+        "key_fingerprint": fingerprint,
     }
 
 
-def _fetch_go_usage_uncached() -> dict:
-    api_key = _load_api_key()
+def _fetch_account_windows(api_key: str) -> dict[str, dict]:
     headers = {
         **BASE_HEADERS,
         "Authorization": f"Bearer {api_key}",
@@ -179,7 +208,7 @@ def _fetch_go_usage_uncached() -> dict:
                 reset_at = window.get("reset_at")
                 if reset_at:
                     window["reset_in_sec"] = max(0, int(reset_at - fetched_at))
-            return {"workspace": "", "windows": windows, "identity": _api_identity()}
+            return windows
         except _FatalUsageError:
             raise
         except Exception as e:
@@ -193,10 +222,81 @@ def _fetch_go_usage_uncached() -> dict:
     raise RuntimeError(f"Request failed: {last_error}")
 
 
-def get_go_usage(browsers: list[str] | None = None) -> dict:
+def _fetch_go_usage_uncached(accounts: list[dict] | None = None) -> list[dict]:
+    accounts = accounts if accounts is not None else load_go_accounts()
+    titles = go_account_titles(accounts)
+    workspace_ids = _workspace_ids(accounts, titles)
+    usages: list[dict] = []
+    for account, title, workspace_id in zip(accounts, titles, workspace_ids):
+        fingerprint = key_fingerprint(str(account["key"]))
+        try:
+            windows = _fetch_account_windows(account["key"])
+        except Exception as e:
+            # One rejected key must not hide the other accounts.  Keep one
+            # item per account so the cache stays valid and the failed card
+            # can show its own error instead of disappearing.
+            usages.append(
+                {
+                    "workspace": workspace_id,
+                    "windows": {},
+                    "identity": _api_identity(title, workspace_id, fingerprint),
+                    "_error": {"message": str(e)},
+                }
+            )
+            continue
+        usages.append(
+            {
+                "workspace": workspace_id,
+                "windows": windows,
+                "identity": _api_identity(title, workspace_id, fingerprint),
+            }
+        )
+    return usages
+
+
+def _cache_matches(data: object, expected: list[tuple[str, str, str]]) -> bool:
+    if not isinstance(data, list) or len(data) != len(expected):
+        return False
+    for item, (title, workspace_id, fingerprint) in zip(data, expected):
+        identity = item.get("identity") if isinstance(item, dict) else None
+        if not isinstance(identity, dict):
+            return False
+        if identity.get("plan") != title:
+            return False
+        if str(identity.get("workspace_id") or "") != workspace_id:
+            return False
+        if str(identity.get("key_fingerprint") or "") != fingerprint:
+            return False
+    return True
+
+
+def _has_error(data: object) -> bool:
+    return isinstance(data, list) and any(
+        isinstance(item, dict) and "_error" in item for item in data
+    )
+
+
+def _ttl_for(data: list[dict]) -> int:
+    return ERROR_TTL if _has_error(data) else CACHE_TTL
+
+
+def get_go_usage(browsers: list[str] | None = None) -> list[dict]:
     # ``browsers`` is accepted for call-site compatibility with the old
     # cookie-based scraper; the official API does not use browser cookies.
-    return get_cached_or_fetch("go", _fetch_go_usage_uncached, ttl=CACHE_TTL)
+    accounts = load_go_accounts()
+    titles = go_account_titles(accounts)
+    expected = [
+        (title, workspace_id, key_fingerprint(str(account["key"])))
+        for account, title, workspace_id in zip(accounts, titles, _workspace_ids(accounts, titles))
+    ]
+    def fetch():
+        return _fetch_go_usage_uncached(accounts)
+
+    data = get_cached_or_fetch("go", fetch, ttl=CACHE_TTL, ttl_for=_ttl_for)
+    if not _cache_matches(data, expected):
+        # Accounts, titles or keys changed since the cache was written.
+        data = get_cached_or_fetch("go", fetch, ttl=0, ttl_for=_ttl_for)
+    return data
 
 
 def _go_window_label(key: str) -> str:
@@ -228,7 +328,7 @@ def go_usage_windows(usage: dict) -> list[tuple[str, dict]]:
     ]
 
 
-def print_cli(usage: dict) -> None:
+def _print_one(usage: dict) -> None:
     identity = usage.get("identity") if isinstance(usage, dict) else None
     if isinstance(identity, dict):
         plan = identity.get("plan") or "Unknown"
@@ -245,6 +345,18 @@ def print_cli(usage: dict) -> None:
         status = "" if w["status"] == "ok" else f" [{w['status']}]"
         remaining = max(0.0, 100.0 - float(w["usage_percent"]))
         print(f"{label:<8} : {round(remaining):>3}% remaining{status}  (Reset in {reset})")
+
+
+def print_cli(usage: dict | list[dict]) -> None:
+    items = usage if isinstance(usage, list) else [usage]
+    for position, item in enumerate(items):
+        if len(items) > 1:
+            identity = item.get("identity") if isinstance(item, dict) else None
+            title = (identity or {}).get("plan") or f"Account {position + 1}"
+            if position:
+                print()
+            print(f"== {title} ==")
+        _print_one(item)
 
 
 def main() -> None:
