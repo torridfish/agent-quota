@@ -292,7 +292,7 @@ uv run agent-quota
 
 # run the full test suite
 uv run python -m unittest discover -s tests
-node --test tests/test_gnome_helpers.mjs tests/test_layout_model.mjs
+node --test tests/*.mjs
 ```
 
 Each provider also has a standalone debug CLI:
