@@ -17,7 +17,7 @@ import re
 import stat
 import tempfile
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -359,17 +359,35 @@ def upsert_secret_value(text: str, key: str, value: str) -> str:
     return join_lines(kept, newline)
 
 
-def save_secret_value(path: Path, key: str, value: str, header: str = DEFAULT_SECRET_HEADER) -> None:
-    """Set one `KEY=value` in a provider credential file (the one writer CLI and server share).
+def save_secret_values(path: Path, values: dict[str, str], header: str = DEFAULT_SECRET_HEADER) -> None:
+    """Set several `KEY=value` lines in one locked, atomic read-modify-write.
 
-    The read-modify-write runs under the advisory :func:`file_lock` and replaces
-    the file atomically with mode 0600, resolving a symlinked path first.  The
-    file is read with ``newline=""`` so CRLF endings survive.  Only a missing
-    file starts from `header`; any other read failure raises
-    :class:`SecretFileUnreadable` and leaves the file untouched.  A value
-    spanning several lines raises ValueError.
+    Same guarantees as :func:`save_secret_value`, but a file holding an account
+    list is never left half updated: every value is validated first, and the
+    file is replaced once with all assignments applied.
     """
-    check_secret_value(value)
+    for value in values.values():
+        check_secret_value(value)
+
+    def edit(text: str) -> str:
+        for key, value in values.items():
+            text = upsert_secret_value(text, key, value)
+        return text
+
+    edit_secret_file(path, edit, header)
+
+
+def edit_secret_file(
+    path: Path, edit: Callable[[str], str], header: str = DEFAULT_SECRET_HEADER
+) -> None:
+    """Apply `edit` to a credential file under one lock, then replace it atomically.
+
+    The callback receives the current text (or `header` for a missing file) and
+    returns the new text, so a read-compute-write sequence cannot interleave
+    with another process.  The result keeps mode 0600 and the file's CRLF
+    endings.  A read failure raises :class:`SecretFileUnreadable` and leaves the
+    file untouched; the callback's exception aborts before any write.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(path):
         try:
@@ -380,7 +398,31 @@ def save_secret_value(path: Path, key: str, value: str, header: str = DEFAULT_SE
         except (OSError, UnicodeDecodeError) as error:
             reason = getattr(error, "strerror", None) or str(error)
             raise SecretFileUnreadable(f"{path} could not be read, leaving it unchanged: {reason}") from error
-        atomic_write_text(path, upsert_secret_value(text, key, value), 0o600)
+        new_text = edit(text)
+        if new_text == text:
+            # No content change, but a hand-edited mode still gets tightened.
+            try:
+                if stat.S_IMODE(path.stat().st_mode) != 0o600:
+                    os.chmod(path, 0o600)
+            except OSError:
+                # No content changed; a mode we cannot tighten is not a
+                # reason to fail the save.
+                pass
+            return
+        atomic_write_text(path, new_text, 0o600)
+
+
+def save_secret_value(path: Path, key: str, value: str, header: str = DEFAULT_SECRET_HEADER) -> None:
+    """Set one `KEY=value` in a provider credential file (the one writer CLI and server share).
+
+    The read-modify-write runs under the advisory :func:`file_lock` and replaces
+    the file atomically with mode 0600, resolving a symlinked path first.  The
+    file is read with ``newline=""`` so CRLF endings survive.  Only a missing
+    file starts from `header`; any other read failure raises
+    :class:`SecretFileUnreadable` and leaves the file untouched.  A value
+    spanning several lines raises ValueError.
+    """
+    save_secret_values(path, {key: value}, header)
 
 
 # ===== owned-table writer =====
