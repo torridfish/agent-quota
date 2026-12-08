@@ -254,7 +254,7 @@ function goAccountsEditor() {
                     // saveGoAccounts already surfaced the error.
                 }
             }),
-        });
+        }));
         input.addEventListener('keydown', event => {
             if (event.key === 'Enter')
                 rename.click();
@@ -278,7 +278,7 @@ function goAccountsEditor() {
                             // saveGoAccounts already surfaced the error.
                         }
                     }),
-                })));
+                }))));
     });
 
     const keyInput = h('input', {
