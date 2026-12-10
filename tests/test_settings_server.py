@@ -235,12 +235,22 @@ class GoAccountStoreTests(unittest.TestCase):
             self.assertEqual(store.go_accounts(), [])
             self.assertEqual(
                 store.set_go_accounts([{"key": "k1", "title": "Personal"}], []),
-                [{"index": 1, "title": "Personal"}],
+                [{"index": 1, "title": "Personal", "workspaceId": "Personal"}],
             )
             self.assertEqual(
                 store.set_go_accounts([{"index": 1, "title": "Work"}, {"key": "k2"}],
                     [{"index": 1, "title": "Personal"}]),
-                [{"index": 1, "title": "Work"}, {"index": 2, "title": "Go"}],
+                [
+                    {"index": 1, "title": "Work", "workspaceId": "Work"},
+                    {"index": 2, "title": "Go", "workspaceId": "Go"},
+                ],
+            )
+            self.assertEqual(
+                store.go_accounts(),
+                [
+                    {"index": 1, "title": "Work", "workspaceId": "Work"},
+                    {"index": 2, "title": "Go", "workspaceId": "Go"},
+                ],
             )
             text = (directory / "go.conf").read_text(encoding="utf-8")
             self.assertIn("GO_API_KEY_1=k1", text)
@@ -337,7 +347,7 @@ class GoAccountStoreTests(unittest.TestCase):
                 store.set_go_accounts([], [{"index": 1, "title": "B"}])
             self.assertEqual(
                 store.set_go_accounts([{"index": 1, "title": "C"}], [{"index": 1, "title": "A"}]),
-                [{"index": 1, "title": "C"}],
+                [{"index": 1, "title": "C", "workspaceId": "C"}],
             )
 
     def test_account_limit_is_enforced(self) -> None:
@@ -778,7 +788,7 @@ class FakeBackend:
     keys = {
         "popup-width", "meter-style", "popup-layout", "hidden-metrics",
         "metric-options", "codex-workspace-options", "codex-workspaces", "layout-gap", "layout-columns",
-        "provider-order", "providers", "override-providers",
+        "provider-order", "providers", "override-providers", "hidden-accounts",
     }
     ranges = {"popup-width": (50, 720), "layout-gap": (0, 32), "layout-columns": (1, 5)}
     choices = {"meter-style": {"circle", "bar"}}
@@ -789,6 +799,7 @@ class FakeBackend:
             "hidden-metrics": ["claude:5h"], "metric-options": ["claude:5h"],
             "codex-workspace-options": [], "codex-workspaces": [], "layout-gap": 12, "layout-columns": 3,
             "provider-order": [], "providers": ["claude"], "override-providers": False,
+            "hidden-accounts": [],
         }
         self.ranges = dict(type(self).ranges)
         self.writes: list[str] = []
@@ -809,7 +820,7 @@ class FakeBackend:
             raise ValueError(f"unknown setting: {key}")
         if key == "override-providers" and not isinstance(value, bool):
             raise ValueError(f"{key} expects a boolean")
-        if key in {"providers", "provider-order", "hidden-metrics", "codex-workspaces"} and (
+        if key in {"providers", "provider-order", "hidden-metrics", "codex-workspaces", "hidden-accounts"} and (
             not isinstance(value, list) or not all(isinstance(item, str) for item in value)
         ):
             raise ValueError(f"{key} expects a string array")
@@ -1012,6 +1023,23 @@ class ApplyCliConfigTests(unittest.TestCase):
             self.assertEqual(app.backend.values["codex-workspaces"], ["ws-1"])
             self.assertNotIn("ws-1", path.read_text())
             self.assertNotIn("codex-workspaces", tomllib.loads(path.read_text()).get("gnome", {}))
+
+    def test_hidden_accounts_are_owned_but_still_settable_and_never_mirrored(self) -> None:
+        self.assertIn("hidden-accounts", server.EXTENSION_OWNED_KEYS)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n')
+            app = self.app(path)
+            self.assertEqual(app.set_setting("hidden-accounts", ["go:Work"]), ["go:Work"])
+            self.assertEqual(app.backend.values["hidden-accounts"], ["go:Work"])
+            self.assertNotIn("go:Work", path.read_text())
+            layout = {"columns": 3, "providers": [{"id": "codex:Work", "gaugeColumns": 1, "order": []}]}
+            app.set_layout({"layout": layout, "settings": {"hidden-accounts": ["go:Home"]}})
+            self.assertEqual(app.backend.values["hidden-accounts"], ["go:Home"])
+            self.assertNotIn("hidden-accounts", tomllib.loads(path.read_text()).get("gnome", {}))
+            with self.assertRaises(ValueError):
+                app.set_layout({"layout": layout, "settings": {"hidden-accounts": ["go:a", 1]}})
+            self.assertEqual(app.backend.values["hidden-accounts"], ["go:Home"])
 
     def test_selected_workspaces_in_the_file_are_not_pushed_and_are_removed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

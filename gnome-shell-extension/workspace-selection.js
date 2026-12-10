@@ -63,3 +63,92 @@ export function selectionAfterWorkspaceToggle(
         return [];
     return [...visible, ...unavailable];
 }
+
+/**
+ * The `hidden-accounts` entry of one account card: `<provider key>:<raw
+ * workspace id>` (for example `go:Work`).  The provider key never holds ':',
+ * so the first ':' separates the two parts even when the workspace id has one.
+ */
+export function hiddenAccountEntry(key, workspaceId) {
+    return `${key}:${workspaceId}`;
+}
+
+/**
+ * The account ids of provider `key` that the popup shows.  `accountIds` is
+ * every account the caller knows; `hiddenEntries` is the saved
+ * `hidden-accounts` list.  An account is shown unless its entry is listed,
+ * and a list that hides every known account shows all of them, so a provider
+ * that is on never ends up with no card (the same rule as
+ * effectiveWorkspaceIds).  The popup and the settings page both use it.
+ */
+export function shownAccountIds(key, accountIds, hiddenEntries) {
+    const ids = [...new Set((accountIds ?? []).map(String))];
+    const hidden = new Set(hiddenEntries ?? []);
+    const shown = ids.filter(id => !hidden.has(hiddenAccountEntry(key, id)));
+    return shown.length ? shown : ids;
+}
+
+/**
+ * Drop the statuses of account cards that `hidden-accounts` hides.  Only a
+ * status with a `workspace_id` is an account card; a status without one (the
+ * single auth.json account, or a provider-wide failure) is always kept.
+ * Codex is never filtered here: its selection is `codex-workspaces`
+ * (filterCodexStatuses).  The known accounts of a provider are the statuses
+ * that report one, failed or not, so hiding every account shows all of them.
+ */
+export function filterHiddenAccounts(statuses, hiddenEntries) {
+    const list = statuses ?? [];
+    if (!(hiddenEntries ?? []).length)
+        return list;
+    const isAccount = status => status?.key !== 'codex'
+        && status?.workspace_id !== undefined && status?.workspace_id !== null
+        && String(status.workspace_id) !== '';
+    const idsByKey = new Map();
+    for (const status of list) {
+        if (!isAccount(status))
+            continue;
+        if (!idsByKey.has(status.key))
+            idsByKey.set(status.key, []);
+        idsByKey.get(status.key).push(String(status.workspace_id));
+    }
+    const shownByKey = new Map();
+    for (const [key, ids] of idsByKey)
+        shownByKey.set(key, new Set(shownAccountIds(key, ids, hiddenEntries)));
+    return list.filter(status => !isAccount(status)
+        || shownByKey.get(status.key).has(String(status.workspace_id)));
+}
+
+/**
+ * `hidden-accounts` after the shown account set of provider `key` becomes
+ * exactly `shownIds`: entries of other providers are kept as they are, and
+ * the entries of `key` are replaced by one for each account in `accountIds`
+ * that is not shown.  Entries of `key` for accounts that are no longer known
+ * are dropped, so the list does not grow when accounts come and go.
+ */
+export function hiddenAccountsWithShown(key, accountIds, configuredEntries, shownIds) {
+    const prefix = `${key}:`;
+    const shown = new Set((shownIds ?? []).map(String));
+    const ids = [...new Set((accountIds ?? []).map(String))];
+    return [
+        ...(configuredEntries ?? []).filter(entry => !String(entry).startsWith(prefix)),
+        ...ids.filter(id => !shown.has(id)).map(id => hiddenAccountEntry(key, id)),
+    ];
+}
+
+/**
+ * `hidden-accounts` after one account of provider `key` is shown (`active`)
+ * or hidden.  The toggle starts from what is displayed now (shownAccountIds:
+ * a list that hides every account shows all of them).  Returns null when the
+ * toggle would hide the last shown account (nothing must be saved then).
+ */
+export function hiddenAccountsAfterToggle(key, accountIds, configuredEntries, workspaceId, active) {
+    const shown = new Set(shownAccountIds(key, accountIds, configuredEntries));
+    const id = String(workspaceId);
+    if (active)
+        shown.add(id);
+    else
+        shown.delete(id);
+    if (!shown.size)
+        return null;
+    return hiddenAccountsWithShown(key, accountIds, configuredEntries, [...shown]);
+}

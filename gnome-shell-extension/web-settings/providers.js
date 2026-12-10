@@ -8,10 +8,11 @@ import {
     saveSetting,
     showToast,
     state,
+    toggleAccount,
     toggleWorkspace,
 } from './store.js';
 import {normalizeProviderOrder} from '../meter-layout.js';
-import {effectiveWorkspaceIds} from '../workspace-selection.js';
+import {effectiveWorkspaceIds, shownAccountIds} from '../workspace-selection.js';
 import {
     button,
     h,
@@ -230,6 +231,28 @@ function goAccountsEditor() {
         }
     };
 
+    // Which account cards the popup shows (`hidden-accounts`).  The switch
+    // only appears with two or more accounts: the last shown account cannot
+    // be hidden (turn the provider off instead).
+    const shownIds = new Set(shownAccountIds(
+        'go', accounts.map(account => account.workspaceId).filter(Boolean),
+        state.settings['hidden-accounts'] ?? []));
+    const visibility = account => {
+        if (accounts.length < 2 || !account.workspaceId)
+            return null;
+        return switchControl(shownIds.has(account.workspaceId), async active => {
+            // Resolved at click time so quick successive toggles compose.
+            const saving = toggleAccount('go', account.workspaceId, active);
+            if (saving === null) {
+                showToast('Keep at least one account visible.', true);
+                rerender();
+                return;
+            }
+            await saving.catch(() => {});
+            rerender();
+        }, 'Show', {title: `Show ${account.title} in the popup`});
+    };
+
     const accountRows = accounts.map(account => {
         const input = h('input', {
             type: 'text',
@@ -264,6 +287,7 @@ function goAccountsEditor() {
                 h('div', {class: 'row-title', text: `Account ${account.index}`}),
                 h('div', {class: 'row-desc', text: 'API key saved. The title is shown on its popup card.'})),
             h('div', {class: 'secret-controls'},
+                visibility(account),
                 input,
                 rename,
                 mark(button('Remove', {

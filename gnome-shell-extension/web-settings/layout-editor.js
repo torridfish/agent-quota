@@ -22,7 +22,7 @@ import {
     enabledCardIds,
     fitLayoutToColumns,
     layoutCards,
-    legacyCodexCardId,
+    legacyCardIds,
     metricMap,
     planLayoutImport,
     saveChange,
@@ -106,6 +106,7 @@ function snapshot() {
             'use-cli-config': state.settings['use-cli-config'] !== false,
             'hidden-metrics': [...(state.settings['hidden-metrics'] ?? [])],
             'codex-workspaces': [...(state.settings['codex-workspaces'] ?? [])],
+            'hidden-accounts': [...(state.settings['hidden-accounts'] ?? [])],
         },
     });
 }
@@ -353,7 +354,7 @@ export function renderLayout(container) {
         // gauge order, gauge columns and (as a hint) position come back.
         const seeded = addProviderEntry(
             layout, providerId, state.settings['popup-layout'], metrics, allIds,
-            legacyCodexCardId());
+            legacyCardIds());
         const next = col !== null && row !== null
             ? placeProvider(seeded, providerId, col, row, metrics, {
                 columns: layout.columns,
@@ -1036,7 +1037,7 @@ export function renderLayout(container) {
                     knownProviderIds: allIds,
                     columns: maxColumns,
                     metrics,
-                    legacyCardId: legacyCodexCardId(),
+                    legacyCardId: legacyCardIds(),
                 });
                 if (plan.error) {
                     showToast(`Could not import layout: ${plan.error}`, true);

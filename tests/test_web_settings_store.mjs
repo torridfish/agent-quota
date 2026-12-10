@@ -1960,3 +1960,190 @@ test('drawPopupGauge takes colours once from the caller instead of resolving per
     assert.deepEqual(strokes, ['TRACK']);
     assert.deepEqual(labels, []);
 });
+
+// --- OpenCode Go account cards (issue #41) ---
+
+function goData(extra = {}, accounts = [
+    {index: 1, title: 'Work', workspaceId: 'Work'},
+    {index: 2, title: 'Home lab', workspaceId: 'Home lab'},
+]) {
+    const data = baseData({
+        providers: ['claude', 'go'],
+        'provider-order': ['claude', 'go', 'zai'],
+        'metric-options': ['claude:5h', 'go:5h', 'go:7d', 'go:30d'],
+        'hidden-accounts': [],
+        ...extra,
+    });
+    data.providers = [{id: 'claude', title: 'Claude'}, {id: 'go', title: 'OpenCode Go'}, {id: 'zai', title: 'Z.ai'}];
+    data.goAccounts = accounts;
+    return data;
+}
+const GO_WORK = 'go:Work';
+const GO_HOME = 'go:Home_lab';
+
+test('layoutCards has one go card with no saved account (auth.json key)', () => {
+    hydrate(goData({}, []));
+    assert.deepEqual(store.layoutCards().map(card => card.id), ['claude', 'go', 'zai']);
+    assert.deepEqual(store.enabledCardIds(), ['claude', 'go']);
+    assert.equal(store.cardInfo('go').title, 'OpenCode Go');
+});
+
+test('layoutCards has one go:<title> card for one saved account', () => {
+    hydrate(goData({}, [{index: 1, title: 'Work', workspaceId: 'Work'}]));
+    assert.deepEqual(store.layoutCards().map(card => card.id), ['claude', GO_WORK, 'zai']);
+    assert.deepEqual(state.layout.providers.map(p => p.id), ['claude', GO_WORK]);
+    assert.equal(store.cardInfo(GO_WORK).title, 'OpenCode Go · Work');
+});
+
+test('layoutCards has one card per saved account, with the ids the popup uses', () => {
+    hydrate(goData());
+    const cards = store.layoutCards().filter(card => card.providerId === 'go');
+    assert.deepEqual(cards.map(card => card.id), [GO_WORK, GO_HOME]);
+    assert.deepEqual(cards.map(card => card.title), ['OpenCode Go · Work', 'OpenCode Go · Home lab']);
+    // The popup gives the statuses ids with assignLayoutIds.
+    assert.deepEqual(
+        layoutModel.assignLayoutIds([
+            {key: 'claude'}, {key: 'go', workspace_id: 'Work'}, {key: 'go', workspace_id: 'Home lab'},
+        ]),
+        ['claude', GO_WORK, GO_HOME]);
+    assert.deepEqual(state.layout.providers.map(p => p.id), ['claude', GO_WORK, GO_HOME]);
+    // Every account card uses the provider's gauges.
+    assert.deepEqual(store.metricMap().get(GO_HOME), ['5h', '7d', '30d']);
+    assert.deepEqual(state.layout.providers[2].order, ['5h', '7d', '30d']);
+});
+
+test('titles that sanitise to the same suffix get the popup collision ids', () => {
+    hydrate(goData({}, [
+        {index: 1, title: 'a_b', workspaceId: 'a_b'},
+        {index: 2, title: 'a b', workspaceId: 'a b'},
+    ]));
+    const ids = store.layoutCards().filter(card => card.providerId === 'go').map(card => card.id);
+    assert.deepEqual(ids, layoutModel.assignLayoutIds([
+        {key: 'go', workspace_id: 'a_b'}, {key: 'go', workspace_id: 'a b'},
+    ]));
+    assert.equal(new Set(ids).size, 2);
+});
+
+test('hidden-accounts hides one account card; hiding every account shows all', () => {
+    hydrate(goData({'hidden-accounts': ['go:Home lab']}));
+    assert.deepEqual(store.enabledCardIds(), ['claude', GO_WORK]);
+    hydrate(goData({'hidden-accounts': ['go:Work', 'go:Home lab']}));
+    assert.deepEqual(store.enabledCardIds(), ['claude', GO_WORK, GO_HOME]);
+    // The tray lists the hidden card.
+    hydrate(goData({'hidden-accounts': ['go:Home lab']}));
+    const active = new Set(state.layout.providers.map(p => p.id));
+    assert.deepEqual(
+        store.layoutCards().filter(card => !active.has(card.id)).map(card => card.id),
+        [GO_HOME, 'zai']);
+});
+
+test('removing and re-adding one go card writes hidden-accounts and keeps its arrangement', async () => {
+    const log = installServer();
+    hydrate(goData({
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'claude', gaugeColumns: 1, order: ['5h'], col: 0, row: 0},
+                {id: GO_WORK, gaugeColumns: 3, order: ['5h', '7d', '30d'], col: 0, row: 1},
+                {id: GO_HOME, gaugeColumns: 1, order: ['30d', '7d', '5h'], col: 1, row: 0},
+            ],
+        }),
+    }));
+    // A change to one card is saved for that card only.
+    const home = state.layout.providers.find(p => p.id === GO_HOME);
+    const work = state.layout.providers.find(p => p.id === GO_WORK);
+    assert.deepEqual(home.order, ['30d', '7d', '5h']);
+    assert.deepEqual(work.order, ['5h', '7d', '30d']);
+
+    const nextIds = state.layout.providers.map(p => p.id).filter(id => id !== GO_HOME);
+    await saveChange({
+        settings: store.cardSelectionSettings(nextIds),
+        layout: layoutModel.removeProvider(state.layout, GO_HOME),
+    });
+    assert.deepEqual(state.settings['hidden-accounts'], ['go:Home lab']);
+    assert.ok(state.settings.providers.includes('go'));
+    assert.deepEqual(state.layout.providers.map(p => p.id), ['claude', GO_WORK]);
+    assert.deepEqual(log.finished.at(-1).payload.settings['hidden-accounts'], ['go:Home lab']);
+    // The hidden card keeps its saved entry.
+    const persisted = JSON.parse(state.settings['popup-layout']);
+    assert.deepEqual(persisted.providers.find(p => p.id === GO_HOME).order, ['30d', '7d', '5h']);
+
+    const addIds = [...state.layout.providers.map(p => p.id), GO_HOME];
+    const seeded = store.addProviderEntry(
+        state.layout, GO_HOME, state.settings['popup-layout'], store.metricMap(),
+        ['claude', 'go', 'zai'], store.legacyCardIds());
+    await saveChange({
+        settings: store.cardSelectionSettings(addIds),
+        layout: layoutModel.packLayout(seeded, store.metricMap(), {columns: state.layout.columns}),
+    });
+    assert.deepEqual(state.settings['hidden-accounts'], []);
+    assert.deepEqual(state.layout.providers.find(p => p.id === GO_HOME).order, ['30d', '7d', '5h']);
+});
+
+test('removing the last shown go card turns go off and leaves hidden-accounts as it was', () => {
+    hydrate(goData({'hidden-accounts': ['go:Home lab']}));
+    const settings = store.cardSelectionSettings(['claude']);
+    assert.deepEqual(settings.providers, ['claude']);
+    assert.ok(!('hidden-accounts' in settings));
+});
+
+test('a legacy bare go entry seeds the first account card and is saved once', async () => {
+    const log = installServer();
+    hydrate(goData({
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'claude', gaugeColumns: 1, order: ['5h'], col: 0, row: 0},
+                {id: 'go', gaugeColumns: 2, order: ['30d', '5h', '7d'], col: 1, row: 0},
+            ],
+        }),
+    }));
+    assert.deepEqual(store.legacyCardIds().go, GO_WORK);
+    const work = state.layout.providers.find(p => p.id === GO_WORK);
+    assert.deepEqual(work.order, ['30d', '5h', '7d']);
+    assert.equal(work.gaugeColumns, 2);
+    assert.equal(work.col, 1);
+    assert.ok(!state.layout.providers.some(p => p.id === 'go'));
+    await saveChange({settings: {}, layout: state.layout});
+    const sent = log.finished.filter(entry => entry.path === '/api/layout').at(-1).payload.layout;
+    assert.deepEqual(sent.providers.map(p => p.id).sort(), ['claude', GO_HOME, GO_WORK].sort());
+});
+
+test('the bare go entry stays while the first account card is hidden', async () => {
+    installServer();
+    const raw = JSON.stringify({
+        version: 1, columns: 3,
+        providers: [{id: 'go', gaugeColumns: 2, order: ['30d'], col: 1, row: 0}],
+    });
+    hydrate(goData({'popup-layout': raw, 'hidden-accounts': ['go:Work']}));
+    assert.deepEqual(state.layout.providers.map(p => p.id), ['claude', GO_HOME]);
+    await saveChange({settings: {}, layout: state.layout});
+    const ids = JSON.parse(state.settings['popup-layout']).providers.map(p => p.id);
+    assert.ok(ids.includes('go'));
+});
+
+test('saved entries of removed go accounts are pruned, known ones are kept', () => {
+    const view = {columns: 3, providers: [{id: 'claude', gaugeColumns: 1, order: [], col: 0, row: 0}]};
+    const raw = JSON.stringify({
+        columns: 3,
+        providers: [
+            {id: GO_WORK, gaugeColumns: 1, order: []},
+            {id: 'go:Gone', gaugeColumns: 1, order: []},
+            {id: 'codex:ws-a', gaugeColumns: 1, order: []},
+        ],
+    });
+    const merged = store.mergeDisabledProviders(
+        view, raw, ['claude', 'codex', 'go'], {codex: null, go: GO_WORK},
+        {codex: [], go: ['Work', 'Home lab']});
+    assert.deepEqual(merged.providers.map(p => p.id), ['claude', GO_WORK, 'codex:ws-a']);
+});
+
+test('toggleAccount saves hidden-accounts and refuses to hide the last account', async () => {
+    installServer();
+    hydrate(goData());
+    await store.toggleAccount('go', 'Home lab', false);
+    assert.deepEqual(state.settings['hidden-accounts'], ['go:Home lab']);
+    assert.equal(store.toggleAccount('go', 'Work', false), null);
+    await store.toggleAccount('go', 'Home lab', true);
+    assert.deepEqual(state.settings['hidden-accounts'], []);
+});

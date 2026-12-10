@@ -147,3 +147,45 @@ test('effectiveWorkspaceIds is the one rule for empty, partial and stale selecti
     assert.deepEqual(effectiveWorkspaceIds([], ['gone']), []);
     assert.deepEqual(effectiveWorkspaceIds(['a', 'a', 'b'], ['gone']), ['a', 'b']);
 });
+
+const {
+    filterHiddenAccounts,
+    hiddenAccountsAfterToggle,
+    hiddenAccountsWithShown,
+    shownAccountIds,
+} = await import(`data:text/javascript;base64,${encoded}`);
+
+test('filterHiddenAccounts drops hidden account cards and keeps everything else', () => {
+    const statuses = [
+        {key: 'go', state: 'ok', workspace_id: 'Work'},
+        {key: 'go', state: 'api_err', workspace_id: 'Home'},
+        {key: 'go', state: 'ok', workspace_id: ''},
+        {key: 'codex', state: 'ok', workspace_id: 'Work'},
+        {key: 'claude', state: 'ok', workspace_id: ''},
+    ];
+    assert.deepEqual(filterHiddenAccounts(statuses, ['go:Home', 'codex:Work']),
+        [statuses[0], statuses[2], statuses[3], statuses[4]]);
+    assert.equal(filterHiddenAccounts(statuses, []), statuses);
+    // Hiding every account of a provider shows all of them.
+    assert.deepEqual(filterHiddenAccounts(statuses, ['go:Home', 'go:Work']), statuses);
+});
+
+test('shownAccountIds treats a workspace id with a colon as one id', () => {
+    assert.deepEqual(shownAccountIds('go', ['a:b', 'c'], ['go:a:b']), ['c']);
+});
+
+test('hiddenAccountsWithShown rewrites only the entries of one provider', () => {
+    assert.deepEqual(
+        hiddenAccountsWithShown('go', ['Work', 'Home'], ['zen:x', 'go:Gone', 'go:Work'], ['Work']),
+        ['zen:x', 'go:Home']);
+});
+
+test('hiddenAccountsAfterToggle starts from the displayed set and keeps one account shown', () => {
+    assert.deepEqual(hiddenAccountsAfterToggle('go', ['Work', 'Home'], [], 'Home', false), ['go:Home']);
+    assert.equal(hiddenAccountsAfterToggle('go', ['Work', 'Home'], ['go:Home'], 'Work', false), null);
+    // A list that hides every account displays all, so hiding one hides only it.
+    assert.deepEqual(
+        hiddenAccountsAfterToggle('go', ['Work', 'Home'], ['go:Work', 'go:Home'], 'Home', false),
+        ['go:Home']);
+    assert.deepEqual(hiddenAccountsAfterToggle('go', ['Work', 'Home'], ['go:Home'], 'Home', true), []);
+});
