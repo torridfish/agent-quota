@@ -66,8 +66,8 @@ from toml_edit import (  # noqa: E402
     toml_value,
 )
 from go_accounts import (  # noqa: E402
+    layout_accounts,
     load_saved_accounts,
-    public_accounts,
     update_go_accounts,
 )
 
@@ -122,6 +122,7 @@ EXTENSION_OWNED_KEYS = frozenset({
     "topbar-metric-options",
     "codex-workspace-options",
     "codex-workspaces",
+    "hidden-accounts",
 })
 # [gnome] keys that earlier versions of the schema defined and the current one
 # does not.  A config.toml that still carries them is not an error: they are
@@ -148,7 +149,7 @@ RETIRED_KEYS = frozenset({
 })
 # Owned keys the page may still write (the user picks them); the rest are
 # written by the extension or through /api/layout only.
-USER_WRITABLE_OWNED_KEYS = frozenset({"codex-workspaces"})
+USER_WRITABLE_OWNED_KEYS = frozenset({"codex-workspaces", "hidden-accounts"})
 MAX_HIDDEN_METRICS = 256
 MAX_HIDDEN_METRIC_LENGTH = 200
 # Shared display severity thresholds. They are not GSettings keys: the
@@ -171,7 +172,7 @@ LAYOUT_PROVIDER_SETTINGS = frozenset({"provider-order", "providers", "override-p
 PROVIDER_ID_LIST_SETTINGS = ("provider-order", "providers")
 # String-array keys the page saves together with the layout so that layout,
 # hidden gauges and selected workspaces are one all-or-nothing write.
-LAYOUT_STRING_LIST_SETTINGS = frozenset({"hidden-metrics", "codex-workspaces"})
+LAYOUT_STRING_LIST_SETTINGS = frozenset({"hidden-metrics", "codex-workspaces", "hidden-accounts"})
 TOKEN_HEADER = "X-Agent-Quota-Token"
 TOKEN_QUERY = "token"
 # `token=<value>` anywhere in a log line (query string, quoted request line).
@@ -473,7 +474,8 @@ class SecretStore:
         return self._file("go")
 
     def go_accounts(self) -> list[dict]:
-        """Saved OpenCode Go accounts, titles resolved, keys never included."""
+        """Saved OpenCode Go accounts, titles and layout workspace ids resolved,
+        keys never included."""
         if "go" not in self.by_id:
             return []
         try:
@@ -482,7 +484,7 @@ class SecretStore:
             raise CredentialFileError(
                 f"{self._go_path()} could not be read: {error}"
             ) from error
-        return public_accounts(accounts)
+        return layout_accounts(accounts)
 
     def set_go_accounts(self, entries: object, expected: object = None) -> list[dict]:
         """Replace the saved OpenCode Go account list.
@@ -1419,11 +1421,12 @@ class App:
         if "hidden-metrics" in settings:
             check_hidden_metrics(settings["hidden-metrics"])  # same check as set_setting
             updates["hidden-metrics"] = settings["hidden-metrics"]
-        if "codex-workspaces" in settings:
-            value = settings["codex-workspaces"]
-            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-                raise ValueError("codex-workspaces expects a string array")
-            updates["codex-workspaces"] = value
+        for key in ("codex-workspaces", "hidden-accounts"):
+            if key not in settings:
+                continue
+            value = settings[key]
+            check_string_array(key, value)
+            updates[key] = value
         self._apply_settings(updates)
 
     def flush(self) -> None:

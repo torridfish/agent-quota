@@ -921,3 +921,17 @@ test('parseLayoutAtColumns makes the caller column count win over the saved one'
         assert.equal(fallback.providers.length, 3);
     }
 });
+
+test('accountLayoutIds matches the ids assignLayoutIds gives account statuses', async () => {
+    const {accountLayoutIds, assignLayoutIds, migrateBareProviderEntry} = await layoutModule;
+    const ids = ['Work', 'Home lab', 'a b', 'a_b'];
+    assert.deepEqual(
+        accountLayoutIds('go', ids),
+        assignLayoutIds(ids.map(id => ({key: 'go', workspace_id: id}))));
+    assert.deepEqual(accountLayoutIds('go', ['Work', 'Home lab']), ['go:Work', 'go:Home_lab']);
+    // The bare go entry goes to the first account, as for Codex.
+    const layout = {providers: [{id: 'go', order: ['30d']}, {id: 'claude'}]};
+    const migrated = migrateBareProviderEntry(layout, 'go', ['Home lab', 'Work']);
+    assert.deepEqual(migrated.providers.map(entry => entry.id), ['go:Home_lab', 'claude']);
+    assert.equal(migrateBareProviderEntry(migrated, 'go', ['Home lab', 'Work']), migrated);
+});

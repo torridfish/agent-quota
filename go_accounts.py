@@ -107,6 +107,22 @@ def public_accounts(accounts: list[dict]) -> list[dict]:
     ]
 
 
+def layout_accounts(accounts: list[dict]) -> list[dict]:
+    """The public account list plus each account's ``workspaceId``.
+
+    ``workspaceId`` is the ``workspace_id`` that providers/go.py reports for
+    the account, so the settings page builds the same ``go:<suffix>`` layout
+    card ids as the popup.  Keys are never included.
+    """
+    titles = account_titles(accounts)
+    return [
+        {"index": account["index"], "title": title, "workspaceId": workspace_id}
+        for account, title, workspace_id in zip(
+            accounts, titles, workspace_ids(accounts, titles)
+        )
+    ]
+
+
 def account_titles(accounts: list[dict]) -> list[str]:
     """Display title per account: the saved title, else the first free `Go N`."""
     taken = {
@@ -316,7 +332,8 @@ def save_go_accounts(
 def update_go_accounts(
     entries: object, expected: object, config_path: Path | None = None
 ) -> list[dict]:
-    """Merge page edits into go.conf under one lock and return the saved list.
+    """Merge page edits into go.conf under one lock and return the saved list
+    (see ``layout_accounts``).
 
     ``expected`` is the list the page rendered (index and title) and is
     required: this is a replace-all edit, so an unguarded call could drop
@@ -336,7 +353,7 @@ def update_go_accounts(
         existing = accounts_from_values(values)
         merged = merge_entries(existing, entries)
         checked = _checked_accounts(merged, limit=max(MAX_ACCOUNTS, len(existing)))
-        result[:] = public_accounts(checked)
+        result[:] = layout_accounts(checked)
         return _render_conf(text, values, checked)
 
     edit_secret_file(path, edit)

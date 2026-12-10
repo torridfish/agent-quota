@@ -25,6 +25,11 @@
       <summary>Codex workspaces shown by the extension</summary>
       <description>An empty list shows every detected Codex workspace.</description>
     </key>
+    <key name="hidden-accounts" type="as">
+      <default>[]</default>
+      <summary>Account cards hidden from the popup</summary>
+      <description>Entries are provider:workspace-id (for example go:Work). An empty list shows every account. When every account of a provider is listed, all of them are shown.</description>
+    </key>
     <key name="codex-workspace-options" type="as">
       <default>[]</default>
       <summary>Detected Codex workspaces available in preferences</summary>

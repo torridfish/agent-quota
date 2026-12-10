@@ -1,6 +1,6 @@
 import {api, isConfigNotPersisted} from './api.js';
 import {
-    assignLayoutIds,
+    accountLayoutIds,
     codexLayoutId,
     fitParsedLayout,
     LAYOUT_ID_SUFFIX_PATTERN,
@@ -12,9 +12,16 @@ import {
     parseLayout,
     PREVIEW_METRICS_UNAVAILABLE,
     providerGridSpan,
+    sanitizeLayoutSuffix,
 } from '../layout-model.js';
 import {isRetiredMetricLabel, normalizeProviderOrder, parseMetricOptions} from '../meter-layout.js';
-import {effectiveWorkspaceIds, selectionAfterWorkspaceToggle} from '../workspace-selection.js';
+import {
+    effectiveWorkspaceIds,
+    hiddenAccountsAfterToggle,
+    hiddenAccountsWithShown,
+    selectionAfterWorkspaceToggle,
+    shownAccountIds,
+} from '../workspace-selection.js';
 
 export const state = {
     data: null,
@@ -248,9 +255,62 @@ function workspaceCard(option, data) {
 }
 
 /**
+ * Providers whose saved accounts each get a card (`<provider>:<suffix>`) and
+ * whose cards the `hidden-accounts` key hides.  Codex is not here: its cards
+ * come from the remembered workspaces and `codex-workspaces` selects them.
+ */
+export const ACCOUNT_PROVIDER_IDS = ['go'];
+
+/**
+ * Saved accounts of `providerId` as `{id, label}`: `id` is the raw
+ * `workspace_id` the backend reports for the account (the server's
+ * `workspaceId`), `label` its title.  Empty when the provider has no saved
+ * account (OpenCode Go then uses the single auth.json key, the bare card).
+ */
+export function accountOptions(providerId, data = state.data) {
+    if (providerId !== 'go' || !data?.providers?.some(provider => provider.id === 'go'))
+        return [];
+    const seen = new Set();
+    const options = [];
+    for (const account of data?.goAccounts ?? []) {
+        const id = account?.workspaceId;
+        if (typeof id !== 'string' || !id || seen.has(id))
+            continue;
+        seen.add(id);
+        options.push({id, label: typeof account.title === 'string' && account.title ? account.title : id});
+    }
+    return options;
+}
+
+/**
+ * One card per saved account of `providerId`.  The ids come from
+ * accountLayoutIds, so they match the ids the popup gives the statuses.
+ */
+export function accountCards(providerId, data = state.data) {
+    const options = accountOptions(providerId, data);
+    const ids = accountLayoutIds(providerId, options.map(option => option.id));
+    const provider = data?.providers?.find(item => item.id === providerId);
+    return options.map((option, index) => ({
+        id: ids[index],
+        providerId,
+        workspaceId: option.id,
+        title: `${provider?.title ?? providerId} \u00b7 ${option.label}`,
+    }));
+}
+
+/** The account cards of `providerId` that the popup shows (`hidden-accounts`). */
+export function shownAccountCards(providerId, data = state.data) {
+    const cards = accountCards(providerId, data);
+    const shown = new Set(shownAccountIds(
+        providerId, cards.map(card => card.workspaceId), data?.settings?.['hidden-accounts'] ?? []));
+    return cards.filter(card => shown.has(card.workspaceId));
+}
+
+/**
  * Every card the Layout page can show: one per provider, except Codex, which
- * has one per remembered workspace (`codex:<suffix>`).  With no workspace
- * known yet Codex is the single bare `codex` card.
+ * has one per remembered workspace (`codex:<suffix>`), and the providers in
+ * ACCOUNT_PROVIDER_IDS, which have one per saved account.  With no workspace
+ * or account known Codex and OpenCode Go are the single bare provider card.
  */
 export function layoutCards(data = state.data) {
     if (!data)
@@ -265,9 +325,14 @@ export function layoutCards(data = state.data) {
         }
     };
     for (const provider of data.providers) {
+        const accounts = ACCOUNT_PROVIDER_IDS.includes(provider.id)
+            ? accountCards(provider.id, data)
+            : [];
         if (provider.id === 'codex' && options.length) {
             for (const option of options)
                 add(workspaceCard(option, data));
+        } else if (accounts.length) {
+            accounts.forEach(add);
         } else {
             add({id: provider.id, providerId: provider.id, title: provider.title ?? provider.id});
         }
@@ -287,18 +352,69 @@ export function legacyCodexCardId(data = state.data) {
     return first ? codexLayoutId(first.id) : null;
 }
 
-/** Ids of the cards the popup shows now: enabled providers, Codex by workspace. */
+/**
+ * The card that owns the legacy bare entry of each multi-card provider:
+ * `{codex, go}`.  For Codex see legacyCodexCardId; for an account provider it
+ * is the card of the FIRST saved account (the extension's migration uses the
+ * first account the backend reports, the same one).  Null while that provider
+ * has a single bare card.
+ */
+export function legacyCardIds(data = state.data) {
+    const result = {codex: legacyCodexCardId(data)};
+    for (const providerId of ACCOUNT_PROVIDER_IDS)
+        result[providerId] = accountCards(providerId, data)[0]?.id ?? null;
+    return result;
+}
+
+/**
+ * Raw workspace ids per multi-card provider (`{codex, go}`): the remembered
+ * Codex workspaces and the saved accounts.  mergeDisabledProviders uses them
+ * to keep the saved entries of known cards and prune the others.
+ */
+export function cardWorkspaceIds(data = state.data) {
+    const result = {codex: workspaceOptions(data).map(option => option.id)};
+    for (const providerId of ACCOUNT_PROVIDER_IDS)
+        result[providerId] = accountOptions(providerId, data).map(option => option.id);
+    return result;
+}
+
+// A `legacyCardId` argument is either one card id (Codex, the older form) or
+// a `{provider: cardId}` map from legacyCardIds.
+function legacyCardMap(legacy) {
+    if (legacy && typeof legacy === 'object')
+        return legacy;
+    return {codex: legacy ?? null};
+}
+
+// A `workspaceIds` argument is either the Codex workspace ids (the older
+// form) or a `{provider: ids}` map from cardWorkspaceIds.
+function workspaceIdMap(ids) {
+    if (Array.isArray(ids))
+        return {codex: ids};
+    return ids && typeof ids === 'object' ? ids : {};
+}
+
+/**
+ * Ids of the cards the popup shows now: enabled providers, Codex by
+ * workspace, OpenCode Go by saved account.
+ */
 export function enabledCardIds(data = state.data) {
     if (!data)
         return [];
     const options = workspaceOptions(data);
     const ids = [];
     for (const id of enabledProviderIds(data)) {
+        const accounts = ACCOUNT_PROVIDER_IDS.includes(id) ? shownAccountCards(id, data) : [];
         if (id === 'codex' && options.length) {
             for (const option of selectedWorkspaces(data)) {
                 const card = codexLayoutId(option.id);
                 if (!ids.includes(card))
                     ids.push(card);
+            }
+        } else if (accounts.length) {
+            for (const card of accounts) {
+                if (!ids.includes(card.id))
+                    ids.push(card.id);
             }
         } else if (!ids.includes(id)) {
             ids.push(id);
@@ -324,6 +440,9 @@ export function cardInfo(id, data = state.data) {
  * selection is only touched while a workspace card remains: dropping the last
  * Codex card turns the provider off and leaves the selection as it was, and
  * adding a workspace card back to a disabled Codex selects just that card.
+ * The account cards of ACCOUNT_PROVIDER_IDS work the same way through
+ * `hidden-accounts`: while at least one of them remains, every account card
+ * that is not in `cardIds` is hidden and the others are shown.
  */
 export function cardSelectionSettings(cardIds, data = state.data) {
     const providerIds = [];
@@ -356,6 +475,19 @@ export function cardSelectionSettings(cardIds, data = state.data) {
         if (!sameValue(next, configured))
             settings['codex-workspaces'] = next;
     }
+    const configuredHidden = data?.settings?.['hidden-accounts'] ?? [];
+    let hidden = configuredHidden;
+    for (const providerId of ACCOUNT_PROVIDER_IDS) {
+        const cards = accountCards(providerId, data);
+        const kept = cards.filter(card => shown.has(card.id));
+        if (!kept.length)
+            continue;
+        hidden = hiddenAccountsWithShown(
+            providerId, cards.map(card => card.workspaceId), hidden,
+            kept.map(card => card.workspaceId));
+    }
+    if (!sameValue(hidden, configuredHidden))
+        settings['hidden-accounts'] = hidden;
     return settings;
 }
 
@@ -378,6 +510,13 @@ export function metricMap(data = state.data) {
         for (const option of workspaceOptions(data))
             result.set(codexLayoutId(option.id), result.get('codex'));
     }
+    // So does every account card.
+    for (const providerId of ACCOUNT_PROVIDER_IDS) {
+        if (!result.has(providerId))
+            continue;
+        for (const card of accountCards(providerId, data))
+            result.set(card.id, result.get(providerId));
+    }
     return result;
 }
 
@@ -397,7 +536,8 @@ export function fitLayoutToColumns(layout, metrics, columns) {
  * layout carries its own count, which parseLayout would otherwise prefer),
  * positions that no longer fit dropped, and a legacy bare `codex` entry handed
  * to `legacyCardId` (see legacyCodexCardId) when that card is in `cardIds` and
- * has no entry of its own.  When it is not in `cardIds` (its workspace is
+ * has no entry of its own.  `legacyCardId` may also be a `{provider: cardId}`
+ * map (legacyCardIds); each bare provider entry then follows the same rule.  When it is not in `cardIds` (its workspace is
  * unselected) the bare entry is left as it is, and no other card takes it.
  * Unparseable input is returned unchanged.  Nothing is written back here;
  * mergeDisabledProviders drops the bare entry when the layout is next saved
@@ -421,12 +561,13 @@ export function adaptSavedLayout(raw, {
             ...entry,
             order: entry.order.filter(label => !isRetiredMetricLabel(entry.id, label)),
         } : entry);
-    if (legacyCardId && cardIds.includes(legacyCardId)
-        && !entries.some(entry => entry.id === legacyCardId)) {
-        const bare = entries.findIndex(entry => entry.id === 'codex');
+    for (const [providerId, cardId] of Object.entries(legacyCardMap(legacyCardId))) {
+        if (!cardId || !cardIds.includes(cardId) || entries.some(entry => entry.id === cardId))
+            continue;
+        const bare = entries.findIndex(entry => entry.id === providerId);
         if (bare >= 0) {
             entries = entries.map((entry, index) =>
-                index === bare ? {...entry, id: legacyCardId} : entry);
+                index === bare ? {...entry, id: cardId} : entry);
         }
     }
     return JSON.stringify(fitParsedLayout({...parsed, providers: entries}, metrics, columns));
@@ -488,7 +629,7 @@ export function buildLayout(data = state.data) {
     const ids = enabledCardIds(data);
     return parseLayout(
         adaptSavedLayout(data.settings['popup-layout'] ?? '', {
-            cardIds: ids, columns, metrics, legacyCardId: legacyCodexCardId(data),
+            cardIds: ids, columns, metrics, legacyCardId: legacyCardIds(data),
         }),
         ids,
         metrics,
@@ -555,6 +696,10 @@ function sanitizeSavedEntry(entry, fallbackColumns) {
  * The popup parses the saved layout with its enabled ids, so extra entries
  * are ignored there until the provider is enabled again.
  *
+ * Account cards (`go:<suffix>`) follow the same rules with `legacyCardId` and
+ * `workspaceIds` given as `{provider: value}` maps (legacyCardIds,
+ * cardWorkspaceIds); a single value is Codex's.
+ *
  * Workspace entries do not live forever.  The remembered list is capped, so
  * ids rotate; without pruning `popup-layout` would grow until the server's
  * MAX_LAYOUT_PROVIDERS cap rejects every save.  With `workspaceIds` (the
@@ -574,26 +719,36 @@ export function mergeDisabledProviders(
         return view;
     const known = new Set(knownIds ?? []);
     const present = new Set(view.providers.map(provider => provider.id));
-    const bareConsumed = legacyCardId
-        ? present.has(legacyCardId)
-        : view.providers.some(provider => provider.id.startsWith('codex:'));
-    // Both id schemes: the plain codexLayoutId the page uses for its cards and
-    // assignLayoutIds' collision-resolved ids the popup saves under.
-    const remembered = Array.isArray(workspaceIds) && workspaceIds.length
-        ? new Set([
-            ...workspaceIds.map(codexLayoutId),
-            ...assignLayoutIds(workspaceIds.map(id => ({key: 'codex', workspace_id: id}))),
-        ])
-        : null;
+    const legacy = legacyCardMap(legacyCardId);
+    // Bare provider entries that a card in the view has taken over.
+    const bareConsumed = new Set(Object.entries(legacy)
+        .filter(([providerId, cardId]) => (cardId
+            ? present.has(cardId)
+            : view.providers.some(provider => provider.id.startsWith(`${providerId}:`))))
+        .map(([providerId]) => providerId));
+    // Both id schemes: the plain `<provider>:<sanitised id>` the page uses
+    // for Codex cards and assignLayoutIds' collision-resolved ids the popup
+    // saves under.
+    const remembered = new Map();
+    for (const [providerId, ids] of Object.entries(workspaceIdMap(workspaceIds))) {
+        if (!Array.isArray(ids) || !ids.length)
+            continue;
+        remembered.set(providerId, new Set([
+            ...ids.map(id => `${providerId}:${sanitizeLayoutSuffix(id)}`),
+            ...accountLayoutIds(providerId, ids),
+        ]));
+    }
+    const rememberedFor = id => remembered.get(cardProviderId(id)) ?? null;
     // A card the page still has a reason to keep: a known provider (even a
-    // disabled one) or a remembered workspace.
-    const wanted = id => known.has(id) || (remembered?.has(id) ?? false);
+    // disabled one) or a remembered workspace or account.
+    const wanted = id => known.has(id) || (rememberedFor(id)?.has(id) ?? false);
     const kept = [];
     for (const entry of parseSavedProviders(previousRaw)) {
         if (!entry || typeof entry.id !== 'string' || !isPersistableLayoutId(entry.id, known)
-            || present.has(entry.id) || (bareConsumed && entry.id === 'codex'))
+            || present.has(entry.id) || bareConsumed.has(entry.id))
             continue;
-        if (remembered && entry.id.startsWith('codex:') && !remembered.has(entry.id))
+        const ids = entry.id.includes(':') ? rememberedFor(entry.id) : null;
+        if (ids && !ids.has(entry.id))
             continue;
         present.add(entry.id);
         kept.push(sanitizeSavedEntry(entry, view.columns));
@@ -629,8 +784,9 @@ export function mergeDisabledProviders(
  * grid.  Otherwise packLayout/placeProvider put the card in the first free
  * slot.  With nothing saved the card gets the defaults.  A layout that
  * already has the provider is returned unchanged.  `legacyCardId` (see
- * legacyCodexCardId) is the one card that falls back to a legacy bare `codex`
- * entry when it has none of its own, as adaptSavedLayout does.
+ * legacyCodexCardId, or a `{provider: cardId}` map from legacyCardIds) is the
+ * card that falls back to the legacy bare provider entry when it has none of
+ * its own, as adaptSavedLayout does.
  */
 export function addProviderEntry(
     layout, providerId, previousRaw, metrics = new Map(), knownIds = null, legacyCardId = null,
@@ -642,10 +798,11 @@ export function addProviderEntry(
     const known = knownIds ? new Set(knownIds) : null;
     const savedEntries = parseSavedProviders(previousRaw);
     const usable = !known || isPersistableLayoutId(providerId, known);
+    const owner = cardProviderId(providerId);
     const saved = usable
         ? savedEntries.find(entry => entry && entry.id === providerId)
-            ?? (providerId === legacyCardId
-                ? savedEntries.find(entry => entry && entry.id === 'codex')
+            ?? (providerId !== owner && providerId === legacyCardMap(legacyCardId)[owner]
+                ? savedEntries.find(entry => entry && entry.id === owner)
                 : undefined)
         : undefined;
     let entry;
@@ -727,7 +884,7 @@ export async function refreshState() {
 // Settings that feed buildLayout(); changing one re-derives state.layout.
 const LAYOUT_SETTING_KEYS = new Set([
     'popup-layout', 'layout-columns', 'layout-gap', 'layout-padding',
-    'layout-gauge-spacing', 'providers', 'codex-workspaces',
+    'layout-gauge-spacing', 'providers', 'codex-workspaces', 'hidden-accounts',
     'provider-order', 'hidden-metrics', 'override-providers', 'use-cli-config',
 ]);
 
@@ -802,6 +959,20 @@ export function toggleWorkspace(workspaceId, active) {
 }
 
 /**
+ * Show or hide one saved account card of `providerId` (`hidden-accounts`) on
+ * the Providers page.  Like toggleWorkspace, the new list is derived from the
+ * current setting at call time.  Returns null when the toggle would hide the
+ * last shown account (nothing is saved); otherwise the saveSetting promise,
+ * which callers should catch.
+ */
+export function toggleAccount(providerId, workspaceId, active) {
+    const ids = accountOptions(providerId, state.data).map(option => option.id);
+    const configured = state.settings['hidden-accounts'] ?? [];
+    const next = hiddenAccountsAfterToggle(providerId, ids, configured, workspaceId, active);
+    return next === null ? null : saveSetting('hidden-accounts', next);
+}
+
+/**
  * Set the popup's maximum width (`layout-columns`).  A saved layout is
  * repacked for the new width and written in the same request, since the popup
  * prefers the column count stored in the layout over the setting; without a
@@ -824,17 +995,17 @@ export function saveLayoutColumns(value) {
 function persistedLayout(layout, previousRaw) {
     return mergeDisabledProviders(
         layout, previousRaw, state.data?.providers.map(provider => provider.id),
-        legacyCodexCardId(), workspaceOptions().map(option => option.id));
+        legacyCardIds(), cardWorkspaceIds());
 }
 
 // Settings POST /api/layout applies together with the layout in one
 // all-or-nothing write, sent under the same key names.  The layout editor's
-// hide/show/undo actions change `hidden-metrics` and `codex-workspaces` along
-// with the layout, so they travel in that request too.  Anything else goes
-// through /api/settings first.
+// hide/show/undo actions change `hidden-metrics`, `codex-workspaces` and
+// `hidden-accounts` along with the layout, so they travel in that request
+// too.  Anything else goes through /api/settings first.
 const LAYOUT_BATCH_KEYS = new Set([
     'provider-order', 'providers', 'override-providers',
-    'hidden-metrics', 'codex-workspaces',
+    'hidden-metrics', 'codex-workspaces', 'hidden-accounts',
     'layout-columns', 'layout-gap', 'layout-padding', 'layout-gauge-spacing',
 ]);
 
@@ -983,6 +1154,8 @@ export async function saveGoAccounts(accounts, expected = null) {
         const response = await api.goAccounts(accounts, expected);
         state.data.goAccounts = response.accounts;
         state.data.goAccountsError = null;
+        // The account list decides which OpenCode Go cards exist.
+        state.layout = buildLayout();
         succeeded = true;
         return response.accounts;
     } catch (error) {

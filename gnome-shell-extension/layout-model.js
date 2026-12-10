@@ -59,6 +59,15 @@ export function codexLayoutId(workspaceId) {
     return `codex:${sanitizeLayoutSuffix(workspaceId)}`;
 }
 
+/**
+ * Layout ids of the account cards of provider `key`, one per raw workspace id
+ * in `workspaceIds`, with the same collision rules as assignLayoutIds (the
+ * popup gives these cards ids from their statuses the same way).
+ */
+export function accountLayoutIds(key, workspaceIds) {
+    return assignLayoutIds((workspaceIds ?? []).map(id => ({key, workspace_id: String(id)})));
+}
+
 function hasWorkspaceId(status) {
     const id = status?.workspace_id;
     return id !== undefined && id !== null && String(id) !== '';
