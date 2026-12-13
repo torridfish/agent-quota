@@ -531,6 +531,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                 mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                 mock.patch.object(agent_quota.Confirm, "ask", return_value=True) as ask:
             # A stale snapshot from before the edit must not feed the prompts.
             stale = agent_quota._ConfigSnapshot(path, {"enabled": ["codex"]}, None)
@@ -556,6 +557,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                 mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                 mock.patch.object(agent_quota.Confirm, "ask", side_effect=ask):
             self.assertEqual(agent_quota.run_setup(), 0)
         enable_defaults = [value for prompt, value in defaults.items() if prompt.startswith("  Enable ")]
@@ -581,6 +583,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                                   side_effect=lambda s, show_user: rendered.append(show_user)), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                 mock.patch.object(agent_quota, "Console", return_value=console), \
                 mock.patch.object(agent_quota.Confirm, "ask", side_effect=ask), \
                 mock.patch.object(agent_quota.sys.stdin, "isatty", return_value=True), \
@@ -744,6 +747,55 @@ class SaveSecretValueTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"\xff")
 
 
+class GeminiLabelPromptTests(unittest.TestCase):
+    """`agent-quota setup` writes the optional Gemini plan and user labels."""
+
+    def run_prompt(self, initial: str | None, confirm: bool, answers: list[str]) -> tuple[str | None, str]:
+        from providers import antigravity
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "gemini.conf"
+            if initial is not None:
+                path.write_text(initial)
+            output = io.StringIO()
+            console = agent_quota.Console(file=output, width=200)
+            with mock.patch.object(antigravity, "CONFIG_PATH", path), \
+                    mock.patch.object(agent_quota.Confirm, "ask", return_value=confirm), \
+                    mock.patch.object(agent_quota.Prompt, "ask", side_effect=answers) as ask:
+                agent_quota._maybe_prompt_for_gemini_labels(console)
+            self.prompt_defaults = [call.kwargs.get("default") for call in ask.call_args_list]
+            text = path.read_text() if path.exists() else None
+        return text, output.getvalue()
+
+    def test_labels_are_saved_and_other_lines_are_kept(self) -> None:
+        text, output = self.run_prompt(
+            "# keep\nGEMINI_CLIENT_ID=old\n", True, ["Pro", "me@example.com"]
+        )
+        self.assertEqual(
+            text, "# keep\nGEMINI_CLIENT_ID=old\nGEMINI_PLAN=Pro\nGEMINI_USER=me@example.com\n"
+        )
+        self.assertIn("saved", output)
+
+    def test_saved_labels_are_the_defaults_and_blank_removes_one(self) -> None:
+        text, _ = self.run_prompt(
+            "GEMINI_PLAN=Pro\nGEMINI_USER=me@example.com\n", True, ["Ultra", ""]
+        )
+        self.assertEqual(self.prompt_defaults, ["Pro", "me@example.com"])
+        self.assertEqual(text, "GEMINI_PLAN=Ultra\nGEMINI_USER=\n")
+
+    def test_declining_or_no_change_writes_nothing(self) -> None:
+        text, _ = self.run_prompt(None, False, [])
+        self.assertIsNone(text)
+        text, output = self.run_prompt(None, True, ["", ""])
+        self.assertIsNone(text)
+        self.assertIn("No change", output)
+
+    def test_value_with_a_line_break_is_asked_again(self) -> None:
+        text, output = self.run_prompt(None, True, ["Pro\u2028x", "Pro", ""])
+        self.assertIn("line-break", output)
+        self.assertEqual(text.splitlines()[-2:], ["GEMINI_PLAN=Pro", "GEMINI_USER="])
+
+
 class ConfigProblemWordingTests(unittest.TestCase):
     """An unreadable config.toml is not reported as invalid TOML, and vice versa."""
 
@@ -800,6 +852,7 @@ class ConfigProblemWordingTests(unittest.TestCase):
                     mock.patch.object(agent_quota, "Console", return_value=console), \
                     mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
                     mock.patch.object(agent_quota.Prompt, "ask", return_value=""), \
+                    mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                     mock.patch.object(agent_quota, "save_config", side_effect=PermissionError(30, "Read-only file system")):
                 self.assertEqual(agent_quota.run_setup(), 1)
         self.assertIn("could not be written", output.getvalue())

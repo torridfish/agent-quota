@@ -14,7 +14,7 @@
   <sub><strong>CLI</strong> — scriptable terminal tables &nbsp;&nbsp;·&nbsp;&nbsp; <strong>GNOME popup</strong> — a shared gauge grid in the top panel</sub>
 </p>
 
-`agent-quota` displays subscription windows, rate limits, credits, and prepaid balances. The supported providers are **Claude**, **OpenAI Codex**, **GitHub Copilot**, **Z.ai**, **Gemini (Antigravity)**, **OpenCode**, **OpenRouter**, **DeepSeek**, and **Kimi (Moonshot AI)**. It reuses browser cookies, OAuth tokens, API keys, and local CLI credentials. It never stores passwords.
+`agent-quota` displays subscription windows, rate limits, credits, and prepaid balances. The supported providers are **Claude**, **OpenAI Codex**, **GitHub Copilot**, **Z.ai**, **Gemini (Antigravity)**, **OpenCode**, **OpenRouter**, **DeepSeek**, and **Kimi (Moonshot AI)**. It reuses browser cookies, API keys, local CLI credentials, and the output of official CLIs. It never stores passwords.
 
 ## Why
 
@@ -102,7 +102,7 @@ Open **Settings** at the bottom of the popup, or run `gnome-extensions prefs age
 | **OpenAI Codex** | Browser cookies | Standard-seat 5-hour/7-day windows; workspace credit allowance when spend controls expose it; legacy usage-based seats show credits only |
 | **GitHub Copilot** | GitHub PAT or browser cookies | Monthly included Copilot quota and remaining allowance |
 | **Z.ai** | API token (web JWT or GLM Coding Plan key) | Quota windows and remaining allowance |
-| **Gemini (Antigravity)** | `agy` OAuth credentials | 5-hour and 7-day windows for Gemini, C/C, and other supported pools |
+| **Gemini (Antigravity)** | `agy -p /usage` | 5-hour and 7-day windows for Gemini, C/C, and other supported pools |
 | **OpenCode Go** | `opencode auth login`, or several API keys in `go.conf` | 5-hour, 7-day, and 30-day windows per account |
 | **OpenCode Zen** | Browser cookies | Workspace credit balance |
 | **OpenRouter** | Management API key | Credit balance |
@@ -119,7 +119,7 @@ Pay-as-you-go balances are secondary to subscription windows, but remain first-c
 | Codex | Be logged into [chatgpt.com](https://chatgpt.com). |
 | Copilot | Put a GitHub PAT with **Plan (read)** permission in `~/.config/agent-quota/copilot.conf`, or be logged into github.com for org-managed Copilot. |
 | Z.ai | Put a web JWT or GLM Coding Plan API key in `~/.config/agent-quota/zai.conf`. |
-| Gemini (Antigravity) | Be signed in through the `agy` CLI. No token file is needed; expired access tokens are refreshed from `agy`'s embedded OAuth client credentials and cached under `~/.cache/agent-quota/`. |
+| Gemini (Antigravity) | Install the `agy` CLI and run `agy` once to sign in. Optionally, write the plan and user labels in `~/.config/agent-quota/gemini.conf` (see below). |
 | OpenCode Go | Run `opencode auth login` once; the key is read from `~/.local/share/opencode/auth.json`. For several accounts, add keys to `~/.config/agent-quota/go.conf` (see below). |
 | OpenCode Zen | Be logged into [opencode.ai](https://opencode.ai/zen). |
 | OpenRouter | Put a management key in `~/.config/agent-quota/openrouter.conf`. |
@@ -199,19 +199,19 @@ The balance endpoint does not report a currency, so the host is used to infer it
 
 ### Gemini (Antigravity)
 
-No config file is required. When the stored access token expires, the refresh uses OAuth client credentials embedded in the installed `agy` binary. A `401 Unauthorized` from the quota endpoint triggers one forced refresh and retry. Refreshed tokens are cached at `~/.cache/agent-quota/gemini-token.json` with `0600` permissions; the record is tied to a SHA-256 digest of the refresh token, so signing in as another account invalidates it. The keyring and `agy` token files remain read-only.
+The quota comes from the official CLI: agent-quota runs `agy -p /usage --output-format json` and reads the quota pools from the JSON result. This slash command does not start a model turn, so it does not use quota. agent-quota does not read the `agy` OAuth token and does not call Google endpoints directly. If the result shows a model turn or comes from a command other than `/usage`, agent-quota shows an error and does not use the output. When `agy` is not on `PATH`, agent-quota also looks in `~/.local/bin/agy` and `/usr/local/bin/agy`.
 
-Antigravity shares quota across model families. Supported pools, including `Gemini` and `C/C`, can report 5-hour and 7-day windows. Usage within a pool is proportional to token cost. When available, the paid tier identifies the plan (Pro for `g1-pro-tier` or Ultra for `g1-ultra-tier`).
+Antigravity shares quota across model families. Supported pools, including `Gemini` and `C/C`, can report 5-hour and 7-day windows. Usage within a pool is proportional to token cost.
 
-Override the embedded OAuth client credentials only if needed:
+`agy` does not report the plan or the account email. To show them, write them yourself, the same way as the OpenCode Go card titles. `agent-quota setup` asks for both values and writes this file for you:
 
 ```ini
 # ~/.config/agent-quota/gemini.conf
-GEMINI_CLIENT_ID=your-oauth-client-id.apps.googleusercontent.com
-GEMINI_CLIENT_SECRET=your-oauth-client-secret
+GEMINI_PLAN=Pro
+GEMINI_USER=you@example.com
 ```
 
-The credentials are intentionally not shipped with `agent-quota`; publishing an installed-app client secret would be rejected by GitHub secret scanning. Both keys must be set together.
+Both keys are optional, and a key that is not set is not shown. agent-quota reads the file on every refresh, so a change shows at once. Earlier versions read `GEMINI_CLIENT_ID` and `GEMINI_CLIENT_SECRET` from this file. agent-quota now ignores them, and you can delete them.
 
 ### Codex workspaces and seats
 
@@ -276,11 +276,11 @@ If the widget layout ever throws while rendering, the popup shows a plain "Canno
 
 ## Caching
 
-Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai. Concurrent runs coordinate through `.updating` marker files. `gemini-token.json` stores a refreshed Antigravity access token that remains usable until it expires.
+Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai. Concurrent runs coordinate through `.updating` marker files.
 
 ## Privacy
 
-- Browser cookies, OAuth tokens, API keys, and local CLI credentials are reused; no passwords are stored.
+- Browser cookies, API keys, and local CLI credentials are reused; no passwords are stored.
 - API keys live only in `~/.config/agent-quota/*.conf` with restrictive permissions.
 - The GNOME settings page is served only on `127.0.0.1`, requires a per-launch token, and never exposes saved secret values.
 - `agent-quota` reads a small set of known credential, cache, and config locations. It does not crawl the filesystem or scan shell history.
