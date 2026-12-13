@@ -16,8 +16,12 @@
 
 const DEFAULT_LIMIT = 60;
 
+// A snapshot may also list the layout card ids (`cards`): the cards change
+// when an account is added, renamed or removed, which no setting records, and
+// undo must not restore a layout or a hidden-account list made for other cards.
 function fingerprint(snapshot) {
-    return JSON.stringify(snapshot?.settings ?? null);
+    const settings = JSON.stringify(snapshot?.settings ?? null);
+    return snapshot?.cards === undefined ? settings : `${settings}\n${JSON.stringify(snapshot.cards)}`;
 }
 
 export function createEditHistory(limit = DEFAULT_LIMIT) {

@@ -22,7 +22,7 @@ import {
     enabledCardIds,
     fitLayoutToColumns,
     layoutCards,
-    legacyCodexCardId,
+    legacyCardIds,
     metricMap,
     planLayoutImport,
     saveChange,
@@ -96,9 +96,21 @@ function orderedHiddenMetrics(hidden, metricOptions) {
     return ordered;
 }
 
+/**
+ * One key for each layout card, for the edit history.  The account id is
+ * included because a rename can keep the card id (the title is sanitized)
+ * and change the `hidden-accounts` entry of the account.
+ */
+export function layoutCardKeys() {
+    return layoutCards().map(card => (card.workspaceId === undefined
+        ? card.id : `${card.id}\n${card.workspaceId}`));
+}
+
 function snapshot() {
     return structuredClone({
         layout: state.layout,
+        // Not restored; it only makes the history stale when the cards change.
+        cards: layoutCardKeys(),
         settings: {
             providers: [...(state.settings.providers ?? [])],
             'provider-order': [...(state.settings['provider-order'] ?? [])],
@@ -106,6 +118,7 @@ function snapshot() {
             'use-cli-config': state.settings['use-cli-config'] !== false,
             'hidden-metrics': [...(state.settings['hidden-metrics'] ?? [])],
             'codex-workspaces': [...(state.settings['codex-workspaces'] ?? [])],
+            'hidden-accounts': [...(state.settings['hidden-accounts'] ?? [])],
         },
     });
 }
@@ -353,7 +366,7 @@ export function renderLayout(container) {
         // gauge order, gauge columns and (as a hint) position come back.
         const seeded = addProviderEntry(
             layout, providerId, state.settings['popup-layout'], metrics, allIds,
-            legacyCodexCardId());
+            legacyCardIds());
         const next = col !== null && row !== null
             ? placeProvider(seeded, providerId, col, row, metrics, {
                 columns: layout.columns,
@@ -1036,7 +1049,7 @@ export function renderLayout(container) {
                     knownProviderIds: allIds,
                     columns: maxColumns,
                     metrics,
-                    legacyCardId: legacyCodexCardId(),
+                    legacyCardId: legacyCardIds(),
                 });
                 if (plan.error) {
                     showToast(`Could not import layout: ${plan.error}`, true);

@@ -489,10 +489,10 @@ test('a throwing widget renderer leaves an error row instead of a blank popup', 
 test('remembered Codex workspaces are stored before the layout migration and drive both paths', () => {
     const render = extensionSource.slice(extensionSource.indexOf('    _renderPayload(payload) {'));
     const remember = render.indexOf('this._rememberCodexWorkspaces(statuses)');
-    const migrate = render.indexOf('this._migrateWorkspaceLayoutIds()');
+    const migrate = render.indexOf('this._migrateWorkspaceLayoutIds(statuses)');
     assert.ok(remember >= 0 && migrate > remember, 'migration must run after remembering workspaces');
     // The migration reads the remembered list, not the filtered statuses.
-    const body = extensionSource.slice(extensionSource.indexOf('    _migrateWorkspaceLayoutIds() {'));
+    const body = extensionSource.slice(extensionSource.indexOf('    _migrateWorkspaceLayoutIds(statuses = []) {'));
     assert.match(body.slice(0, 900), /get_strv\('codex-workspace-options'\)/);
     assert.match(body.slice(0, 900), /migrateBareProviderLayoutJson\(current, 'codex', remembered\)/);
     assert.match(extensionSource, /expandFailedWorkspaceStatuses\(/);
@@ -967,4 +967,21 @@ test('textMetricCellHeight stacks label, value and reset for a balance', () => {
     assert.ok(short <= ring);
     // Spacing is added once, between label and value.
     assert.equal(textMetricCellHeight({...base, spacing: 3}), short + 3);
+});
+
+test('the popup hides account cards and migrates the bare go entry to the first Go account', () => {
+    const render = extensionSource.slice(extensionSource.indexOf('    _renderPayload(payload) {'));
+    const codex = render.indexOf('filterCodexStatuses(');
+    const hidden = render.indexOf("filterHiddenAccounts(statuses, this._settings.get_strv('hidden-accounts'))");
+    const remember = render.indexOf('this._rememberMetricOptions(statuses)');
+    assert.ok(codex >= 0 && hidden > codex && remember > hidden);
+    const body = extensionSource.slice(extensionSource.indexOf('    _migrateWorkspaceLayoutIds(statuses = []) {'));
+    assert.match(body.slice(0, 1200), /status\.key === 'go' && status\.workspace_id/);
+    assert.match(body.slice(0, 1200), /migrateBareAccountLayoutJson\(/);
+    assert.match(body.slice(0, 1200), /'go', goAccounts\)/);
+    // Account ids are fixed over every account before the hidden ones go.
+    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go'])");
+    assert.ok(ids >= 0 && ids < hidden);
+    assert.match(extensionSource,
+        /withAccountLayoutIds\(\s*statuses, assignLayoutIds\(statuses\), this\._accountLayoutIds\)/);
 });

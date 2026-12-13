@@ -59,6 +59,15 @@ export function codexLayoutId(workspaceId) {
     return `codex:${sanitizeLayoutSuffix(workspaceId)}`;
 }
 
+/**
+ * Layout ids of the account cards of provider `key`, one per raw workspace id
+ * in `workspaceIds`, with the same collision rules as assignLayoutIds (the
+ * popup gives these cards ids from their statuses the same way).
+ */
+export function accountLayoutIds(key, workspaceIds) {
+    return assignLayoutIds((workspaceIds ?? []).map(id => ({key, workspace_id: String(id)})));
+}
+
 function hasWorkspaceId(status) {
     const id = status?.workspace_id;
     return id !== undefined && id !== null && String(id) !== '';
@@ -160,15 +169,36 @@ export function assignLayoutIds(statuses) {
  * has an entry.  Applying it to its own result is therefore a no-op.
  */
 export function migrateBareProviderEntry(layout, key, workspaceIds) {
-    const providers = layout?.providers;
     const first = (workspaceIds ?? []).find(id => id !== undefined && id !== null && String(id) !== '');
-    if (!Array.isArray(providers) || first === undefined)
-        return layout;
-    const bareIndex = providers.findIndex(entry => entry?.id === key);
-    if (bareIndex < 0)
+    if (first === undefined)
         return layout;
     const [id] = assignLayoutIds([{key, workspace_id: String(first)}]);
-    if (providers.some(entry => entry?.id === id))
+    return renameBareEntry(layout, key, id);
+}
+
+/**
+ * The account-card form of migrateBareProviderEntry: the bare `key` entry
+ * goes to the card of the FIRST account in `workspaceIds` (every account of
+ * the provider, in saved order), with the id that accountLayoutIds gives it
+ * over the whole list.  So when titles sanitise to the same suffix, the
+ * entry goes to the same card that the settings page (legacyCardIds) and
+ * the popup's render give that account.
+ */
+export function migrateBareAccountEntry(layout, key, workspaceIds) {
+    const ids = (workspaceIds ?? []).filter(id => id !== undefined && id !== null && String(id) !== '');
+    if (!ids.length)
+        return layout;
+    return renameBareEntry(layout, key, accountLayoutIds(key, ids)[0]);
+}
+
+// `layout` with its bare `key` entry renamed to `id`, or `layout` itself when
+// there is no bare entry or `id` already has one.
+function renameBareEntry(layout, key, id) {
+    const providers = layout?.providers;
+    if (!Array.isArray(providers))
+        return layout;
+    const bareIndex = providers.findIndex(entry => entry?.id === key);
+    if (bareIndex < 0 || providers.some(entry => entry?.id === id))
         return layout;
     return {
         ...layout,
@@ -182,7 +212,7 @@ export function migrateBareProviderEntry(layout, key, workspaceIds) {
  * Returns the input string unchanged when it is empty, invalid or needs no
  * migration.
  */
-export function migrateBareProviderLayoutJson(raw, key, workspaceIds) {
+export function migrateBareProviderLayoutJson(raw, key, workspaceIds, migrate = migrateBareProviderEntry) {
     if (!raw || typeof raw !== 'string')
         return raw;
     let parsed;
@@ -193,8 +223,46 @@ export function migrateBareProviderLayoutJson(raw, key, workspaceIds) {
     }
     if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.providers))
         return raw;
-    const layout = migrateBareProviderEntry(parsed, key, workspaceIds);
+    const layout = migrate(parsed, key, workspaceIds);
     return layout === parsed ? raw : JSON.stringify(layout);
+}
+
+/** JSON wrapper around migrateBareAccountEntry for the saved `popup-layout`. */
+export function migrateBareAccountLayoutJson(raw, key, workspaceIds) {
+    return migrateBareProviderLayoutJson(raw, key, workspaceIds, migrateBareAccountEntry);
+}
+
+/**
+ * Layout id of every account card of the providers in `keys`, computed over
+ * ALL their statuses that report a workspace id: a Map from
+ * accountStatusKey(status) to the id.  The popup computes it before it
+ * drops hidden accounts, so hiding one account never changes the id of
+ * another when their titles sanitise to the same suffix; the settings page
+ * gives the same ids (accountLayoutIds over every saved account).
+ */
+export function accountLayoutIdMap(statuses, keys) {
+    const wanted = new Set(keys ?? []);
+    const accounts = (statuses ?? []).filter(status =>
+        wanted.has(status?.key) && hasWorkspaceId(status));
+    const ids = assignLayoutIds(accounts);
+    return new Map(accounts.map((status, index) => [accountStatusKey(status), ids[index]]));
+}
+
+function accountStatusKey(status) {
+    return `${status.key}\n${String(status.workspace_id)}`;
+}
+
+/**
+ * `layoutIds` (from assignLayoutIds over the shown statuses) with the id of
+ * each account card replaced by its id in `idMap` (accountLayoutIdMap).
+ */
+export function withAccountLayoutIds(statuses, layoutIds, idMap) {
+    if (!idMap?.size)
+        return layoutIds;
+    return layoutIds.map((id, index) => {
+        const status = statuses[index];
+        return hasWorkspaceId(status) ? idMap.get(accountStatusKey(status)) ?? id : id;
+    });
 }
 
 /**

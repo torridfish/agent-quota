@@ -232,6 +232,8 @@ GO_TITLE_2=Work
 
 Each key becomes its own card. `GO_TITLE_<n>` is the card title and must be unique; without it the first free `Go N` is used. `agent-quota setup`, or **Providers → OpenCode** in the GNOME settings page, writes this file for you and asks for a title with every key. The editors add up to 10 accounts; more keys in the file are still shown. Stale spellings such as `GO_API_KEY_0` or `GO_API_KEY_01` are ignored and removed on the next save.
 
+In the GNOME extension, each saved account has its own card on the **Layout** page, so you can set its position and gauges separately. With two or more accounts, the **Show** switch on each account row (**Providers → OpenCode**) hides or shows that card in the popup; you can also drag a card to the tray on the Layout page. At least one account stays visible while OpenCode Go is on. The layout of a card follows its title, so a renamed account starts again from the default layout ([#45](https://github.com/torridfish/agent-quota/issues/45)).
+
 ### OpenCode Zen workspace
 
 If your opencode.ai account has several workspaces, the balance shown is the first one listed by the console API. To pin one:

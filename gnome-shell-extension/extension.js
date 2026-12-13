@@ -11,7 +11,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {effectiveWorkspaceIds, filterCodexStatuses} from './workspace-selection.js';
+import {effectiveWorkspaceIds, filterCodexStatuses, filterHiddenAccounts} from './workspace-selection.js';
 import {
     resetText,
     resetTextGlobal,
@@ -20,11 +20,14 @@ import {
 } from './reset-display.js';
 import {providerFailureMessage, providerHeaderLabels, providerTitleOverflows} from './provider-header.js';
 import {
+    accountLayoutIdMap,
     assignLayoutIds,
     expandFailedWorkspaceStatuses,
     layoutGrid,
+    migrateBareAccountLayoutJson,
     migrateBareProviderLayoutJson,
     parseLayoutAtColumns,
+    withAccountLayoutIds,
 } from './layout-model.js';
 import {
     circleGaugeLayout,
@@ -114,6 +117,8 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         this._timeoutIds = new Set();
         this._destroyed = false;
         this._lastPayload = null;
+        // Layout ids of account cards over every account (see _renderPayload).
+        this._accountLayoutIds = new Map();
         // Bridge for reset-display.js: hides schema membership so a provider
         // unknown to the schema cannot crash get_boolean during rendering.
         this._prefs = {
@@ -334,7 +339,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // workspace list, so the first success after install must have
         // stored it by then.
         this._rememberCodexWorkspaces(statuses);
-        this._migrateWorkspaceLayoutIds();
+        this._migrateWorkspaceLayoutIds(statuses);
         const overrideProviders = this._settings.get_boolean('override-providers') || !this._settings.get_boolean('use-cli-config');
         if (overrideProviders) {
             const selected = new Set(this._settings.get_strv('providers'));
@@ -354,6 +359,11 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                 .map(option => option.id),
             this._settings.get_strv('codex-workspaces'),
         );
+        // Account cards of other providers (OpenCode Go) that the user hid.
+        // Their layout ids are fixed first, over every account, so hiding one
+        // account never changes the id of another (see accountLayoutIdMap).
+        this._accountLayoutIds = accountLayoutIdMap(statuses, ['go']);
+        statuses = filterHiddenAccounts(statuses, this._settings.get_strv('hidden-accounts'));
         this._rememberMetricOptions(statuses);
         this._rememberTopbarMetricOptions(statuses);
         const visible = filterVisibleMetrics(
@@ -522,7 +532,8 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // Codex reports one status per workspace, all with key 'codex'; the
         // layout needs a unique id per card.  Hidden-metric keys and the
         // remembered metric options stay per provider (status.key).
-        const layoutIds = assignLayoutIds(statuses);
+        const layoutIds = withAccountLayoutIds(
+            statuses, assignLayoutIds(statuses), this._accountLayoutIds);
         const metricsByProvider = new Map();
         const hiddenMetrics = new Set(this._settings.get_strv('hidden-metrics'));
         const savedOrders = this._savedLayoutOrders();
@@ -796,8 +807,15 @@ class AgentQuotaIndicator extends PanelMenu.Button {
      * workspace selection and fetch failures (see migrateBareProviderEntry in
      * layout-model.js).  No-op without a bare entry, while no workspace is
      * remembered yet, or when that workspace already has an entry.
+     *
+     * OpenCode Go follows the same rule with its saved accounts: the bare `go`
+     * entry goes to the FIRST account.  The extension does not read go.conf,
+     * so the account list is the Go statuses of this payload, which the
+     * backend returns in saved-account order (a failed account still reports
+     * its workspace id).  The settings page hands the entry to the first
+     * account of its `goAccounts` list, the same account.
      */
-    _migrateWorkspaceLayoutIds() {
+    _migrateWorkspaceLayoutIds(statuses = []) {
         if (this._migratingLayout)
             return;
         this._migratingLayout = true;
@@ -805,7 +823,11 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             const remembered = parseWorkspaceOptions(
                 this._settings.get_strv('codex-workspace-options')).map(option => option.id);
             const current = this._settings.get_string('popup-layout');
-            const migrated = migrateBareProviderLayoutJson(current, 'codex', remembered);
+            const goAccounts = statuses
+                .filter(status => status.key === 'go' && status.workspace_id)
+                .map(status => String(status.workspace_id));
+            const migrated = migrateBareAccountLayoutJson(
+                migrateBareProviderLayoutJson(current, 'codex', remembered), 'go', goAccounts);
             if (migrated !== current)
                 this._settings.set_string('popup-layout', migrated);
         } catch (error) {
