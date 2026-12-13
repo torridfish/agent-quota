@@ -189,3 +189,12 @@ test('hiddenAccountsAfterToggle starts from the displayed set and keeps one acco
         ['go:Home']);
     assert.deepEqual(hiddenAccountsAfterToggle('go', ['Work', 'Home'], ['go:Home'], 'Home', true), []);
 });
+
+const {prunedHiddenAccounts} = await import(`data:text/javascript;base64,${encoded}`);
+
+test('prunedHiddenAccounts drops gone accounts and every entry below two accounts', () => {
+    const configured = ['zen:x', 'go:Work', 'go:Gone'];
+    assert.deepEqual(prunedHiddenAccounts('go', ['Work', 'Home'], configured), ['zen:x', 'go:Work']);
+    assert.deepEqual(prunedHiddenAccounts('go', ['Home'], ['go:Home', 'zen:x']), ['zen:x']);
+    assert.deepEqual(prunedHiddenAccounts('go', [], configured), ['zen:x']);
+});

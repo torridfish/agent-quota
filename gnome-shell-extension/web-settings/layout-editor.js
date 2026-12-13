@@ -99,6 +99,8 @@ function orderedHiddenMetrics(hidden, metricOptions) {
 function snapshot() {
     return structuredClone({
         layout: state.layout,
+        // Not restored; it only makes the history stale when the cards change.
+        cards: layoutCards().map(card => card.id),
         settings: {
             providers: [...(state.settings.providers ?? [])],
             'provider-order': [...(state.settings['provider-order'] ?? [])],

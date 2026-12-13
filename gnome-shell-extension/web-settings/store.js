@@ -19,6 +19,7 @@ import {
     effectiveWorkspaceIds,
     hiddenAccountsAfterToggle,
     hiddenAccountsWithShown,
+    prunedHiddenAccounts,
     selectionAfterWorkspaceToggle,
     shownAccountIds,
 } from '../workspace-selection.js';
@@ -373,8 +374,13 @@ export function legacyCardIds(data = state.data) {
  */
 export function cardWorkspaceIds(data = state.data) {
     const result = {codex: workspaceOptions(data).map(option => option.id)};
-    for (const providerId of ACCOUNT_PROVIDER_IDS)
-        result[providerId] = accountOptions(providerId, data).map(option => option.id);
+    // The account list is null (unknown) while the account file cannot be
+    // read; an empty list is a known one and prunes every account entry.
+    for (const providerId of ACCOUNT_PROVIDER_IDS) {
+        result[providerId] = data?.goAccountsError
+            ? null
+            : accountOptions(providerId, data).map(option => option.id);
+    }
     return result;
 }
 
@@ -559,7 +565,8 @@ export function adaptSavedLayout(raw, {
     let entries = parsed.providers.filter(entry => entry && typeof entry === 'object')
         .map(entry => Array.isArray(entry.order) ? {
             ...entry,
-            order: entry.order.filter(label => !isRetiredMetricLabel(entry.id, label)),
+            order: entry.order.filter(label =>
+                !isRetiredMetricLabel(cardProviderId(entry.id), label)),
         } : entry);
     for (const [providerId, cardId] of Object.entries(legacyCardMap(legacyCardId))) {
         if (!cardId || !cardIds.includes(cardId) || entries.some(entry => entry.id === cardId))
@@ -708,7 +715,9 @@ function sanitizeSavedEntry(entry, fallbackColumns) {
  * or not that workspace is selected or currently fetching: it keeps its
  * slot) or is already in the view.  Known providers keep their entry, and an
  * empty or missing `workspaceIds` prunes nothing (nothing is remembered yet,
- * or the list could not be read).  Finally the total never exceeds
+ * or the list could not be read).  For an account provider a missing (null)
+ * list prunes nothing, but an empty list is the known saved list and prunes
+ * every `<provider>:<suffix>` entry.  Finally the total never exceeds
  * MAX_SAVED_LAYOUT_ENTRIES: when over, the entries that match no known
  * provider and no remembered workspace go first, last saved first.
  */
@@ -731,7 +740,9 @@ export function mergeDisabledProviders(
     // saves under.
     const remembered = new Map();
     for (const [providerId, ids] of Object.entries(workspaceIdMap(workspaceIds))) {
-        if (!Array.isArray(ids) || !ids.length)
+        // An empty Codex list means "nothing remembered yet"; an empty
+        // account list is the known saved list, so it prunes every entry.
+        if (!Array.isArray(ids) || (providerId === 'codex' && !ids.length))
             continue;
         remembered.set(providerId, new Set([
             ...ids.map(id => `${providerId}:${sanitizeLayoutSuffix(id)}`),
@@ -1156,6 +1167,14 @@ export async function saveGoAccounts(accounts, expected = null) {
         state.data.goAccountsError = null;
         // The account list decides which OpenCode Go cards exist.
         state.layout = buildLayout();
+        // Forget hidden entries of accounts that are gone (see
+        // prunedHiddenAccounts).  saveSetting reports its own failure.
+        const configured = state.settings['hidden-accounts'] ?? [];
+        const pruned = prunedHiddenAccounts(
+            'go', (response.accounts ?? []).map(account => account.workspaceId).filter(Boolean),
+            configured);
+        if (!sameValue(pruned, configured))
+            saveSetting('hidden-accounts', pruned).catch(() => {});
         succeeded = true;
         return response.accounts;
     } catch (error) {

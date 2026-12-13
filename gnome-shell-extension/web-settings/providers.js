@@ -240,7 +240,7 @@ function goAccountsEditor() {
     const visibility = account => {
         if (accounts.length < 2 || !account.workspaceId)
             return null;
-        return switchControl(shownIds.has(account.workspaceId), async active => {
+        const control = switchControl(shownIds.has(account.workspaceId), async active => {
             // Resolved at click time so quick successive toggles compose.
             const saving = toggleAccount('go', account.workspaceId, active);
             if (saving === null) {
@@ -251,6 +251,9 @@ function goAccountsEditor() {
             await saving.catch(() => {});
             rerender();
         }, 'Show', {title: `Show ${account.title} in the popup`});
+        // Disabled with the other account controls while a write is in flight.
+        mark(control.querySelector('input'));
+        return control;
     };
 
     const accountRows = accounts.map(account => {

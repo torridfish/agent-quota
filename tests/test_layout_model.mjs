@@ -935,3 +935,50 @@ test('accountLayoutIds matches the ids assignLayoutIds gives account statuses', 
     assert.deepEqual(migrated.providers.map(entry => entry.id), ['go:Home_lab', 'claude']);
     assert.equal(migrateBareProviderEntry(migrated, 'go', ['Home lab', 'Work']), migrated);
 });
+
+test('hiding one account never changes the popup id of another with a colliding title', async () => {
+    const {accountLayoutIdMap, accountLayoutIds, assignLayoutIds, withAccountLayoutIds} = await layoutModule;
+    // Chinese titles sanitise to the same suffix ('__').
+    const all = [
+        {key: 'claude'},
+        {key: 'go', workspace_id: '公司'},
+        {key: 'go', workspace_id: '個人'},
+    ];
+    const map = accountLayoutIdMap(all, ['go']);
+    const page = accountLayoutIds('go', ['公司', '個人']);
+    // '個人' sorts first, so it owns the plain id and '公司' gets '#2'.
+    assert.deepEqual(page, ['go:__#2', 'go:__']);
+    // '個人' is hidden: without the map '公司' would take the plain id.
+    const shown = [all[0], all[1]];
+    assert.deepEqual(assignLayoutIds(shown), ['claude', 'go:__']);
+    assert.deepEqual(withAccountLayoutIds(shown, assignLayoutIds(shown), map), ['claude', page[0]]);
+    // Codex is not in the map, so its ids stay as assignLayoutIds gives them.
+    const codex = [{key: 'codex', workspace_id: 'ws'}];
+    assert.deepEqual(
+        withAccountLayoutIds(codex, assignLayoutIds(codex), accountLayoutIdMap(codex, ['go'])),
+        ['codex:ws']);
+});
+
+test('migrateBareAccountEntry gives the bare entry to the first account with the full-list id', async () => {
+    const {accountLayoutIds, migrateBareAccountEntry, migrateBareAccountLayoutJson} = await layoutModule;
+    const layout = {providers: [{id: 'go', order: ['30d']}]};
+    const migrated = migrateBareAccountEntry(layout, 'go', ['公司', '個人']);
+    assert.equal(migrated.providers[0].id, accountLayoutIds('go', ['公司', '個人'])[0]);
+    assert.equal(migrated.providers[0].id, 'go:__#2');
+    assert.equal(migrateBareAccountEntry(migrated, 'go', ['公司', '個人']), migrated);
+    assert.equal(migrateBareAccountEntry(layout, 'go', []), layout);
+    const raw = JSON.stringify(layout);
+    assert.equal(JSON.parse(migrateBareAccountLayoutJson(raw, 'go', ['Work'])).providers[0].id, 'go:Work');
+    assert.equal(migrateBareAccountLayoutJson(raw, 'go', []), raw);
+});
+
+test('migrateLayoutJson migrates the legacy labels of account and workspace cards', async () => {
+    const {migrateLayoutJson} = await import('../gnome-shell-extension/meter-layout.js');
+    const raw = JSON.stringify({providers: [
+        {id: 'go:Work', order: ['5h', 'Weekly', 'Monthly']},
+        {id: 'go', order: ['Weekly']},
+    ]});
+    const migrated = JSON.parse(migrateLayoutJson(raw));
+    assert.deepEqual(migrated.providers[0].order, ['5h', '7d', '30d']);
+    assert.deepEqual(migrated.providers[1].order, ['7d']);
+});

@@ -585,9 +585,12 @@ export function migrateLayoutJson(raw) {
     for (const entry of parsed.providers) {
         if (!entry || typeof entry.id !== 'string' || !Array.isArray(entry.order))
             continue;
+        // A card id such as `go:Work` or `codex:<workspace>` keeps the
+        // labels of its provider.
+        const provider = entry.id.split(':', 1)[0];
         const order = [...new Set(entry.order
-            .filter(label => !isRetiredMetricLabel(entry.id, label))
-            .map(label => migrateMetricLabel(entry.id, label)))];
+            .filter(label => !isRetiredMetricLabel(provider, label))
+            .map(label => migrateMetricLabel(provider, label)))];
         if (order.length !== entry.order.length || order.some((label, index) => label !== entry.order[index])) {
             entry.order = order;
             changed = true;

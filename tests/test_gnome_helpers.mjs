@@ -977,5 +977,11 @@ test('the popup hides account cards and migrates the bare go entry to the first 
     assert.ok(codex >= 0 && hidden > codex && remember > hidden);
     const body = extensionSource.slice(extensionSource.indexOf('    _migrateWorkspaceLayoutIds(statuses = []) {'));
     assert.match(body.slice(0, 1200), /status\.key === 'go' && status\.workspace_id/);
+    assert.match(body.slice(0, 1200), /migrateBareAccountLayoutJson\(/);
     assert.match(body.slice(0, 1200), /'go', goAccounts\)/);
+    // Account ids are fixed over every account before the hidden ones go.
+    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go'])");
+    assert.ok(ids >= 0 && ids < hidden);
+    assert.match(extensionSource,
+        /withAccountLayoutIds\(\s*statuses, assignLayoutIds\(statuses\), this\._accountLayoutIds\)/);
 });

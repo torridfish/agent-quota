@@ -89,9 +89,10 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # that prefs.js (which reads this very line from the installed file) restarts a
 # server that outlived a reinstall.  Bumped for the [display] threshold keys in
 # state()'s settings, the topbarMetricOptions list the Appearance page uses, the
-# shared /reset-display.js preview asset, and the goAccounts state plus
-# /api/go-accounts endpoint.
-SERVER_VERSION = 7
+# shared /reset-display.js preview asset, the goAccounts state plus
+# /api/go-accounts endpoint, and the goAccounts workspaceId plus the
+# hidden-accounts setting.
+SERVER_VERSION = 8
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.

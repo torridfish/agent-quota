@@ -121,3 +121,15 @@ test('reset empties both stacks and the limit bounds the history', () => {
     history.reset();
     assert.equal(history.canUndo || history.canRedo, false);
 });
+
+test('a change of the card list makes the history stale', () => {
+    const history = createEditHistory();
+    const layout = {columns: 3, providers: []};
+    const before = {...snap(layout), cards: ['claude', 'go:Work', 'go:Home']};
+    const after = {...snap(layout, {'hidden-accounts': ['go:Home']}), cards: ['claude', 'go:Work', 'go:Home']};
+    history.record(before, after);
+    assert.equal(history.dropIfStale(after), false);
+    // An account was renamed on the Providers page: same settings, other cards.
+    assert.equal(history.dropIfStale({...after, cards: ['claude', 'go:Office', 'go:Home']}), true);
+    assert.equal(history.undo(after).status, 'empty');
+});

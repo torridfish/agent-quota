@@ -2147,3 +2147,93 @@ test('toggleAccount saves hidden-accounts and refuses to hide the last account',
     await store.toggleAccount('go', 'Home lab', true);
     assert.deepEqual(state.settings['hidden-accounts'], []);
 });
+
+test('colliding Chinese titles: page, popup and migration agree on every card id', () => {
+    const accounts = [
+        {index: 1, title: '公司', workspaceId: '公司'},
+        {index: 2, title: '個人', workspaceId: '個人'},
+    ];
+    const statuses = [{key: 'claude'}, {key: 'go', workspace_id: '公司'}, {key: 'go', workspace_id: '個人'}];
+    const map = layoutModel.accountLayoutIdMap(statuses, ['go']);
+    // '個人' hidden: the popup filters it out before it assigns ids.
+    hydrate(goData({'hidden-accounts': ['go:個人']}, accounts));
+    const shown = [statuses[0], statuses[1]];
+    const popupIds = layoutModel.withAccountLayoutIds(shown, layoutModel.assignLayoutIds(shown), map);
+    assert.deepEqual(store.enabledCardIds(), popupIds);
+    // The bare entry goes to the first account on both sides.
+    const migrated = layoutModel.migrateBareAccountEntry({providers: [{id: 'go'}]}, 'go', ['公司', '個人']);
+    assert.equal(store.legacyCardIds().go, migrated.providers[0].id);
+});
+
+test('a change to one go card is saved for that card only', async () => {
+    const log = installServer();
+    hydrate(goData({
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: GO_WORK, gaugeColumns: 3, order: ['5h', '7d', '30d'], col: 0, row: 0},
+                {id: GO_HOME, gaugeColumns: 1, order: ['30d', '7d', '5h'], col: 0, row: 1},
+                {id: 'claude', gaugeColumns: 1, order: ['5h'], col: 1, row: 1},
+            ],
+        }),
+    }));
+    const before = structuredClone(state.layout.providers.find(p => p.id === GO_HOME));
+    let next = layoutModel.setProviderGaugeColumns(state.layout, GO_WORK, 1);
+    next = layoutModel.moveGauge(next, GO_WORK, 0, 2);
+    await saveChange({settings: {}, layout: next});
+    const sent = log.finished.filter(entry => entry.path === '/api/layout').at(-1).payload.layout;
+    const work = sent.providers.find(p => p.id === GO_WORK);
+    const home = sent.providers.find(p => p.id === GO_HOME);
+    assert.equal(work.gaugeColumns, 1);
+    assert.deepEqual(work.order, ['7d', '30d', '5h']);
+    assert.equal(home.gaugeColumns, before.gaugeColumns);
+    assert.deepEqual(home.order, before.order);
+    // The popup parses the saved layout with the ids it gives the statuses.
+    const popupIds = layoutModel.assignLayoutIds([
+        {key: 'go', workspace_id: 'Work'}, {key: 'go', workspace_id: 'Home lab'}, {key: 'claude'},
+    ]);
+    const popup = parseLayoutAtColumns(state.settings['popup-layout'], popupIds, store.metricMap(), 3);
+    assert.deepEqual(popup.providers.find(p => p.id === GO_WORK).order, ['7d', '30d', '5h']);
+    assert.deepEqual(popup.providers.find(p => p.id === GO_HOME).order, ['30d', '7d', '5h']);
+});
+
+test('saved go:<suffix> entries are pruned once no account is saved, but not while the file is unreadable', () => {
+    const view = {columns: 3, providers: [{id: 'claude', gaugeColumns: 1, order: [], col: 0, row: 0}]};
+    const raw = JSON.stringify({columns: 3, providers: [{id: GO_WORK, gaugeColumns: 1, order: []}]});
+    const known = ['claude', 'codex', 'go'];
+    hydrate(goData({}, []));
+    assert.deepEqual(store.cardWorkspaceIds().go, []);
+    assert.deepEqual(
+        store.mergeDisabledProviders(view, raw, known, store.legacyCardIds(), store.cardWorkspaceIds())
+            .providers.map(p => p.id),
+        ['claude']);
+    const unreadable = goData({}, []);
+    unreadable.goAccountsError = 'go.conf could not be read';
+    hydrate(unreadable);
+    assert.equal(store.cardWorkspaceIds().go, null);
+    assert.deepEqual(
+        store.mergeDisabledProviders(view, raw, known, store.legacyCardIds(), store.cardWorkspaceIds())
+            .providers.map(p => p.id),
+        ['claude', GO_WORK]);
+});
+
+test('saveGoAccounts forgets the hidden entries of accounts that are gone', async () => {
+    const writes = [];
+    globalThis.fetch = async (path, {body = null} = {}) => {
+        const payload = body ? JSON.parse(body) : null;
+        if (path === '/api/go-accounts') {
+            return {ok: true, json: async () => ({accounts: [
+                {index: 1, title: 'Home lab', workspaceId: 'Home lab'},
+            ]})};
+        }
+        writes.push({path, payload});
+        return {ok: true, json: async () => ({key: payload?.key, value: payload?.value, ok: true})};
+    };
+    hydrate(goData({'hidden-accounts': ['go:Home lab', 'zen:x']}));
+    await store.saveGoAccounts([{index: 2, title: 'Home lab'}], []);
+    await sleep(0);
+    assert.deepEqual(state.settings['hidden-accounts'], ['zen:x']);
+    assert.deepEqual(store.layoutCards().filter(card => card.providerId === 'go').map(card => card.id),
+        [GO_HOME]);
+    assert.ok(writes.some(entry => entry.payload?.key === 'hidden-accounts'));
+});
