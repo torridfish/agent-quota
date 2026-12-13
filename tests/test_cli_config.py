@@ -7,6 +7,7 @@ CLI's own keys (enabled, show_user) and has to keep that table verbatim.
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import os
 import stat
@@ -18,7 +19,9 @@ from pathlib import Path
 from unittest import mock
 
 import agent_quota
+import go_accounts
 import toml_edit
+from providers import antigravity
 
 
 _HOME = tempfile.TemporaryDirectory()
@@ -30,14 +33,66 @@ _CACHE_PATCH = mock.patch.dict(
 )
 
 
+_PRIVATE_CONFIG_DIR = Path(_HOME.name) / ".config" / "agent-quota"
+# The credential paths are resolved when their module is first imported.  In a
+# full run another test module imports them before HOME is redirected, so they
+# point at the real ~/.config/agent-quota files.  A `run_setup` test that does
+# not mock a prompt then wrote to the real go.conf and removed the saved keys.
+# Redirect every path that setup can write, whatever the import order.
+_PATH_PATCHES = [
+    mock.patch.object(agent_quota, "CONFIG_PATH", _PRIVATE_CONFIG_DIR / "config.toml"),
+    mock.patch.object(go_accounts, "GO_CONFIG_PATH", _PRIVATE_CONFIG_DIR / "go.conf"),
+    mock.patch.object(antigravity, "CONFIG_PATH", _PRIVATE_CONFIG_DIR / "gemini.conf"),
+    mock.patch.dict(agent_quota.PROVIDER_META, {
+        key: dataclasses.replace(meta, secret_path=_PRIVATE_CONFIG_DIR / meta.secret_path.name)
+        for key, meta in agent_quota.PROVIDER_META.items()
+        if meta.secret_path is not None
+    }),
+]
+
+
 def setUpModule() -> None:
     # Lock files live under ~/.cache; keep tests out of the real one.
     _CACHE_PATCH.start()
+    for patch in _PATH_PATCHES:
+        patch.start()
 
 
 def tearDownModule() -> None:
+    for patch in reversed(_PATH_PATCHES):
+        patch.stop()
     _CACHE_PATCH.stop()
     _HOME.cleanup()
+
+
+class PrivateConfigPathTests(unittest.TestCase):
+    """No path that `agent-quota setup` writes points outside the test HOME."""
+
+    def test_setup_paths_are_inside_the_test_home(self) -> None:
+        paths = [
+            agent_quota.CONFIG_PATH,
+            go_accounts.GO_CONFIG_PATH,
+            antigravity.CONFIG_PATH,
+            *(meta.secret_path for meta in agent_quota.PROVIDER_META.values() if meta.secret_path),
+        ]
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(path.is_relative_to(_HOME.name), path)
+
+    def test_setup_with_every_answer_yes_writes_go_conf_in_the_test_home(self) -> None:
+        go_accounts.save_go_accounts([{"key": "kept-key", "title": "Work"}])
+        try:
+            with mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
+                    mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
+                    mock.patch.object(agent_quota.Prompt, "ask", return_value=""), \
+                    mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
+                    mock.patch.object(agent_quota, "save_config", side_effect=PermissionError(30, "Read-only file system")):
+                agent_quota.run_setup()
+            # The answers remove every Go account, and the removal must land in
+            # the test HOME, never in the real go.conf.
+            self.assertEqual(go_accounts.load_saved_accounts(), [])
+        finally:
+            go_accounts.GO_CONFIG_PATH.unlink(missing_ok=True)
 
 
 class SaveConfigTests(unittest.TestCase):
@@ -888,6 +943,7 @@ class ConfigProblemWordingTests(unittest.TestCase):
                     mock.patch.object(agent_quota, "Console", return_value=console), \
                     mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
                     mock.patch.object(agent_quota.Prompt, "ask", return_value=""), \
+                    mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
                     mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                     mock.patch.object(agent_quota, "save_config", side_effect=PermissionError(30, "Read-only file system")):
                 self.assertEqual(agent_quota.run_setup(), 1)
