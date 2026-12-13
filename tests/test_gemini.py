@@ -1,6 +1,7 @@
 import json
-import subprocess
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -384,10 +385,6 @@ def _cli_result(data: dict | None = None, **overrides: object) -> dict:
     return result
 
 
-def _completed(stdout: str = "", stderr: str = "", returncode: int = 0):
-    return subprocess.CompletedProcess(["agy"], returncode, stdout=stdout, stderr=stderr)
-
-
 class ResetTimeTests(unittest.TestCase):
     def test_missing_and_epoch_reset_times_become_empty(self) -> None:
         groups = _parse_usage(
@@ -421,6 +418,8 @@ class UsageDataTests(unittest.TestCase):
     def test_failed_status_is_reported(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "status 'ERROR': not signed in"):
             _usage_data(_cli_result(status="ERROR", response="not signed in"))
+        with self.assertRaisesRegex(RuntimeError, "status 'ERROR': boom"):
+            _usage_data(_cli_result(status="ERROR", response="", error="boom"))
 
     def test_other_command_is_rejected(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "did not run the /usage command"):
@@ -428,9 +427,29 @@ class UsageDataTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did not run the /usage command"):
             _usage_data(_cli_result(command=None))
 
-    def test_model_turn_is_rejected(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "started 1 model turn"):
-            _usage_data(_cli_result(num_turns=1))
+    def test_turn_count_must_be_an_explicit_zero(self) -> None:
+        for turns in (1, None, "0", 0.0, False):
+            with self.subTest(turns=turns):
+                with self.assertRaisesRegex(RuntimeError, "model turns, not 0"):
+                    _usage_data(_cli_result(num_turns=turns))
+        missing = _cli_result()
+        del missing["num_turns"]
+        with self.assertRaisesRegex(RuntimeError, "model turns, not 0"):
+            _usage_data(missing)
+
+    def test_token_use_is_rejected_even_with_zero_turns(self) -> None:
+        for usage in ({"total_tokens": 5}, {"total_tokens": 0, "input_tokens": 1}):
+            with self.subTest(usage=usage):
+                with self.assertRaisesRegex(RuntimeError, "reported token use"):
+                    _usage_data(_cli_result(usage=usage))
+        with self.assertRaisesRegex(RuntimeError, "malformed usage"):
+            _usage_data(_cli_result(usage=[1]))
+
+    def test_missing_usage_or_non_numeric_fields_are_accepted(self) -> None:
+        no_usage = _cli_result()
+        del no_usage["usage"]
+        self.assertIn("groups", _usage_data(no_usage))
+        self.assertIn("groups", _usage_data(_cli_result(usage={"total_tokens": 0, "note": "x"})))
 
     def test_missing_data_is_rejected(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "no quota data"):
@@ -438,77 +457,136 @@ class UsageDataTests(unittest.TestCase):
 
 
 class RunAgyTests(unittest.TestCase):
+    """Run small shell scripts in place of agy, so the real process code runs."""
+
     def setUp(self) -> None:
         antigravity._agy_binary.cache_clear()
         self.addCleanup(antigravity._agy_binary.cache_clear)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
 
-    def _patch_binary(self, path: str | None = "/opt/agy"):
-        return mock.patch.object(antigravity, "_agy_binary", return_value=path)
+    def fake_agy(self, body: str, stdout: str = "") -> mock._patch:
+        """Return a patch that makes a script with `body` the agy binary."""
+        out = self.dir / "stdout.txt"
+        out.write_text(stdout, encoding="utf-8")
+        args = self.dir / "args.txt"
+        script = self.dir / "agy"
+        script.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$@" > "{args}"\n'
+            f'OUT="{out}"\n'
+            + body,
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return mock.patch.object(antigravity, "_agy_binary", return_value=str(script))
+
+    def args(self) -> list[str]:
+        return (self.dir / "args.txt").read_text(encoding="utf-8").splitlines()
 
     def test_runs_the_usage_slash_command_in_print_mode(self) -> None:
-        stdout = json.dumps(_cli_result())
-        with self._patch_binary(), mock.patch.object(
-            antigravity.subprocess, "run", return_value=_completed(stdout)
-        ) as run:
+        with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result())):
             usage = antigravity._fetch_gemini_usage_uncached()
 
-        argv = run.call_args.args[0]
-        self.assertEqual(argv, ["/opt/agy", "-p", "/usage", "--output-format", "json"])
-        self.assertNotIn("--disable-slash-commands", argv)
-        self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
-        self.assertEqual(run.call_args.kwargs["timeout"], antigravity.AGY_TIMEOUT)
+        self.assertEqual(self.args(), ["-p", "/usage", "--output-format", "json"])
         self.assertEqual(
             [group["name"] for group in usage["groups"]],
             ["Gemini Models", "Claude and GPT models"],
         )
         self.assertNotIn("identity", usage)
 
+    def test_stdin_is_closed(self) -> None:
+        # agy asks for a pasted login code on stdin; it must get EOF, not wait.
+        body = 'if read line; then exit 3; fi\ncat "$OUT"\n'
+        with self.fake_agy(body, json.dumps(_cli_result())):
+            self.assertEqual(antigravity._run_agy_usage()["status"], "SUCCESS")
+
+    def test_signed_out_agy_is_stopped_at_the_login_prompt(self) -> None:
+        # The text that agy 1.5.25 writes when it is signed out, then a wait.
+        body = (
+            'echo "Authentication required. Please visit the URL to log in:" >&2\n'
+            'echo "  https://accounts.google.com/o/oauth2/auth?x=y" >&2\n'
+            "sleep 30\n"
+        )
+        started = time.monotonic()
+        with self.fake_agy(body):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_json_auth_error_with_exit_code_1_says_signed_out(self) -> None:
+        # What agy 1.5.25 prints after its 60 s login wait ends.
+        result = {
+            "status": "ERROR",
+            "response": "",
+            "error": "authentication failed or timed out",
+            "num_turns": 0,
+        }
+        with self.fake_agy('cat "$OUT"\nexit 1\n', json.dumps(result)):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+
+    def test_non_zero_exit_rejects_a_success_payload(self) -> None:
+        with self.fake_agy('cat "$OUT"\necho "late failure" >&2\nexit 2\n', json.dumps(_cli_result())):
+            with self.assertRaisesRegex(RuntimeError, "exit code 2"):
+                antigravity._run_agy_usage()
+
+    def test_non_zero_exit_reports_stderr(self) -> None:
+        with self.fake_agy('echo "something broke" >&2\nexit 1\n'):
+            with self.assertRaisesRegex(RuntimeError, "exit code 1: something broke"):
+                antigravity._run_agy_usage()
+
+    def test_non_json_output_is_reported(self) -> None:
+        with self.fake_agy('echo "hello"\n'):
+            with self.assertRaisesRegex(RuntimeError, "did not return JSON \\(hello\\)"):
+                antigravity._run_agy_usage()
+
+    def test_timeout_stops_the_process(self) -> None:
+        pid_file = self.dir / "child.pid"
+        body = f'sleep 30 &\necho $! > "{pid_file}"\nwait\n'
+        with self.fake_agy(body), mock.patch.object(antigravity, "AGY_TIMEOUT", 1):
+            with self.assertRaisesRegex(RuntimeError, "did not finish in 1 s"):
+                antigravity._run_agy_usage()
+        # The child that the script started is stopped with it.
+        child = int(pid_file.read_text())
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
     def test_missing_cli_is_reported(self) -> None:
-        with self._patch_binary(None):
+        with mock.patch.object(antigravity, "_agy_binary", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "agy\\) not found"):
                 antigravity._run_agy_usage()
 
-    def test_binary_lookup_falls_back_when_path_omits_it(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            fake = Path(tmp) / "agy"
-            fake.write_text("")
-            with mock.patch.object(antigravity.shutil, "which", return_value=None), mock.patch.object(
-                antigravity, "_AGY_BIN_CANDIDATES", (Path(tmp) / "missing", fake)
-            ):
-                self.assertEqual(antigravity._agy_binary(), str(fake))
-
-    def test_non_json_output_reports_stderr(self) -> None:
-        with self._patch_binary(), mock.patch.object(
-            antigravity.subprocess,
-            "run",
-            return_value=_completed("", "Please sign in first\n", returncode=1),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "Please sign in first"):
-                antigravity._run_agy_usage()
-
-    def test_timeout_is_reported(self) -> None:
-        with self._patch_binary(), mock.patch.object(
-            antigravity.subprocess,
-            "run",
-            side_effect=subprocess.TimeoutExpired(["agy"], antigravity.AGY_TIMEOUT),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "did not finish"):
-                antigravity._run_agy_usage()
-
     def test_os_error_is_reported(self) -> None:
-        with self._patch_binary(), mock.patch.object(
-            antigravity.subprocess, "run", side_effect=PermissionError("denied")
-        ):
-            with self.assertRaisesRegex(RuntimeError, "Could not run agy: denied"):
+        with mock.patch.object(antigravity, "_agy_binary", return_value=str(self.dir / "missing")):
+            with self.assertRaisesRegex(RuntimeError, "Could not run agy"):
                 antigravity._run_agy_usage()
 
-    def test_result_without_groups_is_an_error(self) -> None:
-        stdout = json.dumps(_cli_result({"groups": []}))
-        with self._patch_binary(), mock.patch.object(
-            antigravity.subprocess, "run", return_value=_completed(stdout)
+    def test_binary_lookup_falls_back_when_path_omits_it(self) -> None:
+        fake = self.dir / "agy-binary"
+        fake.write_text("")
+        with mock.patch.object(antigravity.shutil, "which", return_value=None), mock.patch.object(
+            antigravity, "_AGY_BIN_CANDIDATES", (self.dir / "missing", fake)
         ):
-            with self.assertRaisesRegex(RuntimeError, "no quota groups"):
-                antigravity._fetch_gemini_usage_uncached()
+            self.assertEqual(antigravity._agy_binary(), str(fake))
+
+    def test_result_without_usable_buckets_is_an_error(self) -> None:
+        for data in (
+            {"groups": []},
+            {"groups": [{"name": "Gemini Models"}]},
+            {"groups": [{"name": "Gemini Models", "buckets": [{"id": "x", "remaining_fraction": "bad"}]}]},
+        ):
+            with self.subTest(data=data):
+                with mock.patch.object(antigravity, "_run_agy_usage", return_value=_cli_result(data)):
+                    with self.assertRaisesRegex(RuntimeError, "no usable quota buckets"):
+                        antigravity._fetch_gemini_usage_uncached()
+
+    def test_timeout_is_below_the_provider_deadline(self) -> None:
+        from agent_quota import PROVIDER_FETCH_TIMEOUT
+
+        self.assertLess(antigravity.AGY_TIMEOUT, PROVIDER_FETCH_TIMEOUT)
 
 
 class GeminiConfigTests(unittest.TestCase):
@@ -542,6 +620,15 @@ class GeminiConfigTests(unittest.TestCase):
     def test_blank_and_malformed_entries_stay_missing(self) -> None:
         path = self.dir / "gemini.conf"
         path.write_text("GEMINI_PLAN=\nGEMINI_USER   # no '=' separator\n", encoding="utf-8")
+
+        self.assertEqual(
+            antigravity.load_gemini_config(path),
+            {"GEMINI_PLAN": None, "GEMINI_USER": None},
+        )
+
+    def test_invalid_utf8_is_treated_as_missing(self) -> None:
+        path = self.dir / "gemini.conf"
+        path.write_bytes(b"# old \xff comment\nGEMINI_PLAN=Pro\n")
 
         self.assertEqual(
             antigravity.load_gemini_config(path),

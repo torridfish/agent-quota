@@ -1289,6 +1289,8 @@ def _maybe_prompt_for_go_accounts(console: Console) -> None:
 
 def _maybe_prompt_for_gemini_labels(console: Console) -> None:
     """Prompt for the optional Gemini plan and user labels in gemini.conf."""
+    from rich.markup import escape
+
     from providers.antigravity import CONFIG_PATH, load_gemini_config
 
     saved = load_gemini_config()
@@ -1296,7 +1298,7 @@ def _maybe_prompt_for_gemini_labels(console: Console) -> None:
     user = saved.get("GEMINI_USER") or ""
     if plan or user:
         console.print(
-            f"  [dim]Saved Gemini labels: plan {plan or '—'}, user {user or '—'}[/]"
+            f"  [dim]Saved Gemini labels: plan {escape(plan) or '—'}, user {escape(user) or '—'}[/]"
         )
     if not Confirm.ask(
         "  Set the Gemini plan and user labels? (agy does not report them)",
@@ -1304,16 +1306,23 @@ def _maybe_prompt_for_gemini_labels(console: Console) -> None:
     ):
         return
 
-    console.print("  [dim]Leave a value blank to remove it.[/]")
+    console.print("  [dim]Press Enter to keep the saved value, or type - to remove it.[/]")
     values: dict[str, str] = {}
     for key, label, current in (
         ("GEMINI_PLAN", "Plan (e.g. Pro)", plan),
         ("GEMINI_USER", "User (e.g. your email)", user),
     ):
+        # No Rich default: Rich returns the default for an empty answer, so
+        # the saved value is shown in the question and kept here instead.
+        question = f"  {label}" + (f" [dim]\\[saved: {escape(current)}][/]" if current else "")
         while True:
             value = Prompt.ask(
-                f"  {label}", default=current, show_default=bool(current)
+                question, default="", show_default=False, console=console
             ).strip()
+            if value == "-":
+                value = ""
+            elif not value:
+                value = current
             try:
                 toml_edit.check_secret_value(value)
             except ValueError as exc:

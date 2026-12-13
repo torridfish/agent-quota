@@ -28,10 +28,13 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from common import format_eta, get_cached_or_fetch
@@ -45,8 +48,9 @@ CONFIG_PATH = Path("~/.config/agent-quota/gemini.conf").expanduser()
 CONFIG_KEYS = ("GEMINI_PLAN", "GEMINI_USER")
 
 CACHE_TTL = 120
-# One run takes approximately 3 s; allow for a slow start or a slow network.
-AGY_TIMEOUT = 30
+# One run takes approximately 3 s. The limit stays below the 30 s provider
+# deadline in agent_quota.py, so the child is stopped before that deadline.
+AGY_TIMEOUT = 25
 USAGE_COMMAND = ("-p", "/usage", "--output-format", "json")
 # The extension backend can run with a PATH that omits ~/.local/bin.
 _AGY_BIN_CANDIDATES = (
@@ -57,6 +61,10 @@ _AGY_BIN_CANDIDATES = (
 _MAX_ERROR_CHARS = 300
 # The CLI sends this reset time for a bucket that has no use yet.
 _EPOCH_RESET_PREFIX = "1970-01-01"
+# When agy is signed out, it writes this to stderr and then waits 60 s for a
+# browser login or a pasted code. The text is matched case-insensitively.
+_AUTH_PROMPT = "authentication required"
+_SIGNED_OUT_MESSAGE = "agy is not signed in. Run `agy` once to sign in."
 
 
 # ==================== User labels ====================
@@ -73,7 +81,7 @@ def load_gemini_config(config_path: Path | None = None) -> dict:
     config: dict = {key: None for key in CONFIG_KEYS}
     try:
         lines = read_secret_lines(path)
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return config
     for line in lines:
         line = line.strip()
@@ -117,6 +125,68 @@ def _short(text: str) -> str:
     return text
 
 
+def _stop(proc: subprocess.Popen) -> None:
+    """Stop agy and any child that it started."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, AttributeError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_agy(binary: str) -> tuple[int, str, str, bool]:
+    """Run the usage command and return ``(code, stdout, stderr, signed_out)``.
+
+    stderr is read while agy runs. If agy asks for a login, it is stopped at
+    once, because it would otherwise wait 60 s for a browser login.
+    """
+    with subprocess.Popen(
+        [binary, *USAGE_COMMAND],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=Path.home(),
+        start_new_session=True,
+    ) as proc:
+        return _watch_agy(proc)
+
+
+def _watch_agy(proc: subprocess.Popen) -> tuple[int, str, str, bool]:
+    stdout_parts: list[str] = []
+    stderr_lines: list[str] = []
+    signed_out = threading.Event()
+
+    def read_stdout() -> None:
+        stdout_parts.append(proc.stdout.read())
+
+    def read_stderr() -> None:
+        for line in proc.stderr:
+            stderr_lines.append(line)
+            if _AUTH_PROMPT in line.casefold():
+                signed_out.set()
+                _stop(proc)
+
+    readers = [
+        threading.Thread(target=read_stdout, daemon=True),
+        threading.Thread(target=read_stderr, daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    try:
+        code = proc.wait(timeout=AGY_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _stop(proc)
+        proc.wait()
+        raise RuntimeError(f"`agy -p /usage` did not finish in {AGY_TIMEOUT} s.") from None
+    finally:
+        for reader in readers:
+            reader.join(timeout=2)
+    return code, "".join(stdout_parts), "".join(stderr_lines), signed_out.is_set()
+
+
 def _run_agy_usage() -> dict:
     """Run ``agy -p /usage --output-format json`` and return the parsed result."""
     binary = _agy_binary()
@@ -125,29 +195,32 @@ def _run_agy_usage() -> dict:
             "Antigravity CLI (agy) not found. Install it and run `agy` once to sign in."
         )
     try:
-        proc = subprocess.run(
-            [binary, *USAGE_COMMAND],
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            cwd=Path.home(),
-            timeout=AGY_TIMEOUT,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"`agy -p /usage` did not finish in {AGY_TIMEOUT} s.") from None
+        code, stdout, stderr, signed_out = _run_agy(binary)
     except OSError as exc:
         raise RuntimeError(f"Could not run agy: {exc}") from None
+    if signed_out:
+        raise RuntimeError(_SIGNED_OUT_MESSAGE)
 
-    stdout = proc.stdout or ""
     try:
         result = json.loads(stdout)
     except ValueError:
-        detail = _short(proc.stderr or stdout) or f"exit code {proc.returncode}"
+        result = None
+    if code != 0:
+        # agy can write a JSON error and exit non-zero; never use that output.
+        detail = ""
+        if isinstance(result, dict):
+            detail = str(result.get("error") or result.get("response") or "")
+        detail = _short(detail or stderr or stdout)
+        if "authentication" in detail.casefold():
+            raise RuntimeError(_SIGNED_OUT_MESSAGE)
         raise RuntimeError(
-            f"`agy -p /usage` did not return JSON ({detail}). "
-            "Run `agy` once to sign in."
-        ) from None
+            f"`agy -p /usage` failed with exit code {code}"
+            + (f": {detail}" if detail else "")
+            + "."
+        )
+    if result is None:
+        detail = _short(stderr or stdout) or "empty output"
+        raise RuntimeError(f"`agy -p /usage` did not return JSON ({detail}).")
     if not isinstance(result, dict):
         raise RuntimeError("`agy -p /usage` returned a non-object payload.")
     return result
@@ -157,16 +230,17 @@ def _usage_data(result: dict) -> dict:
     """Check the CLI result and return ``command.data``.
 
     The checks make sure that the output came from the ``/usage`` slash
-    command. If a future CLI sent ``/usage`` to the model as a prompt, the
-    result would have no ``usage`` command and at least one turn.
+    command and that no model ran. If a future CLI sent ``/usage`` to the
+    model as a prompt, the result would have no ``usage`` command, at least
+    one turn, and token use.
     """
     status = result.get("status")
     if status != "SUCCESS":
-        detail = _short(result.get("response") or result.get("error") or "")
+        detail = _short(result.get("error") or result.get("response") or "")
         raise RuntimeError(
             f"`agy -p /usage` failed with status {status!r}"
             + (f": {detail}" if detail else "")
-            + ". Run `agy` once to sign in."
+            + "."
         )
     command = result.get("command")
     if not isinstance(command, dict) or command.get("name") != "usage":
@@ -175,9 +249,20 @@ def _usage_data(result: dict) -> dict:
             "The installed agy version may not support it."
         )
     turns = result.get("num_turns")
-    if turns not in (0, None):
+    if type(turns) is not int or turns != 0:
         raise RuntimeError(
-            f"`agy -p /usage` started {turns} model turn(s); the output was not used."
+            f"`agy -p /usage` reported {turns!r} model turns, not 0; "
+            "the output was not used."
+        )
+    usage = result.get("usage")
+    if usage is not None and not isinstance(usage, dict):
+        raise RuntimeError("`agy -p /usage` returned a malformed usage field.")
+    if isinstance(usage, dict) and any(
+        isinstance(count, (int, float)) and not isinstance(count, bool) and count != 0
+        for count in usage.values()
+    ):
+        raise RuntimeError(
+            "`agy -p /usage` reported token use; the output was not used."
         )
     data = command.get("data")
     if not isinstance(data, dict):
@@ -338,8 +423,9 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
 
 def _fetch_gemini_usage_uncached() -> dict:
     groups = _parse_usage(_usage_data(_run_agy_usage()))
-    if not groups:
-        raise RuntimeError("`agy -p /usage` returned no quota groups.")
+    # A result with no usable bucket would be cached as a card with no gauges.
+    if not any(group["buckets"] for group in groups):
+        raise RuntimeError("`agy -p /usage` returned no usable quota buckets.")
     return {"groups": groups}
 
 

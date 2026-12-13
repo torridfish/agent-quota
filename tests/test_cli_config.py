@@ -748,7 +748,11 @@ class SaveSecretValueTests(unittest.TestCase):
 
 
 class GeminiLabelPromptTests(unittest.TestCase):
-    """`agent-quota setup` writes the optional Gemini plan and user labels."""
+    """`agent-quota setup` writes the optional Gemini plan and user labels.
+
+    The answers go through `input()`, so Rich's real `Prompt.ask` runs: a mock
+    of `Prompt.ask` would hide how Rich handles an empty answer.
+    """
 
     def run_prompt(self, initial: str | None, confirm: bool, answers: list[str]) -> tuple[str | None, str]:
         from providers import antigravity
@@ -761,9 +765,9 @@ class GeminiLabelPromptTests(unittest.TestCase):
             console = agent_quota.Console(file=output, width=200)
             with mock.patch.object(antigravity, "CONFIG_PATH", path), \
                     mock.patch.object(agent_quota.Confirm, "ask", return_value=confirm), \
-                    mock.patch.object(agent_quota.Prompt, "ask", side_effect=answers) as ask:
+                    mock.patch("builtins.input", side_effect=answers) as typed:
                 agent_quota._maybe_prompt_for_gemini_labels(console)
-            self.prompt_defaults = [call.kwargs.get("default") for call in ask.call_args_list]
+            self.questions = [str(call.args[0]) if call.args else "" for call in typed.call_args_list]
             text = path.read_text() if path.exists() else None
         return text, output.getvalue()
 
@@ -776,12 +780,25 @@ class GeminiLabelPromptTests(unittest.TestCase):
         )
         self.assertIn("saved", output)
 
-    def test_saved_labels_are_the_defaults_and_blank_removes_one(self) -> None:
+    def test_enter_keeps_the_saved_value_and_dash_removes_it(self) -> None:
+        text, output = self.run_prompt(
+            "GEMINI_PLAN=Pro\nGEMINI_USER=me@example.com\n", True, ["", "-"]
+        )
+        self.assertEqual(text, "GEMINI_PLAN=Pro\nGEMINI_USER=\n")
+        self.assertIn("Press Enter to keep", output)
+
+    def test_saved_values_are_shown_in_the_questions(self) -> None:
+        _, output = self.run_prompt(
+            "GEMINI_PLAN=Pro [x]\nGEMINI_USER=me@example.com\n", True, ["Ultra", ""]
+        )
+        self.assertIn("[saved: Pro [x]]", output)
+        self.assertIn("[saved: me@example.com]", output)
+
+    def test_new_value_replaces_the_saved_one(self) -> None:
         text, _ = self.run_prompt(
             "GEMINI_PLAN=Pro\nGEMINI_USER=me@example.com\n", True, ["Ultra", ""]
         )
-        self.assertEqual(self.prompt_defaults, ["Pro", "me@example.com"])
-        self.assertEqual(text, "GEMINI_PLAN=Ultra\nGEMINI_USER=\n")
+        self.assertEqual(text, "GEMINI_PLAN=Ultra\nGEMINI_USER=me@example.com\n")
 
     def test_declining_or_no_change_writes_nothing(self) -> None:
         text, _ = self.run_prompt(None, False, [])
@@ -789,11 +806,30 @@ class GeminiLabelPromptTests(unittest.TestCase):
         text, output = self.run_prompt(None, True, ["", ""])
         self.assertIsNone(text)
         self.assertIn("No change", output)
+        text, output = self.run_prompt("GEMINI_PLAN=Pro\n", True, ["", ""])
+        self.assertEqual(text, "GEMINI_PLAN=Pro\n")
+        self.assertIn("No change", output)
 
     def test_value_with_a_line_break_is_asked_again(self) -> None:
-        text, output = self.run_prompt(None, True, ["Pro\u2028x", "Pro", ""])
+        text, output = self.run_prompt(None, True, ["Pro x", "Pro", ""])
         self.assertIn("line-break", output)
         self.assertEqual(text.splitlines()[-2:], ["GEMINI_PLAN=Pro", "GEMINI_USER="])
+
+    def test_invalid_utf8_file_is_not_overwritten(self) -> None:
+        text_bytes = b"# \xff\nGEMINI_PLAN=Pro\n"
+        from providers import antigravity
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "gemini.conf"
+            path.write_bytes(text_bytes)
+            output = io.StringIO()
+            console = agent_quota.Console(file=output, width=200)
+            with mock.patch.object(antigravity, "CONFIG_PATH", path), \
+                    mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
+                    mock.patch("builtins.input", side_effect=["Ultra", ""]):
+                agent_quota._maybe_prompt_for_gemini_labels(console)
+            self.assertEqual(path.read_bytes(), text_bytes)
+        self.assertIn("✗", output.getvalue())
 
 
 class ConfigProblemWordingTests(unittest.TestCase):
