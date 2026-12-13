@@ -96,11 +96,21 @@ function orderedHiddenMetrics(hidden, metricOptions) {
     return ordered;
 }
 
+/**
+ * One key for each layout card, for the edit history.  The account id is
+ * included because a rename can keep the card id (the title is sanitized)
+ * and change the `hidden-accounts` entry of the account.
+ */
+export function layoutCardKeys() {
+    return layoutCards().map(card => (card.workspaceId === undefined
+        ? card.id : `${card.id}\n${card.workspaceId}`));
+}
+
 function snapshot() {
     return structuredClone({
         layout: state.layout,
         // Not restored; it only makes the history stale when the cards change.
-        cards: layoutCards().map(card => card.id),
+        cards: layoutCardKeys(),
         settings: {
             providers: [...(state.settings.providers ?? [])],
             'provider-order': [...(state.settings['provider-order'] ?? [])],

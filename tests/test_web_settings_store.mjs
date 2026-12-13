@@ -18,7 +18,7 @@ const {toggleWorkspace} = store;
 const {previewSetting, previewedSettings, clearPreview, hasPreview} = store;
 // The editor module runs its module-level bookkeeping on import and only
 // touches the DOM inside its render functions, so its pure helpers load here.
-const {cardWidthControls} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
+const {cardWidthControls, layoutCardKeys} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -2236,4 +2236,15 @@ test('saveGoAccounts forgets the hidden entries of accounts that are gone', asyn
     assert.deepEqual(store.layoutCards().filter(card => card.providerId === 'go').map(card => card.id),
         [GO_HOME]);
     assert.ok(writes.some(entry => entry.payload?.key === 'hidden-accounts'));
+});
+
+test('layoutCardKeys changes when a rename keeps the go card id', () => {
+    hydrate(goData());
+    const before = layoutCardKeys();
+    hydrate(goData({}, [
+        {index: 1, title: 'Work', workspaceId: 'Work'},
+        {index: 2, title: 'Home_lab', workspaceId: 'Home_lab'},
+    ]));
+    assert.deepEqual(store.layoutCards().map(card => card.id), ['claude', GO_WORK, GO_HOME, 'zai']);
+    assert.notDeepEqual(layoutCardKeys(), before);
 });

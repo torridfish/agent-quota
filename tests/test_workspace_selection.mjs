@@ -198,3 +198,11 @@ test('prunedHiddenAccounts drops gone accounts and every entry below two account
     assert.deepEqual(prunedHiddenAccounts('go', ['Home'], ['go:Home', 'zen:x']), ['zen:x']);
     assert.deepEqual(prunedHiddenAccounts('go', [], configured), ['zen:x']);
 });
+
+test('prunedHiddenAccounts drops every entry when the kept entries hide all accounts', () => {
+    // Work was the only shown account and it was removed: Home and Lab show
+    // now, and must not be hidden again when a third account is added.
+    const configured = ['zen:x', 'go:Home', 'go:Lab'];
+    assert.deepEqual(prunedHiddenAccounts('go', ['Home', 'Lab'], configured), ['zen:x']);
+    assert.deepEqual(prunedHiddenAccounts('go', ['Home', 'Lab', 'New'], configured), configured);
+});

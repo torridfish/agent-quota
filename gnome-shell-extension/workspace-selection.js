@@ -137,20 +137,25 @@ export function hiddenAccountsWithShown(key, accountIds, configuredEntries, show
 
 /**
  * `hidden-accounts` after the saved accounts of provider `key` became
- * `accountIds`: entries of accounts that are gone are dropped, and with fewer
- * than two accounts every entry of `key` is dropped (one account is always
- * shown, and an old entry would hide it again when a second account is
- * added).  Entries of other providers are kept.
+ * `accountIds`: entries of accounts that are gone are dropped.  Every entry of
+ * `key` is dropped when fewer than two accounts remain, or when the kept
+ * entries hide every remaining account.  In both cases all the accounts are
+ * shown now, and an old entry would hide one of them again when an account
+ * is added.  Entries of other providers are kept.
  */
 export function prunedHiddenAccounts(key, accountIds, configuredEntries) {
     const prefix = `${key}:`;
     const ids = new Set((accountIds ?? []).map(String));
-    return (configuredEntries ?? []).filter(entry => {
+    const kept = (configuredEntries ?? []).filter(entry => {
         const text = String(entry);
         if (!text.startsWith(prefix))
             return true;
         return ids.size >= 2 && ids.has(text.slice(prefix.length));
     });
+    const hidden = new Set(kept.map(String));
+    if ([...ids].every(id => hidden.has(hiddenAccountEntry(key, id))))
+        return kept.filter(entry => !String(entry).startsWith(prefix));
+    return kept;
 }
 
 /**
