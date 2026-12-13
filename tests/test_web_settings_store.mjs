@@ -18,7 +18,7 @@ const {toggleWorkspace} = store;
 const {previewSetting, previewedSettings, clearPreview, hasPreview} = store;
 // The editor module runs its module-level bookkeeping on import and only
 // touches the DOM inside its render functions, so its pure helpers load here.
-const {cardWidthControls, layoutCardKeys} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
+const {cardWidthControls, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -1179,6 +1179,146 @@ test('committing a layout never shrinks the width to fit the right-most card', a
     assert.equal(sent.layout.columns, 3);
     assert.equal(sent.settings['layout-columns'], 3);
     assert.equal(state.layout.columns, 3);
+});
+
+test('card drops extend the popup only when the card crosses its right edge', async () => {
+    const log = installServer();
+    hydrate(baseData({'popup-layout': savedAt(3), 'metric-options': WIDTH_METRICS}));
+    assert.deepEqual(cardDropColumns(3, 1, 2, 0, 80), {col: 1, columns: 3});
+    assert.deepEqual(cardDropColumns(3, 1, 2, -240, 80), {col: 0, columns: 3});
+    assert.deepEqual(cardDropColumns(3, 1, 2, 500, 80), {col: 3, columns: 5});
+    const {col, columns} = cardDropColumns(3, 0, 2, 158, 80);
+    const layout = layoutModel.placeProvider({...state.layout, columns}, 'claude', col, 0, store.metricMap());
+    await saveChange({layout});
+    const sent = log.finished.find(entry => entry.path === '/api/layout').payload;
+    assert.equal(sent.settings['layout-columns'], 4);
+    assert.equal(sent.layout.providers.find(card => card.id === 'claude').col, 2);
+});
+
+test('undoing a width change keeps an empty popup-layout auto-fitting instead of freezing it', async () => {
+    const log = installServer();
+    hydrate(baseData({'metric-options': ['claude:a', 'claude:b', 'claude:c', 'claude:d']}));
+    const metrics = store.metricMap();
+    assert.equal(state.settings['popup-layout'], '');
+    assert.equal(state.layout.columns, 3);
+    assert.equal(state.layout.providers.find(p => p.id === 'claude').w, 3);
+
+    const before = {
+        layout: structuredClone(state.layout),
+        popupLayout: '',
+        settings: {
+            providers: [...state.settings.providers],
+            'provider-order': [...state.settings['provider-order']],
+            'override-providers': Boolean(state.settings['override-providers']),
+            'use-cli-config': state.settings['use-cli-config'] !== false,
+            'hidden-metrics': [...(state.settings['hidden-metrics'] ?? [])],
+            'codex-workspaces': [...(state.settings['codex-workspaces'] ?? [])],
+        },
+    };
+
+    // Widening to four columns auto-fits the four gauges without saving a layout.
+    await store.saveLayoutColumns(4);
+    assert.equal(state.settings['popup-layout'], '');
+    assert.equal(state.layout.columns, 4);
+    assert.equal(state.layout.providers.find(p => p.id === 'claude').w, 4);
+
+    // Undo: the snapshot restores the width alone, keeping the auto-layout empty.
+    const plan = restoreSnapshotChanges(before, metrics, state.settings['popup-layout']);
+    assert.equal(plan.layout, null);
+    assert.equal(plan.settings['layout-columns'], 3);
+    await saveChange(plan);
+    assert.equal(state.settings['popup-layout'], '');
+    assert.equal(state.layout.columns, 3);
+    assert.equal(state.layout.providers.find(p => p.id === 'claude').w, 3);
+
+    // Widening again re-fits to four columns instead of staying frozen at three.
+    await store.saveLayoutColumns(4);
+    assert.equal(state.settings['popup-layout'], '');
+    assert.equal(state.layout.columns, 4);
+    assert.equal(state.layout.providers.find(p => p.id === 'claude').w, 4);
+});
+
+test('restoreSnapshotChanges writes a saved layout back in full', () => {
+    hydrate(baseData({'popup-layout': savedAt(3), 'metric-options': WIDTH_METRICS}));
+    const metrics = store.metricMap();
+    const saved = {
+        layout: structuredClone(state.layout),
+        popupLayout: state.settings['popup-layout'],
+        settings: {
+            providers: [...state.settings.providers],
+            'provider-order': [...state.settings['provider-order']],
+            'override-providers': Boolean(state.settings['override-providers']),
+            'use-cli-config': state.settings['use-cli-config'] !== false,
+            'hidden-metrics': [...(state.settings['hidden-metrics'] ?? [])],
+            'codex-workspaces': [...(state.settings['codex-workspaces'] ?? [])],
+        },
+    };
+    const plan = restoreSnapshotChanges(saved, metrics, state.settings['popup-layout']);
+    assert.notEqual(plan.layout, null);
+    assert.equal(plan.layout.columns, 3);
+    assert.deepEqual(plan.settings, saved.settings);
+});
+
+test('restoring an empty snapshot after a layout was saved falls back to a full layout', () => {
+    hydrate(baseData({'metric-options': ['claude:a', 'claude:b', 'claude:c', 'claude:d']}));
+    const metrics = store.metricMap();
+    const empty = {
+        layout: structuredClone(state.layout),
+        popupLayout: '',
+        settings: {
+            providers: [], 'provider-order': [], 'override-providers': false,
+            'use-cli-config': true, 'hidden-metrics': [], 'codex-workspaces': [],
+        },
+    };
+    const plan = restoreSnapshotChanges(empty, metrics, '{"version":1,"columns":3,"providers":[]}');
+    assert.notEqual(plan.layout, null, 'cannot clear popup-layout, so a full layout is restored');
+    assert.equal(plan.layout.columns, 3);
+});
+
+test('a placeholder card dragged right keeps the column its widened span needs', () => {
+    const spanAt = columns => layoutModel.providerGridSpan(
+        {id: 'copilot', gaugeColumns: 1, order: []},
+        layoutModel.PREVIEW_METRICS_UNAVAILABLE,
+        columns).w;
+    assert.equal(spanAt(1), 1);
+    assert.equal(spanAt(2), 2);
+    // No move: still one column at the left edge.
+    assert.deepEqual(cardDropColumns(1, 0, spanAt, 0, 80), {col: 0, columns: 1});
+    // One column right: the placeholder widens to two columns, so the grid
+    // grows to three so the card can sit at column 1.
+    const {col, columns} = cardDropColumns(1, 0, spanAt, 80, 80);
+    assert.deepEqual({col, columns}, {col: 1, columns: 3});
+    // Far right clamps to five columns.
+    assert.deepEqual(cardDropColumns(1, 0, spanAt, 500, 80), {col: 3, columns: 5});
+    // Dropping at that column lands the card at col 1 with span 2, not col 0.
+    const metrics = new Map([['copilot', layoutModel.PREVIEW_METRICS_UNAVAILABLE]]);
+    const dropped = layoutModel.placeProvider(
+        {version: 1, columns, providers: [{id: 'copilot', gaugeColumns: 1, order: []}]},
+        'copilot', col, 0, metrics);
+    const card = dropped.providers.find(p => p.id === 'copilot');
+    assert.deepEqual([card.col, card.w], [1, 2]);
+    // A real one-gauge card keeps its fixed span and behaves as before.
+    assert.deepEqual(cardDropColumns(1, 0, 1, 80, 80), {col: 1, columns: 2});
+});
+
+test('the desktop tray margin takes precedence over the workspace margin', () => {
+    const workspace = {left: 0, right: 800, top: 0, bottom: 600};
+    const tray = {left: 816, right: 1100, top: 0, bottom: 600};
+    // A 16px gap leaves 8px before the pointer enters the tray margin.
+    assert.equal(removalDropTarget(807, 300, tray, workspace), false);
+    assert.equal(removalDropTarget(808, 300, tray, workspace), true);
+    assert.equal(removalDropTarget(816, 300, tray, workspace), true);
+});
+
+test('a card dragged just past a full-width canvas extends instead of removing', () => {
+    // The canvas fills the workspace: both right edges line up at x=800.
+    const workspaceRect = {left: 0, right: 800, top: 0, bottom: 600};
+    const trayRect = {left: 0, right: 800, top: 650, bottom: 750};
+    assert.equal(removalDropTarget(400, 300, trayRect, workspaceRect), false, 'inside the canvas');
+    assert.equal(removalDropTarget(830, 300, trayRect, workspaceRect), false, 'just past the right edge still extends');
+    assert.equal(removalDropTarget(841, 300, trayRect, workspaceRect), true, 'past the 36px margin removes');
+    assert.equal(removalDropTarget(400, 700, trayRect, workspaceRect), true, 'over the tray removes');
+    assert.equal(removalDropTarget(400, 642, trayRect, workspaceRect), true, 'inside the tray margin removes');
 });
 
 test('saveLayoutColumns writes the repacked layout and the setting in one request', async () => {
