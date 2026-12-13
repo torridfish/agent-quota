@@ -199,7 +199,7 @@ The balance endpoint does not report a currency, so the host is used to infer it
 
 ### Gemini (Antigravity)
 
-The quota comes from the official CLI: agent-quota runs `agy -p /usage --output-format json` and reads the quota pools from the JSON result. This slash command does not start a model turn, so it does not use quota. agent-quota does not read the `agy` OAuth token and does not call Google endpoints directly. If the result shows a model turn or comes from a command other than `/usage`, agent-quota shows an error and does not use the output. When `agy` is not on `PATH`, agent-quota also looks in `~/.local/bin/agy` and `/usr/local/bin/agy`. When `agy` is not signed in, it asks for a browser login; agent-quota stops it at once and shows that you must run `agy` to sign in.
+The quota comes from the official CLI: agent-quota runs `agy -p /usage --output-format json` and reads the quota pools from the JSON result. This slash command does not start a model turn, so it does not use quota. agent-quota does not read the `agy` OAuth token and does not call Google endpoints directly. If the result shows a model turn or comes from a command other than `/usage`, agent-quota shows an error and does not use the output. When `agy` is not on `PATH`, agent-quota also looks in `~/.local/bin/agy` and `/usr/local/bin/agy`. Before it asks for the quota, agent-quota runs `agy login --status`, which does not open a browser. If `agy` is not signed in, agent-quota does not run `/usage` (which would open a browser login on every refresh) and shows that you must run `agy login`.
 
 Antigravity shares quota across model families. Supported pools, including `Gemini` and `C/C`, can report 5-hour and 7-day windows. Usage within a pool is proportional to token cost.
 

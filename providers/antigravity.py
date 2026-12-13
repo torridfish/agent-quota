@@ -52,6 +52,9 @@ CACHE_TTL = 120
 # deadline in agent_quota.py, so the child is stopped before that deadline.
 AGY_TIMEOUT = 25
 USAGE_COMMAND = ("-p", "/usage", "--output-format", "json")
+# Exits 0 when signed in and 1 when not. It never starts a browser login.
+STATUS_COMMAND = ("login", "--status")
+STATUS_TIMEOUT = 10
 # The extension backend can run with a PATH that omits ~/.local/bin.
 _AGY_BIN_CANDIDATES = (
     Path.home() / ".local" / "bin" / "agy",
@@ -61,10 +64,11 @@ _AGY_BIN_CANDIDATES = (
 _MAX_ERROR_CHARS = 300
 # The CLI sends this reset time for a bucket that has no use yet.
 _EPOCH_RESET_PREFIX = "1970-01-01"
-# When agy is signed out, it writes this to stderr and then waits 60 s for a
-# browser login or a pasted code. The text is matched case-insensitively.
+# When agy is signed out, "agy -p" opens a browser login, writes this to
+# stderr, and waits 60 s. _login_status prevents that run; this text is the
+# second guard. It is matched case-insensitively.
 _AUTH_PROMPT = "authentication required"
-_SIGNED_OUT_MESSAGE = "agy is not signed in. Run `agy` once to sign in."
+_SIGNED_OUT_MESSAGE = "agy is not signed in. Run `agy login` to sign in."
 
 
 # ==================== User labels ====================
@@ -123,6 +127,34 @@ def _short(text: str) -> str:
     if len(text) > _MAX_ERROR_CHARS:
         return text[: _MAX_ERROR_CHARS - 1] + "…"
     return text
+
+
+def _login_status(binary: str) -> bool | None:
+    """Return True if agy is signed in, False if not, None if unknown.
+
+    ``agy login --status`` only reads the stored sign-in. Running it first
+    means that a signed-out agy never gets the usage command, which would
+    open a browser login on every refresh. An agy without this subcommand,
+    or any other failure, gives None, and the usage command runs as before.
+    """
+    try:
+        proc = subprocess.run(
+            [binary, *STATUS_COMMAND],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            cwd=Path.home(),
+            timeout=STATUS_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 0:
+        return True
+    output = f"{proc.stdout}\n{proc.stderr}".casefold()
+    if proc.returncode == 1 and "not signed in" in output:
+        return False
+    return None
 
 
 def _stop(proc: subprocess.Popen) -> None:
@@ -194,6 +226,8 @@ def _run_agy_usage() -> dict:
         raise RuntimeError(
             "Antigravity CLI (agy) not found. Install it and run `agy` once to sign in."
         )
+    if _login_status(binary) is False:
+        raise RuntimeError(_SIGNED_OUT_MESSAGE)
     try:
         code, stdout, stderr, signed_out = _run_agy(binary)
     except OSError as exc:

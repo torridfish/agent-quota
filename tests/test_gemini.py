@@ -466,30 +466,40 @@ class RunAgyTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
 
-    def fake_agy(self, body: str, stdout: str = "") -> mock._patch:
-        """Return a patch that makes a script with `body` the agy binary."""
+    def fake_agy(self, body: str, stdout: str = "", status: str = "exit 0\n") -> mock._patch:
+        """Return a patch that makes a script the agy binary.
+
+        `status` runs for `agy login --status`, `body` for the usage command.
+        Each run appends its arguments to calls.txt.
+        """
         out = self.dir / "stdout.txt"
         out.write_text(stdout, encoding="utf-8")
-        args = self.dir / "args.txt"
+        calls = self.dir / "calls.txt"
         script = self.dir / "agy"
         script.write_text(
             "#!/bin/sh\n"
-            f'printf "%s\\n" "$@" > "{args}"\n'
+            f'echo "$*" >> "{calls}"\n'
             f'OUT="{out}"\n'
+            'if [ "$1" = login ]; then\n'
+            + status
+            + "fi\n"
             + body,
             encoding="utf-8",
         )
         script.chmod(0o755)
         return mock.patch.object(antigravity, "_agy_binary", return_value=str(script))
 
-    def args(self) -> list[str]:
-        return (self.dir / "args.txt").read_text(encoding="utf-8").splitlines()
+    def calls(self) -> list[str]:
+        path = self.dir / "calls.txt"
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
     def test_runs_the_usage_slash_command_in_print_mode(self) -> None:
         with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result())):
             usage = antigravity._fetch_gemini_usage_uncached()
 
-        self.assertEqual(self.args(), ["-p", "/usage", "--output-format", "json"])
+        self.assertEqual(
+            self.calls(), ["login --status", "-p /usage --output-format json"]
+        )
         self.assertEqual(
             [group["name"] for group in usage["groups"]],
             ["Gemini Models", "Claude and GPT models"],
@@ -514,6 +524,31 @@ class RunAgyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
                 antigravity._run_agy_usage()
         self.assertLess(time.monotonic() - started, 10)
+
+    def test_signed_out_status_skips_the_usage_command(self) -> None:
+        # What agy 1.5.25 prints for "agy login --status" when signed out.
+        status = "echo \"Error: not signed in; run 'agy login' to sign in\" >&2\nexit 1\n"
+        with self.fake_agy('echo "usage ran" >&2\nexit 9\n', status=status):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        self.assertEqual(self.calls(), ["login --status"])
+
+    def test_unknown_status_still_runs_the_usage_command(self) -> None:
+        for status in (
+            'echo "Error: unknown subcommand: login" >&2\nexit 1\n',
+            'echo "something else" >&2\nexit 1\n',
+            "exit 2\n",
+        ):
+            with self.subTest(status=status):
+                (self.dir / "calls.txt").unlink(missing_ok=True)
+                with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result()), status=status):
+                    self.assertEqual(antigravity._run_agy_usage()["status"], "SUCCESS")
+                self.assertEqual(len(self.calls()), 2)
+
+    def test_status_timeout_still_runs_the_usage_command(self) -> None:
+        with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result()), status="sleep 30\n"), \
+                mock.patch.object(antigravity, "STATUS_TIMEOUT", 0.5):
+            self.assertEqual(antigravity._run_agy_usage()["status"], "SUCCESS")
 
     def test_json_auth_error_with_exit_code_1_says_signed_out(self) -> None:
         # What agy 1.5.25 prints after its 60 s login wait ends.
