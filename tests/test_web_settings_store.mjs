@@ -2238,6 +2238,58 @@ test('saveGoAccounts forgets the hidden entries of accounts that are gone', asyn
     assert.ok(writes.some(entry => entry.payload?.key === 'hidden-accounts'));
 });
 
+function fakeGoAccountsSave(accounts) {
+    globalThis.fetch = async (path, {body = null} = {}) => {
+        const payload = body ? JSON.parse(body) : null;
+        if (path === '/api/go-accounts')
+            return {ok: true, json: async () => ({accounts})};
+        return {ok: true, json: async () => ({key: payload?.key, value: payload?.value, ok: true})};
+    };
+}
+
+test('saveGoAccounts does not let a stale entry hide the only account after an add', async () => {
+    // go.conf lost Work outside this page; the entry for Home stayed in dconf.
+    fakeGoAccountsSave([
+        {index: 1, title: 'Home', workspaceId: 'Home'},
+        {index: 2, title: 'New', workspaceId: 'New'},
+    ]);
+    hydrate(goData({'hidden-accounts': ['go:Home', 'zen:x']},
+        [{index: 1, title: 'Home', workspaceId: 'Home'}]));
+    await store.saveGoAccounts([{index: 1, title: 'Home'}, {title: 'New', key: 'k'}], []);
+    await sleep(0);
+    assert.deepEqual(state.settings['hidden-accounts'], ['zen:x']);
+    assert.deepEqual(store.enabledCardIds(), ['claude', 'go:Home', 'go:New']);
+});
+
+test('saveGoAccounts does not let entries that hide every account hide them after an add', async () => {
+    fakeGoAccountsSave([
+        {index: 1, title: 'Home', workspaceId: 'Home'},
+        {index: 2, title: 'Lab', workspaceId: 'Lab'},
+        {index: 3, title: 'New', workspaceId: 'New'},
+    ]);
+    hydrate(goData({'hidden-accounts': ['go:Home', 'go:Lab']}, [
+        {index: 1, title: 'Home', workspaceId: 'Home'},
+        {index: 2, title: 'Lab', workspaceId: 'Lab'},
+    ]));
+    await store.saveGoAccounts([{index: 1, title: 'Home'}, {index: 2, title: 'Lab'}, {title: 'New', key: 'k'}], []);
+    await sleep(0);
+    assert.deepEqual(state.settings['hidden-accounts'], []);
+    assert.deepEqual(store.enabledCardIds(), ['claude', 'go:Home', 'go:Lab', 'go:New']);
+});
+
+test('saveGoAccounts keeps the entries when go.conf was unreadable before the save', async () => {
+    fakeGoAccountsSave([
+        {index: 1, title: 'Home', workspaceId: 'Home'},
+        {index: 2, title: 'Lab', workspaceId: 'Lab'},
+    ]);
+    const data = goData({'hidden-accounts': ['go:Lab']}, []);
+    data.goAccountsError = 'unreadable';
+    hydrate(data);
+    await store.saveGoAccounts([{index: 1, title: 'Home'}, {index: 2, title: 'Lab'}], null);
+    await sleep(0);
+    assert.deepEqual(state.settings['hidden-accounts'], ['go:Lab']);
+});
+
 test('layoutCardKeys changes when a rename keeps the go card id', () => {
     hydrate(goData());
     const before = layoutCardKeys();

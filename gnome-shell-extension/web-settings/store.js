@@ -1163,16 +1163,25 @@ export async function saveGoAccounts(accounts, expected = null) {
     let succeeded = false;
     try {
         const response = await api.goAccounts(accounts, expected);
+        // The accounts before the save, or null when go.conf was unreadable.
+        const previousIds = state.data.goAccountsError ? null
+            : (state.data.goAccounts ?? []).map(account => account.workspaceId).filter(Boolean);
         state.data.goAccounts = response.accounts;
         state.data.goAccountsError = null;
         // The account list decides which OpenCode Go cards exist.
         state.layout = buildLayout();
         // Forget hidden entries of accounts that are gone (see
-        // prunedHiddenAccounts).  saveSetting reports its own failure.
+        // prunedHiddenAccounts).  The entries are first pruned against the
+        // accounts before the save: entries that already showed every
+        // account (go.conf changed outside this page, or a failed write)
+        // must not hide an account that was shown when one is added or
+        // renamed.  saveSetting reports its own failure.
         const configured = state.settings['hidden-accounts'] ?? [];
+        const current = previousIds === null ? configured
+            : prunedHiddenAccounts('go', previousIds, configured);
         const pruned = prunedHiddenAccounts(
             'go', (response.accounts ?? []).map(account => account.workspaceId).filter(Boolean),
-            configured);
+            current);
         if (!sameValue(pruned, configured))
             saveSetting('hidden-accounts', pruned).catch(() => {});
         succeeded = true;
