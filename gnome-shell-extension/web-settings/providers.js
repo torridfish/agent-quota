@@ -3,6 +3,7 @@ import {
     followsConfigFile,
     providerSelectionSettings,
     saveChange,
+    saveGeminiLabels,
     saveGoAccounts,
     saveSecret,
     saveSetting,
@@ -385,6 +386,46 @@ function goAccountsEditor() {
             h('div', {class: 'secret-controls'}, keyInput, titleInput, add)));
 }
 
+function geminiLabelsEditor() {
+    const labels = state.data.geminiLabels ?? {plan: '', user: ''};
+    const input = (value, placeholder, label) => h('input', {
+        type: 'text',
+        value,
+        placeholder,
+        maxlength: 120,
+        spellcheck: false,
+        'aria-label': label,
+    });
+    const planInput = input(labels.plan, 'Plan, e.g. Pro', 'Gemini plan label');
+    const userInput = input(labels.user, 'User, e.g. your email', 'Gemini user label');
+    const save = button('Save', {
+        className: 'button primary',
+        onClick: async () => {
+            try {
+                await saveGeminiLabels({plan: planInput.value.trim(), user: userInput.value.trim()});
+                showToast('Gemini labels saved.');
+                rerender();
+            } catch (_error) {
+                // saveGeminiLabels already surfaced the error.
+            }
+        },
+    });
+    for (const node of [planInput, userInput]) {
+        node.addEventListener('keydown', event => {
+            if (event.key === 'Enter')
+                save.click();
+        });
+    }
+    const saved = Boolean(labels.plan || labels.user);
+    return h('div', {class: 'row secret-row'},
+        h('div', {class: 'row-copy'},
+            h('div', {class: 'row-title'}, 'Plan and user labels', ' ',
+                statusPill(saved ? 'Saved' : 'Not set', saved ? '' : 'muted')),
+            h('div', {class: 'row-desc',
+                text: 'agy does not report the plan or the account, so type them here. They are only shown on the card. Clear a field to remove it. Kept in ~/.config/agent-quota/gemini.conf.'})),
+        h('div', {class: 'secret-controls'}, planInput, userInput, save));
+}
+
 function providerBody(provider) {
     const parts = [];
     if (provider.login) {
@@ -422,6 +463,8 @@ function providerBody(provider) {
         parts.push(secretEditor(provider));
     if (provider.id === 'go')
         parts.push(goAccountsEditor());
+    if (provider.id === 'gemini')
+        parts.push(geminiLabelsEditor());
     if (provider.id === 'codex')
         parts.push(workspaceEditor());
     return h('div', {class: 'provider-body'}, parts);

@@ -85,6 +85,8 @@ export const api = {
     // Replace-all: entries keep an existing account by index or add one with a key.
     // `expected` is the list the page rendered, so the server can refuse a stale edit.
     goAccounts: (accounts, expected) => request('/api/go-accounts', {method: 'POST', body: {accounts, expected}}),
+    // Both Gemini labels at once; an empty value removes that label.
+    geminiLabels: labels => request('/api/gemini-labels', {method: 'POST', body: {labels}}),
     health: () => request('/api/health'),
     stop: async () => {
         const result = await request('/api/stop', {method: 'POST', body: {}});

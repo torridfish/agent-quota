@@ -203,7 +203,7 @@ The quota comes from the official CLI: agent-quota runs `agy -p /usage --output-
 
 Antigravity shares quota across model families. Supported pools, including `Gemini` and `C/C`, can report 5-hour and 7-day windows. Usage within a pool is proportional to token cost.
 
-`agy` does not report the plan or the account email. To show them, write them yourself, the same way as the OpenCode Go card titles. `agent-quota setup` asks for both values and writes this file for you. In setup, press Enter to keep a saved value, or type `-` to remove it:
+`agy` does not report the plan or the account email. To show them, write them yourself, the same way as the OpenCode Go card titles. `agent-quota setup`, or **Providers → Gemini (Antigravity)** in the GNOME settings page, writes this file for you. In setup, press Enter to keep a saved value, or type `-` to remove it. On the settings page, clear a field to remove it:
 
 ```ini
 # ~/.config/agent-quota/gemini.conf
