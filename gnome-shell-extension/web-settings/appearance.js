@@ -9,12 +9,11 @@ import {
     previewSetting,
     providerTitle,
     saveChange,
-    saveLayoutColumns,
     saveSetting,
     state,
 } from './store.js';
 import {constrainThresholdEdit, gaugeHoverText, isPercentageMetric, normalizeThresholds} from '../meter-layout.js';
-import {MAX_LAYOUT_COLUMNS, normalizeLayoutColumns} from '../layout-model.js';
+import {normalizeLayoutColumns} from '../layout-model.js';
 import {providerHeaderLabels, providerTitleOverflows} from '../provider-header.js';
 import {gaugeColours, previewGrid, previewHeader, previewHeaderCompact, sampleGaugeContent, unavailableGauge} from './gauge-preview.js';
 import {
@@ -49,8 +48,7 @@ const SAMPLE_METRICS = new Map([
 // The saved layout with the store's metric map, so both previews resolve
 // gauges through one rule: remembered gauges minus hidden ones, or a saved
 // gauge order when a provider has none remembered (the placeholder case).
-// The popup width is the saved (or, while its slider is dragged, the
-// previewed) maximum, not what the cards need.
+// Use the width that the user set in Layout, including empty columns.
 function previewModel(settings) {
     const columns = normalizeLayoutColumns(settings['layout-columns']);
     if (state.layout?.providers?.length) {
@@ -633,21 +631,6 @@ export function renderAppearance(container) {
             'layout-padding', {min: 0, max: 24, redraw}),
     );
 
-    const width = panel(
-        'Popup width',
-        'The popup is never wider than this many gauge columns.',
-        // Saved through saveLayoutColumns, which repacks a saved layout for
-        // the new width in the same write (cards wider than it are clamped).
-        sliderRow('Maximum columns',
-            'Widest the popup may get, in gauge columns. Cards wider than this are '
-            + 'clamped and re-packed to fit.',
-            'layout-columns', {
-                min: 1, max: MAX_LAYOUT_COLUMNS, unit: 'cols', redraw,
-                value: normalizeLayoutColumns(settings['layout-columns']),
-                save: (_key, next) => saveLayoutColumns(next),
-            }),
-    );
-
     const showCardTitle = settings['show-card-title'] ?? true;
     const titleDependent = {disabled: !showCardTitle};
     const userSwitch = switchControl(settings['show-user-info'], value => {
@@ -694,7 +677,7 @@ export function renderAppearance(container) {
 
     container.replaceChildren(
         h('div', {class: 'appearance-grid'},
-            h('div', {class: 'appearance-controls'}, colors, topbarPanel(rerender), gauge, width, spacing, popup),
+            h('div', {class: 'appearance-controls'}, colors, topbarPanel(rerender), gauge, spacing, popup),
             sample.element),
     );
     sample.mount();
