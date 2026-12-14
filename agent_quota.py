@@ -88,7 +88,7 @@ PROVIDER_META: dict[str, ProviderMeta] = {
     ),
     "gemini": ProviderMeta(
         "Gemini",
-        "Gemini (Antigravity) 5h / 7d quota pools (agy OAuth in keyring)",
+        "Gemini (Antigravity) 5h / 7d quota pools (agy CLI, plan and user in gemini.conf)",
         "usage",
     ),
     "go": ProviderMeta(
@@ -448,21 +448,16 @@ def _adapt_gemini(raw: dict) -> list[Metric]:
 
 
 def _plan_gemini(raw: dict) -> str:
+    # The agy CLI does not report the plan. The user writes it as
+    # GEMINI_PLAN in gemini.conf; it is shown as written, or not at all.
     identity = raw.get("identity") or {}
-    plan_id = identity.get("plan")
-    if plan_id not in (None, ""):
-        # Cloud Code tier ids look like "free-tier"/"pro-tier"; the tier
-        # suffix is noise for the display label.
-        return _format_plan_value(str(plan_id).replace("-tier", ""))
-    plan_name = identity.get("plan_name")
-    if plan_name not in (None, ""):
-        return _format_plan_value(plan_name)
-    return "Unknown"
+    return str(identity.get("plan") or "")
 
 
 def _user_gemini(raw: dict) -> str:
+    # GEMINI_USER in gemini.conf, for the same reason as the plan.
     identity = raw.get("identity") or {}
-    return identity.get("email") or "Unknown"
+    return str(identity.get("email") or "")
 
 
 def _adapt_go(raw: dict) -> list[Metric]:
@@ -1292,6 +1287,62 @@ def _maybe_prompt_for_go_accounts(console: Console) -> None:
     console.print(f"  [green]✓ saved[/] [dim]{GO_CONFIG_PATH}[/]")
 
 
+def _maybe_prompt_for_gemini_labels(console: Console) -> None:
+    """Prompt for the optional Gemini plan and user labels in gemini.conf."""
+    from rich.markup import escape
+
+    from providers.antigravity import CONFIG_PATH, load_gemini_config
+
+    saved = load_gemini_config()
+    plan = saved.get("GEMINI_PLAN") or ""
+    user = saved.get("GEMINI_USER") or ""
+    if plan or user:
+        console.print(
+            f"  [dim]Saved Gemini labels: plan {escape(plan) or '—'}, user {escape(user) or '—'}[/]"
+        )
+    if not Confirm.ask(
+        "  Set the Gemini plan and user labels? (agy does not report them)",
+        default=False,
+    ):
+        return
+
+    console.print("  [dim]Press Enter to keep the saved value, or type - to remove it.[/]")
+    values: dict[str, str] = {}
+    for key, label, current in (
+        ("GEMINI_PLAN", "Plan (e.g. Pro)", plan),
+        ("GEMINI_USER", "User (e.g. your email)", user),
+    ):
+        # No Rich default: Rich returns the default for an empty answer, so
+        # the saved value is shown in the question and kept here instead.
+        question = f"  {label}" + (f" [dim]\\[saved: {escape(current)}][/]" if current else "")
+        while True:
+            value = Prompt.ask(
+                question, default="", show_default=False, console=console
+            ).strip()
+            if value == "-":
+                value = ""
+            elif not value:
+                value = current
+            try:
+                # The settings page uses the same rules.
+                toml_edit.check_label_value(value)
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {escape(str(exc))}")
+                continue
+            break
+        values[key] = value
+
+    if values == {"GEMINI_PLAN": plan, "GEMINI_USER": user}:
+        console.print("  [yellow]No change.[/]")
+        return
+    try:
+        toml_edit.save_secret_values(CONFIG_PATH, values)
+    except (toml_edit.SecretFileUnreadable, ValueError, OSError) as exc:
+        console.print(f"  [red]✗[/] {exc}")
+        return
+    console.print(f"  [green]✓ saved[/] [dim]{CONFIG_PATH}[/]")
+
+
 def run_setup() -> int:
     """Interactive picker for enabled providers. Writes config.toml and returns 0."""
     console = Console()
@@ -1329,6 +1380,8 @@ def run_setup() -> int:
             enabled.append(key)
             if key == "go":
                 _maybe_prompt_for_go_accounts(console)
+            elif key == "gemini":
+                _maybe_prompt_for_gemini_labels(console)
             else:
                 _maybe_prompt_for_provider_secret(console, meta)
         console.print()
@@ -1422,12 +1475,15 @@ _AUTH_HINTS = (
     "lastactiveorg",
     "api key",
     "chatgpt accounts",
+    "not signed in",
 )
 
 # Markers that pin a message to net_err even when it also contains an auth
 # hint above (e.g. a "404" caused by an API shape change, not credentials).
 _NET_HINTS = (
     "endpoint unavailable",
+    # Gemini: a CLI safety check, not a credential problem ("token" above).
+    "reported token use",
 )
 
 
@@ -1484,7 +1540,7 @@ def fetch_one(
                     or identity.get("source")
                     or {
                         "zai": "api",
-                        "gemini": "agy oauth",
+                        "gemini": "agy cli",
                         "go": "official api",
                         "zen": "browser",
                         "openrouter": "api",

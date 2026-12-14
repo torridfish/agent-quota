@@ -367,6 +367,102 @@ class GoAccountStoreTests(unittest.TestCase):
                 store.set_go_accounts([])
 
 
+class GeminiLabelStoreTests(unittest.TestCase):
+    """The settings page reads and writes the Gemini plan and user labels."""
+
+    def store(self, directory: Path, providers=None) -> "server.SecretStore":
+        return server.SecretStore(
+            providers if providers is not None else [{"id": "gemini", "title": "Gemini"}],
+            directory,
+        )
+
+    def test_labels_come_from_one_read_of_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gemini.conf"
+            path.write_text("GEMINI_PLAN=Pro\nGEMINI_USER=me@example.com\n")
+            store = self.store(Path(tmp))
+            real_open = open
+            opened: list[str] = []
+
+            def counting_open(file, *args, **kwargs):
+                opened.append(str(file))
+                return real_open(file, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=counting_open):
+                labels = store.gemini_labels()
+        self.assertEqual(labels, {"plan": "Pro", "user": "me@example.com"})
+        self.assertEqual(opened, [str(path)])
+
+    def test_labels_roundtrip_and_other_lines_are_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "config"
+            store = self.store(directory)
+            self.assertEqual(store.gemini_labels(), {"plan": "", "user": ""})
+            self.assertEqual(
+                store.set_gemini_labels({"plan": " Pro ", "user": "me@example.com"}),
+                {"plan": "Pro", "user": "me@example.com"},
+            )
+            path = directory / "gemini.conf"
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            path.write_text("# keep\nGEMINI_CLIENT_ID=old\n" + path.read_text())
+            self.assertEqual(
+                store.set_gemini_labels({"plan": "Ultra", "user": ""}),
+                {"plan": "Ultra", "user": ""},
+            )
+            text = path.read_text()
+            self.assertIn("# keep\nGEMINI_CLIENT_ID=old\n", text)
+            self.assertIn("GEMINI_PLAN=Ultra\n", text)
+            self.assertIn("GEMINI_USER=\n", text)
+
+    def test_the_provider_reads_what_the_page_writes(self) -> None:
+        antigravity = importlib.import_module("providers.antigravity")
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            store.set_gemini_labels({"plan": "Pro", "user": "me@example.com"})
+            self.assertEqual(
+                antigravity.load_gemini_config(Path(tmp) / "gemini.conf"),
+                {"GEMINI_PLAN": "Pro", "GEMINI_USER": "me@example.com"},
+            )
+
+    def test_invalid_values_are_refused_and_nothing_is_written(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            for labels in (
+                None,
+                [],
+                {"plan": 1},
+                {"plan": "a\nGEMINI_USER=x"},
+                {"user": "a\u2028b"},
+                {"plan": "\x07bell"},
+                {"plan": "x" * 121},
+            ):
+                with self.subTest(labels=labels):
+                    with self.assertRaises(ValueError):
+                        store.set_gemini_labels(labels)
+            with self.assertRaisesRegex(ValueError, r"^plan: longer than 120 characters$"):
+                store.set_gemini_labels({"plan": "x" * 121})
+            with self.assertRaisesRegex(ValueError, r"^user: must be printable text$"):
+                store.set_gemini_labels({"user": "a\tb"})
+            self.assertFalse((Path(tmp) / "gemini.conf").exists())
+
+    def test_unreadable_file_reads_empty_and_is_not_overwritten(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gemini.conf"
+            path.write_bytes(b"# \xff\nGEMINI_PLAN=Pro\n")
+            store = self.store(Path(tmp))
+            self.assertEqual(store.gemini_labels(), {"plan": "", "user": ""})
+            with self.assertRaises(server.CredentialFileError):
+                store.set_gemini_labels({"plan": "Ultra", "user": ""})
+            self.assertEqual(path.read_bytes(), b"# \xff\nGEMINI_PLAN=Pro\n")
+
+    def test_without_the_gemini_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp), providers=[])
+            self.assertEqual(store.gemini_labels(), {"plan": "", "user": ""})
+            with self.assertRaises(ValueError):
+                store.set_gemini_labels({"plan": "Pro", "user": ""})
+
+
 class GnomeSectionTests(unittest.TestCase):
     def test_replace_appends_when_missing(self) -> None:
         updated = server.replace_gnome_section('enabled = ["claude"]\n', {"meter-style": "bar"})
@@ -2514,6 +2610,14 @@ class ConfigErrorReportingTests(unittest.TestCase):
             self.assertEqual(state["settings"]["hidden-metrics"], ["claude:7d"])
             self.assertEqual(state["metricOptions"], {"claude": ["7d"]})
 
+    def test_state_includes_the_gemini_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self.app(Path(temporary) / "config.toml")
+            app.secrets = server.SecretStore(
+                [{"id": "gemini", "title": "Gemini"}], Path(temporary))
+            (Path(temporary) / "gemini.conf").write_text("GEMINI_PLAN=Pro\n")
+            self.assertEqual(app.state()["geminiLabels"], {"plan": "Pro", "user": ""})
+
     def test_state_includes_enabled_providers_without_remembered_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "config.toml"
@@ -2850,6 +2954,23 @@ class SettingsErrorHttpTests(unittest.TestCase):
             "code": "credential_unreadable",
         })
 
+    def test_gemini_labels_route_saves_and_returns_the_labels(self) -> None:
+        app = mock.Mock()
+        app.secrets.set_gemini_labels.return_value = {"plan": "Pro", "user": ""}
+        status, payload = self.post(
+            app, "/api/gemini-labels", {"labels": {"plan": "Pro", "user": ""}})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"labels": {"plan": "Pro", "user": ""}})
+        app.secrets.set_gemini_labels.assert_called_once_with({"plan": "Pro", "user": ""})
+
+    def test_gemini_labels_credential_error_is_a_500(self) -> None:
+        app = mock.Mock()
+        app.secrets.set_gemini_labels.side_effect = server.CredentialFileError(
+            "/x/gemini.conf could not be read: nope")
+        status, payload = self.post(app, "/api/gemini-labels", {"labels": {}})
+        self.assertEqual(status, 500)
+        self.assertEqual(payload["code"], "credential_unreadable")
+
     def test_value_error_stays_a_400_without_the_marker(self) -> None:
         app = mock.Mock()
         app.set_setting.side_effect = ValueError("layout-gap is out of range")
@@ -3180,7 +3301,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 8)
+        self.assertEqual(server.SERVER_VERSION, 9)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)

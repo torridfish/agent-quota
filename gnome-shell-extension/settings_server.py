@@ -54,13 +54,16 @@ for _candidate in (_HERE, _HERE.parent):
 from toml_edit import (  # noqa: E402
     SecretFileUnreadable,
     atomic_write_text,
+    check_label_value,
     check_secret_value,
     file_lock,
+    find_secret_value,
     join_lines,
     load_secret_value,
     logical_entries,
     replace_tables,
     save_secret_value,
+    save_secret_values,
     split_lines,
     toml_string,
     toml_value,
@@ -91,8 +94,8 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # state()'s settings, the topbarMetricOptions list the Appearance page uses, the
 # shared /reset-display.js preview asset, the goAccounts state plus
 # /api/go-accounts endpoint, and the goAccounts workspaceId plus the
-# hidden-accounts setting.
-SERVER_VERSION = 8
+# hidden-accounts setting, and the geminiLabels state plus /api/gemini-labels.
+SERVER_VERSION = 9
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -426,6 +429,11 @@ class SettingsBackend:
             self._pending = None
 
 
+# gemini.conf keys for the labels that agy does not report (see
+# providers/antigravity.py), by the field name that the page uses.
+GEMINI_LABEL_KEYS = {"plan": "GEMINI_PLAN", "user": "GEMINI_USER"}
+
+
 class SecretStore:
     def __init__(self, providers: list[dict], directory: Path):
         self.providers = providers
@@ -509,6 +517,61 @@ class SecretStore:
                 return update_go_accounts(entries, expected, self._go_path())
             except SecretFileUnreadable as error:
                 raise CredentialFileError(str(error)) from error
+
+
+    def _gemini_path(self) -> Path:
+        return self._file("gemini")
+
+    def gemini_labels(self) -> dict[str, str]:
+        """The Gemini plan and user labels from gemini.conf.
+
+        agy does not report them, so the user writes them. They are display
+        labels, not credentials, so the page shows them. An unreadable file
+        gives empty labels; saving then reports the error.
+        """
+        if "gemini" not in self.by_id:
+            return {"plan": "", "user": ""}
+        # One read for both keys, so a save between two reads cannot pair
+        # the old plan with the new user.
+        try:
+            with open(self._gemini_path(), encoding="utf-8", newline="") as handle:
+                text = handle.read()
+        except (OSError, UnicodeDecodeError):
+            text = ""
+        return {
+            field: find_secret_value(text, key) or ""
+            for field, key in GEMINI_LABEL_KEYS.items()
+        }
+
+    def set_gemini_labels(self, labels: object) -> dict[str, str]:
+        """Write both Gemini labels. An empty value removes the label."""
+        if "gemini" not in self.by_id:
+            raise ValueError("gemini is not a known provider")
+        if not isinstance(labels, dict):
+            raise ValueError("labels must be an object")
+        values: dict[str, str] = {}
+        for field, key in GEMINI_LABEL_KEYS.items():
+            value = labels.get(field, "")
+            if not isinstance(value, str):
+                raise ValueError(f"{field} must be a string")
+            value = value.strip()
+            try:
+                check_label_value(value)
+            except ValueError as error:
+                raise ValueError(f"{field}: {error}") from None
+            values[key] = value
+        with WRITE_LOCK:
+            ensure_private_dir(self.directory)
+            try:
+                save_secret_values(
+                    self._gemini_path(), values,
+                    header="# Managed by Agent Quota GNOME extension\n",
+                )
+            except SecretFileUnreadable as error:
+                raise CredentialFileError(str(error)) from error
+            # Read back under the same lock, so a concurrent write cannot
+            # give a mix of two saves.
+            return self.gemini_labels()
 
 
 def _normalize_display_pair(warning: int, critical: int) -> tuple[int, int]:
@@ -1311,6 +1374,7 @@ class App:
             },
             "goAccounts": go_accounts,
             "goAccountsError": go_accounts_error,
+            "geminiLabels": self.secrets.gemini_labels(),
             "metricOptions": metric_options(values.get("metric-options", [])),
             "topbarMetricOptions": topbar_metric_options(values.get("topbar-metric-options", [])),
             "workspaces": workspace_options(values.get("codex-workspace-options", [])),
@@ -1679,6 +1743,10 @@ class Handler(BaseHTTPRequestHandler):
                     payload.get("accounts"), payload.get("expected")
                 )
                 self._json(HTTPStatus.OK, {"accounts": accounts})
+                return
+            if route == "/api/gemini-labels":
+                labels = self.app.secrets.set_gemini_labels(payload.get("labels"))
+                self._json(HTTPStatus.OK, {"labels": labels})
                 return
             if route == "/api/stop":
                 self._json(HTTPStatus.OK, {"ok": True})

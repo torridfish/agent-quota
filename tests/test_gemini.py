@@ -1,8 +1,8 @@
 import json
-import sys
+import os
 import tempfile
+import time
 import unittest
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -21,11 +21,10 @@ from agent_quota import (
 )
 from providers import antigravity
 from providers.antigravity import (
-    _ensure_gemini_pool,
-    _parse_summary,
+    _parse_usage,
     _short_group_name,
+    _usage_data,
     _window_label,
-    _worst_gemini_bucket,
     gemini_usage_windows,
     get_gemini_usage,
 )
@@ -34,44 +33,44 @@ from providers.antigravity import (
 SAMPLE_PAYLOAD = {
     "groups": [
         {
-            "displayName": "Gemini Models",
+            "name": "Gemini Models",
             "buckets": [
                 {
-                    "bucketId": "gemini-weekly",
-                    "displayName": "Weekly Limit Remaining",
+                    "id": "gemini-weekly",
+                    "name": "Weekly Limit Remaining",
                     "window": "weekly",
-                    "resetTime": "2026-10-29T07:59:20Z",
-                    "remainingFraction": 0.583,
+                    "reset_time": "2026-10-29T07:59:20Z",
+                    "remaining_fraction": 0.583,
                 },
                 {
-                    "bucketId": "gemini-5h",
-                    "displayName": "Five Hour Limit Remaining",
+                    "id": "gemini-5h",
+                    "name": "Five Hour Limit Remaining",
                     "window": "5h",
-                    "resetTime": "2026-10-22T12:59:20Z",
-                    "remainingFraction": 0.853,
+                    "reset_time": "2026-10-22T12:59:20Z",
+                    "remaining_fraction": 0.853,
                 },
             ],
         },
         {
-            "displayName": "Claude and GPT models",
+            "name": "Claude and GPT models",
             "buckets": [
                 {
-                    "bucketId": "3p-weekly",
+                    "id": "3p-weekly",
                     "window": "weekly",
-                    "resetTime": "2026-10-31T11:50:43Z",
-                    "remainingFraction": 0.886,
+                    "reset_time": "2026-10-31T11:50:43Z",
+                    "remaining_fraction": 0.886,
                 }
             ],
         },
         {
-            "displayName": "Gemini 4 Argon",
+            "name": "Gemini 4 Argon",
             "buckets": [
                 {
-                    "bucketId": "gemini-argon-wtu-weekly",
-                    "displayName": "Gemini 4 Argon Weekly Limit",
+                    "id": "gemini-argon-wtu-weekly",
+                    "name": "Gemini 4 Argon Weekly Limit",
                     "window": "weekly",
-                    "resetTime": "2026-10-29T08:46:43Z",
-                    "remainingFraction": 0.97735745,
+                    "reset_time": "2026-10-29T08:46:43Z",
+                    "remaining_fraction": 0.97735745,
                 }
             ],
         },
@@ -79,9 +78,9 @@ SAMPLE_PAYLOAD = {
 }
 
 
-class ParseSummaryTests(unittest.TestCase):
+class ParseUsageTests(unittest.TestCase):
     def test_groups_and_buckets_are_normalized(self) -> None:
-        groups = _parse_summary(SAMPLE_PAYLOAD)
+        groups = _parse_usage(SAMPLE_PAYLOAD)
 
         self.assertEqual(
             [group["name"] for group in groups], ["Gemini Models", "Claude and GPT models"]
@@ -97,19 +96,19 @@ class ParseSummaryTests(unittest.TestCase):
         payload = {
             "groups": [
                 {
-                    "displayName": "Gemini Models",
+                    "name": "Gemini Models",
                     "buckets": [
-                        {"bucketId": "gemini-weekly", "remainingFraction": 0.583},
-                        {"bucketId": "gemini-jargon-5h", "remainingFraction": 0.5},
-                        {"bucketId": "gemini_ARGON_weekly", "remainingFraction": 0.9},
-                        {"displayName": "Argon Weekly Limit", "remainingFraction": 0.8},
-                        {"window": "ARGON.weekly", "remainingFraction": 0.7},
+                        {"id": "gemini-weekly", "remaining_fraction": 0.583},
+                        {"id": "gemini-jargon-5h", "remaining_fraction": 0.5},
+                        {"id": "gemini_ARGON_weekly", "remaining_fraction": 0.9},
+                        {"name": "Argon Weekly Limit", "remaining_fraction": 0.8},
+                        {"window": "ARGON.weekly", "remaining_fraction": 0.7},
                     ],
                 },
             ],
         }
 
-        groups = _parse_summary(payload)
+        groups = _parse_usage(payload)
         metrics = _adapt_gemini({"groups": groups})
 
         self.assertEqual(
@@ -124,13 +123,13 @@ class ParseSummaryTests(unittest.TestCase):
     def test_missing_fraction_and_malformed_entries_are_skipped(self) -> None:
         payload = {
             "groups": [
-                {"displayName": "X", "buckets": [{"bucketId": "no-fraction"}]},
+                {"name": "X", "buckets": [{"id": "no-fraction"}]},
                 "not-a-dict",
-                {"displayName": "Y", "buckets": [{"remainingFraction": 1}]},
+                {"name": "Y", "buckets": [{"remaining_fraction": 1}]},
                 {"buckets": "not-a-list"},
             ]
         }
-        groups = _parse_summary(payload)
+        groups = _parse_usage(payload)
 
         self.assertEqual([g["name"] for g in groups], ["X", "Y", "Quota"])
         self.assertEqual(groups[0]["buckets"], [])
@@ -138,8 +137,8 @@ class ParseSummaryTests(unittest.TestCase):
         self.assertEqual(groups[2]["buckets"], [])
 
     def test_fraction_is_clamped_to_unit_interval(self) -> None:
-        groups = _parse_summary(
-            {"groups": [{"displayName": "G", "buckets": [{"remainingFraction": 7.5}]}]}
+        groups = _parse_usage(
+            {"groups": [{"name": "G", "buckets": [{"remaining_fraction": 7.5}]}]}
         )
         self.assertEqual(groups[0]["buckets"][0]["usage_percent"], 0.0)
 
@@ -158,7 +157,7 @@ class WindowLabelTests(unittest.TestCase):
         self.assertEqual(_window_label({"window": "daily"}), "Daily")
 
     def test_windows_are_prefixed_with_group_label_and_ordered_5h_before_7d(self) -> None:
-        labels = [label for label, _ in gemini_usage_windows({"groups": _parse_summary(SAMPLE_PAYLOAD)})]
+        labels = [label for label, _ in gemini_usage_windows({"groups": _parse_usage(SAMPLE_PAYLOAD)})]
 
         self.assertEqual(
             labels,
@@ -170,26 +169,26 @@ class WindowLabelTests(unittest.TestCase):
             "groups": [
                 SAMPLE_PAYLOAD["groups"][0],
                 {
-                    "displayName": "Claude and GPT models",
+                    "name": "Claude and GPT models",
                     "buckets": [
                         {
-                            "bucketId": "3p-weekly",
+                            "id": "3p-weekly",
                             "window": "weekly",
-                            "resetTime": "2026-10-31T11:50:43Z",
-                            "remainingFraction": 0.886,
+                            "reset_time": "2026-10-31T11:50:43Z",
+                            "remaining_fraction": 0.886,
                         },
                         {
-                            "bucketId": "3p-5h",
+                            "id": "3p-5h",
                             "window": "5h",
-                            "resetTime": "2026-10-22T12:59:20Z",
-                            "remainingFraction": 1.0,
+                            "reset_time": "2026-10-22T12:59:20Z",
+                            "remaining_fraction": 1.0,
                         },
                     ],
                 },
                 SAMPLE_PAYLOAD["groups"][2],
             ]
         }
-        labels = [label for label, _ in gemini_usage_windows({"groups": _parse_summary(payload)})]
+        labels = [label for label, _ in gemini_usage_windows({"groups": _parse_usage(payload)})]
 
         self.assertEqual(
             labels,
@@ -197,7 +196,7 @@ class WindowLabelTests(unittest.TestCase):
         )
 
     def test_every_pool_renders_weekly_window_as_7d(self) -> None:
-        labels = [label for label, _ in gemini_usage_windows({"groups": _parse_summary(SAMPLE_PAYLOAD)})]
+        labels = [label for label, _ in gemini_usage_windows({"groups": _parse_usage(SAMPLE_PAYLOAD)})]
 
         self.assertFalse(any("weekly" in label.lower() for label in labels))
         self.assertEqual(sum(label.endswith(" 7d") for label in labels), 2)
@@ -229,7 +228,7 @@ class WindowLabelTests(unittest.TestCase):
 
 class AdapterTests(unittest.TestCase):
     def test_adapt_gemini_renders_remaining_and_marks_weekly_blocking(self) -> None:
-        metrics = _adapt_gemini({"groups": _parse_summary(SAMPLE_PAYLOAD)})
+        metrics = _adapt_gemini({"groups": _parse_usage(SAMPLE_PAYLOAD)})
 
         self.assertEqual(
             [m.label for m in metrics],
@@ -253,12 +252,12 @@ class AdapterTests(unittest.TestCase):
                 # The weekly bucket IDs identify the week for both groups.
                 groups = [
                     {
-                        "displayName": name,
+                        "name": name,
                         "buckets": [
-                            {"window": "5h", "remainingFraction": 0.85},
+                            {"window": "5h", "remaining_fraction": 0.85},
                             {
-                                "bucketId": f"{bucket_prefix}-weekly",
-                                "remainingFraction": 0 if exhausted else 0.25,
+                                "id": f"{bucket_prefix}-weekly",
+                                "remaining_fraction": 0 if exhausted else 0.25,
                             },
                         ],
                     }
@@ -267,7 +266,7 @@ class AdapterTests(unittest.TestCase):
                         ("Gemini Models", "gemini", gemini_exhausted),
                     )
                 ]
-                raw = {"groups": _parse_summary({"groups": groups})}
+                raw = {"groups": _parse_usage({"groups": groups})}
                 with mock.patch.object(provider, "fetch", return_value=raw):
                     statuses = fetch_one("gemini", provider, None)
 
@@ -321,7 +320,7 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(short_bars, {"Gemini 5h": "green", "C/C 5h": "#6f8f78"})
 
     def test_exhausted_short_window_leaves_both_pools_unmuted(self) -> None:
-        raw = {"groups": _parse_summary(SAMPLE_PAYLOAD)}
+        raw = {"groups": _parse_usage(SAMPLE_PAYLOAD)}
         raw["groups"][0]["buckets"][1]["usage_percent"] = 100
         raw["groups"][1]["buckets"].append({"window": "5h", "usage_percent": 20})
 
@@ -353,17 +352,14 @@ class AdapterTests(unittest.TestCase):
     def test_empty_payload_yields_no_metrics(self) -> None:
         self.assertEqual(_adapt_gemini({}), [])
 
-    def test_plan_strips_tier_suffix(self) -> None:
-        self.assertEqual(_plan_gemini({"identity": {"plan": "free-tier"}}), "Free")
-        self.assertEqual(_plan_gemini({"identity": {"plan": "pro-tier"}}), "Pro")
-        self.assertEqual(
-            _plan_gemini({"identity": {"plan_name": "Antigravity"}}), "Antigravity"
-        )
-        self.assertEqual(_plan_gemini({"identity": {}}), "Unknown")
+    def test_plan_is_shown_as_the_user_wrote_it(self) -> None:
+        self.assertEqual(_plan_gemini({"identity": {"plan": "Google AI Pro"}}), "Google AI Pro")
+        self.assertEqual(_plan_gemini({"identity": {"plan": ""}}), "")
+        self.assertEqual(_plan_gemini({}), "")
 
-    def test_user_falls_back_to_unknown(self) -> None:
+    def test_user_is_empty_when_not_configured(self) -> None:
         self.assertEqual(_user_gemini({"identity": {"email": "a@b.c"}}), "a@b.c")
-        self.assertEqual(_user_gemini({}), "Unknown")
+        self.assertEqual(_user_gemini({}), "")
 
     def test_provider_is_registered_in_usage_mode(self) -> None:
         providers = _build_providers()
@@ -373,440 +369,435 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(providers["gemini"].name, "Gemini")
 
 
-class GeminiPoolFallbackTests(unittest.TestCase):
-    PER_MODEL = {
-        "chat_20706": {"quotaInfo": {"remainingFraction": 1, "resetTime": ""}},
-        "claude-opus-5-5-high": {
-            "quotaInfo": {"remainingFraction": 0.5, "resetTime": "2026-10-22T13:17:18Z"}
-        },
-        "gemini-2.5-pro": {
-            "quotaInfo": {"remainingFraction": 0.998176, "resetTime": "2026-10-22T12:01:06Z"}
-        },
-        "gemini-3.8-flash-tiered": {
-            "quotaInfo": {"remainingFraction": 0.9, "resetTime": "2026-10-22T12:01:06Z"}
-        },
-        "gemini-4-argon": {"quotaInfo": {"remainingFraction": 0.1}},
-        "gemini-broken": {"quotaInfo": {"remainingFraction": "NaN-ish"}},
-        "gemini-empty": {},
+
+
+def _cli_result(data: dict | None = None, **overrides: object) -> dict:
+    """A result shaped like the output of ``agy -p /usage --output-format json``."""
+    result = {
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "response": "",
+        "num_turns": 0,
+        "usage": {"total_tokens": 0},
+        "command": {"name": "usage", "data": data if data is not None else SAMPLE_PAYLOAD},
     }
+    result.update(overrides)
+    return result
 
-    def test_worst_bucket_uses_lowest_gemini_fraction(self) -> None:
-        bucket = _worst_gemini_bucket(self.PER_MODEL)
 
-        self.assertEqual(bucket["bucket_id"], "gemini-5h")
-        self.assertEqual(bucket["window"], "5h")
-        self.assertAlmostEqual(bucket["usage_percent"], 10.0)
-        self.assertEqual(bucket["reset_at"], "2026-10-22T12:01:06Z")
-
-    def test_worst_bucket_returns_none_without_gemini_data(self) -> None:
-        models = {
-            "claude-opus": {"quotaInfo": {"remainingFraction": 1}},
-            "gemini_4_ARGON": {"quotaInfo": {"remainingFraction": 0.1}},
-        }
-        self.assertIsNone(_worst_gemini_bucket(models))
-        self.assertIsNone(_worst_gemini_bucket({}))
-
-    THREE_P_ONLY_GROUPS = _parse_summary(
-        {"groups": [SAMPLE_PAYLOAD["groups"][1]]}
-    )
-
-    def test_missing_gemini_group_is_backfilled(self) -> None:
-        merged = _ensure_gemini_pool(
-            self.THREE_P_ONLY_GROUPS,
-            "token",
-            "project",
-            fetch_model_fractions=lambda token, project: self.PER_MODEL,
-        )
-
-        labels = [label for label, _ in gemini_usage_windows({"groups": merged})]
-        self.assertEqual(labels, ["Gemini 5h", "C/C 7d"])
-
-    def test_existing_gemini_5h_is_not_duplicated(self) -> None:
-        groups = list(self.THREE_P_ONLY_GROUPS)
-        groups.append(
+class ResetTimeTests(unittest.TestCase):
+    def test_missing_and_epoch_reset_times_become_empty(self) -> None:
+        groups = _parse_usage(
             {
-                "name": "Gemini Models",
-                "buckets": [
-                    {"bucket_id": "gemini-5h", "window": "5h", "usage_percent": 5.0}
-                ],
+                "groups": [
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1},
+                            {
+                                "id": "3p-5h",
+                                "window": "5h",
+                                "remaining_fraction": 1,
+                                "reset_time": "1970-01-01T00:00:00Z",
+                            },
+                        ],
+                    }
+                ]
             }
         )
-        merged = _ensure_gemini_pool(
-            groups,
-            "token",
-            "project",
-            fetch_model_fractions=lambda token, project: self.fail("fetch must not be called"),
-        )
 
-        labels = [label for label, _ in gemini_usage_windows({"groups": merged})]
-        self.assertEqual(labels.count("Gemini 5h"), 1)
-
-    def test_gemini_group_without_5h_gets_bucket_appended(self) -> None:
-        groups = [{"name": "Gemini Models", "buckets": []}]
-        merged = _ensure_gemini_pool(
-            groups,
-            "token",
-            "project",
-            fetch_model_fractions=lambda token, project: self.PER_MODEL,
-        )
-
-        self.assertEqual(len(merged), 1)
-        self.assertEqual(len(merged[0]["buckets"]), 1)
-
-    def test_backfilled_short_window_follows_weekly_window_in_another_group(self) -> None:
-        groups = [
-            {"name": "Gemini", "buckets": []},
-            {
-                "name": "Gemini Models",
-                "buckets": [{"window": "weekly", "usage_percent": 100}],
-            },
-        ]
-        merged = _ensure_gemini_pool(
-            groups,
-            "token",
-            "project",
-            fetch_model_fractions=lambda token, project: self.PER_MODEL,
-        )
-
-        metrics = _apply_provider_constraints(_adapt_gemini({"groups": merged}))
-
-        self.assertEqual(
-            [(metric.label, metric.muted) for metric in metrics],
-            [("Gemini 5h", True), ("Gemini 7d", False)],
-        )
-
-    def test_fetch_failure_leaves_groups_untouched(self) -> None:
-        merged = _ensure_gemini_pool(
-            self.THREE_P_ONLY_GROUPS,
-            "token",
-            "project",
-            fetch_model_fractions=lambda token, project: None,
-        )
-
-        self.assertEqual(merged, self.THREE_P_ONLY_GROUPS)
+        self.assertEqual([b["reset_at"] for b in groups[0]["buckets"]], ["", ""])
+        metrics = _adapt_gemini({"groups": groups})
+        self.assertEqual([m.reset for m in metrics], ["—", "—"])
 
 
-class ClientUserAgentTests(unittest.TestCase):
+class UsageDataTests(unittest.TestCase):
+    def test_returns_command_data(self) -> None:
+        self.assertIs(_usage_data(_cli_result()), _cli_result()["command"]["data"])
+
+    def test_long_error_before_not_signed_in_still_says_signed_out(self) -> None:
+        # The check runs before the text is shortened for the popup.
+        result = _cli_result(status="ERROR", error="X" * 350 + " Error: not signed in")
+        with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+            _usage_data(result)
+
+    def test_failed_status_is_reported(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+            _usage_data(_cli_result(status="ERROR", response="not signed in"))
+        with self.assertRaisesRegex(RuntimeError, "status 'ERROR': boom"):
+            _usage_data(_cli_result(status="ERROR", response="", error="boom"))
+
+    def test_other_command_is_rejected(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "did not run the /usage command"):
+            _usage_data(_cli_result(command={"name": "credits", "data": {}}))
+        with self.assertRaisesRegex(RuntimeError, "did not run the /usage command"):
+            _usage_data(_cli_result(command=None))
+
+    def test_turn_count_must_be_an_explicit_zero(self) -> None:
+        for turns in (1, None, "0", 0.0, False):
+            with self.subTest(turns=turns):
+                with self.assertRaisesRegex(RuntimeError, "model turns, not 0"):
+                    _usage_data(_cli_result(num_turns=turns))
+        missing = _cli_result()
+        del missing["num_turns"]
+        with self.assertRaisesRegex(RuntimeError, "model turns, not 0"):
+            _usage_data(missing)
+
+    def test_token_use_is_rejected_even_with_zero_turns(self) -> None:
+        for usage in ({"total_tokens": 5}, {"total_tokens": 0, "input_tokens": 1}):
+            with self.subTest(usage=usage):
+                with self.assertRaisesRegex(RuntimeError, "reported token use"):
+                    _usage_data(_cli_result(usage=usage))
+        with self.assertRaisesRegex(RuntimeError, "malformed usage"):
+            _usage_data(_cli_result(usage=[1]))
+
+    def test_missing_usage_or_non_numeric_fields_are_accepted(self) -> None:
+        no_usage = _cli_result()
+        del no_usage["usage"]
+        self.assertIn("groups", _usage_data(no_usage))
+        self.assertIn("groups", _usage_data(_cli_result(usage={"total_tokens": 0, "note": "x"})))
+
+    def test_missing_data_is_rejected(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "no quota data"):
+            _usage_data(_cli_result(command={"name": "usage"}))
+
+
+def _kill_quietly(pid: int) -> None:
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_signed_out_is_an_auth_error(self) -> None:
+        self.assertEqual(_classify(RuntimeError(antigravity._SIGNED_OUT_MESSAGE)), "auth_err")
+
+    def test_token_use_safety_check_is_not_an_auth_error(self) -> None:
+        with self.assertRaises(RuntimeError) as caught:
+            _usage_data(_cli_result(usage={"total_tokens": 5}))
+        self.assertEqual(_classify(caught.exception), "net_err")
+
+
+class BadFractionTests(unittest.TestCase):
+    def test_non_finite_bool_and_huge_fractions_are_skipped(self) -> None:
+        for fraction in (float("nan"), "nan", float("inf"), True, False, 10**400):
+            with self.subTest(fraction=fraction):
+                groups = _parse_usage({"groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [{"id": "g", "window": "5h", "remaining_fraction": fraction}],
+                }]})
+                self.assertEqual(groups[0]["buckets"] if groups else [], [])
+
+
+class RunAgyTests(unittest.TestCase):
+    """Run small shell scripts in place of agy, so the real process code runs."""
+
     def setUp(self) -> None:
-        antigravity._agy_version.cache_clear()
         antigravity._agy_binary.cache_clear()
+        self.addCleanup(antigravity._agy_binary.cache_clear)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
 
-    def tearDown(self) -> None:
-        antigravity._agy_version.cache_clear()
-        antigravity._agy_binary.cache_clear()
+    def fake_agy(self, body: str, stdout: str = "", status: str = "exit 0\n") -> mock._patch:
+        """Return a patch that makes a script the agy binary.
 
-    def test_version_comes_from_the_installed_cli(self) -> None:
-        proc = mock.Mock(stdout="1.4.5\n", returncode=0)
-        with mock.patch.object(
-            antigravity, "_agy_binary", return_value="/usr/bin/agy"
-        ):
-            with mock.patch.object(
-                antigravity.subprocess, "run", return_value=proc
-            ) as run:
-                self.assertEqual(antigravity._agy_version(), "1.4.5")
-                user_agent = antigravity._agy_user_agent()
-
-        run.assert_called_once()
-        self.assertEqual(run.call_args.args[0], ["/usr/bin/agy", "--version"])
-        self.assertTrue(user_agent.startswith("antigravity/cli/1.4.5 ("))
-        self.assertIn("auth_method=consumer", user_agent)
-
-    def test_prerelease_version_is_preserved(self) -> None:
-        proc = mock.Mock(stdout="1.5.0-beta.2\n", returncode=0)
-        with mock.patch.object(antigravity.subprocess, "run", return_value=proc):
-            self.assertEqual(antigravity._agy_version(), "1.5.0-beta.2")
-
-    def test_missing_cli_falls_back_to_the_pinned_version(self) -> None:
-        with mock.patch.object(antigravity, "_agy_binary", return_value=None):
-            with mock.patch.object(
-                antigravity.subprocess, "run", side_effect=AssertionError("no spawn")
-            ):
-                self.assertEqual(
-                    antigravity._agy_version(), antigravity._AGY_UA_FALLBACK_VERSION
-                )
-                user_agent = antigravity._agy_user_agent()
-
-        self.assertTrue(
-            user_agent.startswith(
-                f"antigravity/cli/{antigravity._AGY_UA_FALLBACK_VERSION} ("
-            )
+        `status` runs for `agy login --status`, `body` for the usage command.
+        Each run appends its arguments to calls.txt.
+        """
+        out = self.dir / "stdout.txt"
+        out.write_text(stdout, encoding="utf-8")
+        calls = self.dir / "calls.txt"
+        script = self.dir / "agy"
+        script.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{calls}"\n'
+            f'OUT="{out}"\n'
+            'if [ "$1" = login ]; then\n'
+            + status
+            + "fi\n"
+            + body,
+            encoding="utf-8",
         )
+        script.chmod(0o755)
+        return mock.patch.object(antigravity, "_agy_binary", return_value=str(script))
 
-    def test_broken_binary_falls_back_to_the_pinned_version(self) -> None:
-        with mock.patch.object(
-            antigravity, "_agy_binary", return_value="/usr/bin/agy"
-        ):
-            with mock.patch.object(
-                antigravity.subprocess, "run", side_effect=FileNotFoundError
-            ):
-                self.assertEqual(
-                    antigravity._agy_version(), antigravity._AGY_UA_FALLBACK_VERSION
-                )
+    def calls(self) -> list[str]:
+        path = self.dir / "calls.txt"
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
-    def test_unparseable_output_falls_back(self) -> None:
-        proc = mock.Mock(stdout="garbage", returncode=1)
-        with mock.patch.object(antigravity.subprocess, "run", return_value=proc):
-            self.assertEqual(
-                antigravity._agy_version(), antigravity._AGY_UA_FALLBACK_VERSION
-            )
+    def test_runs_the_usage_slash_command_in_print_mode(self) -> None:
+        with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result())):
+            usage = antigravity._fetch_gemini_usage_uncached()
 
-
-class IdentityTests(unittest.TestCase):
-    def test_paid_tier_outranks_free_current_tier(self) -> None:
-        identity = antigravity._api_identity(
-            {},
-            {
-                "tier": {"id": "free-tier", "name": "Antigravity"},
-                "paid_tier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
-                "project": "aicode-consumers",
-            },
-        )
-
-        self.assertEqual(identity["plan"], "pro")
-        self.assertEqual(identity["plan_name"], "Google AI Pro")
-        self.assertEqual(_plan_gemini({"identity": identity}), "Pro")
-
-    def test_without_paid_tier_the_current_tier_is_used(self) -> None:
-        identity = antigravity._api_identity(
-            {}, {"tier": {"id": "free-tier", "name": "Antigravity"}}
-        )
-
-        self.assertEqual(identity["plan"], "free")
-        self.assertEqual(_plan_gemini({"identity": identity}), "Free")
-
-    def test_plan_ids_are_normalized(self) -> None:
-        self.assertEqual(antigravity._normalize_plan_id("g1-pro-tier"), "pro")
-        self.assertEqual(antigravity._normalize_plan_id("g1-ultra-tier"), "ultra")
-        self.assertEqual(antigravity._normalize_plan_id("standard-tier"), "standard")
-        self.assertEqual(antigravity._normalize_plan_id(""), "")
-
-    def test_empty_code_assist_yields_unknown_plan(self) -> None:
-        identity = antigravity._api_identity({}, {})
-
-        self.assertEqual(identity["plan"], "")
-        self.assertEqual(_plan_gemini({"identity": identity}), "Unknown")
-
-    def test_account_email_prefers_direct_id_token_email_field(self) -> None:
         self.assertEqual(
-            antigravity._account_email({"id_token_email": "user@example.com"}),
-            "user@example.com",
+            self.calls(), ["login --status", "-p /usage --output-format json"]
         )
-
-
-class CodeAssistTests(unittest.TestCase):
-    PAYLOAD = {
-        "currentTier": {"id": "free-tier", "name": "Antigravity"},
-        "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
-        "cloudaicompanionProject": "aicode-consumers",
-    }
-    INFO = {
-        "tier": {"id": "free-tier", "name": "Antigravity"},
-        "paid_tier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
-        "project": "aicode-consumers",
-    }
-
-    @staticmethod
-    def _response(payload: dict) -> mock.Mock:
-        resp = mock.Mock(status_code=200)
-        resp.raise_for_status = mock.Mock()
-        resp.json.return_value = payload
-        return resp
-
-    def test_project_and_tiers_are_parsed(self) -> None:
-        with mock.patch.object(
-            antigravity.requests, "post", return_value=self._response(self.PAYLOAD)
-        ):
-            info = antigravity._fetch_code_assist("token")
-
-        self.assertEqual(info["project"], "aicode-consumers")
-        self.assertEqual(info["tier"]["id"], "free-tier")
-        self.assertEqual(info["paid_tier"]["id"], "g1-pro-tier")
-
-    def test_failure_returns_an_empty_dict(self) -> None:
-        with mock.patch.object(
-            antigravity.requests, "post", side_effect=RuntimeError("boom")
-        ):
-            self.assertEqual(antigravity._fetch_code_assist("token"), {})
-
-    def test_quota_request_uses_the_code_assist_project(self) -> None:
-        payload = {"groups": [SAMPLE_PAYLOAD["groups"][0]]}
-        with (
-            mock.patch.object(antigravity, "_load_token_data", return_value={"token": {}}),
-            mock.patch.object(antigravity, "_resolve_access_token", return_value="tok"),
-            mock.patch.object(antigravity, "_fetch_code_assist", return_value=self.INFO),
-            mock.patch.object(
-                antigravity, "_fetch_quota_summary", return_value=payload
-            ) as summary,
-        ):
-            usage = antigravity._fetch_gemini_usage_uncached()
-
-        summary.assert_called_once_with("tok", "aicode-consumers")
-        self.assertEqual(usage["identity"]["plan"], "pro")
-
-    def test_argon_only_summary_can_fall_back_to_the_gemini_5h_pool(self) -> None:
-        payload = {"groups": [SAMPLE_PAYLOAD["groups"][2]]}
-        with (
-            mock.patch.object(antigravity, "_load_token_data", return_value={"token": {}}),
-            mock.patch.object(antigravity, "_resolve_access_token", return_value="tok"),
-            mock.patch.object(antigravity, "_fetch_code_assist", return_value=self.INFO),
-            mock.patch.object(antigravity, "_fetch_quota_summary", return_value=payload),
-            mock.patch.object(
-                antigravity, "_fetch_model_fractions", return_value=GeminiPoolFallbackTests.PER_MODEL
-            ),
-        ):
-            usage = antigravity._fetch_gemini_usage_uncached()
-
-        self.assertEqual([metric.label for metric in _adapt_gemini(usage)], ["Gemini 5h"])
-
-    def test_quota_request_falls_back_to_the_cached_project(self) -> None:
-        payload = {"groups": [SAMPLE_PAYLOAD["groups"][0]]}
-        with (
-            mock.patch.object(antigravity, "_load_token_data", return_value={"token": {}}),
-            mock.patch.object(antigravity, "_resolve_access_token", return_value="tok"),
-            mock.patch.object(antigravity, "_fetch_code_assist", return_value={}),
-            mock.patch.object(
-                antigravity, "_read_project_id", return_value="cached-project"
-            ),
-            mock.patch.object(
-                antigravity, "_fetch_quota_summary", return_value=payload
-            ) as summary,
-        ):
-            antigravity._fetch_gemini_usage_uncached()
-
-        summary.assert_called_once_with("tok", "cached-project")
-
-    def test_quota_request_retries_once_with_forced_refresh_on_401(self) -> None:
-        payload = {"groups": [SAMPLE_PAYLOAD["groups"][0]]}
-        with (
-            mock.patch.object(antigravity, "_load_token_data", return_value={"token": {}}),
-            mock.patch.object(
-                antigravity,
-                "_resolve_access_token",
-                side_effect=["stale-tok", "fresh-tok"],
-            ) as resolve,
-            mock.patch.object(antigravity, "_fetch_code_assist", return_value=self.INFO),
-            mock.patch.object(
-                antigravity,
-                "_fetch_quota_summary",
-                side_effect=[
-                    RuntimeError("401 Unauthorized on retrieveUserQuotaSummary"),
-                    payload,
-                ],
-            ) as summary,
-        ):
-            usage = antigravity._fetch_gemini_usage_uncached()
-
-        self.assertEqual(resolve.call_count, 2)
-        resolve.assert_called_with(force_refresh=True)
-        self.assertEqual(summary.call_count, 2)
-        self.assertEqual(usage["identity"]["plan"], "pro")
-
-
-class TokenStorageTests(unittest.TestCase):
-    def test_expiry_parses_iso_and_z_forms(self) -> None:
-        self.assertIsNotNone(antigravity._parse_expiry("2026-10-22T16:57:35.707355781+08:00"))
-        self.assertIsNotNone(antigravity._parse_expiry("2026-10-22T08:57:35Z"))
-        self.assertIsNone(antigravity._parse_expiry("garbage"))
-        self.assertIsNone(antigravity._parse_expiry(None))
-
-    def test_missing_project_id_falls_back_to_blank(self) -> None:
-        with mock.patch.object(
-            antigravity, "PROJECT_ID_PATH", antigravity.Path("/nonexistent/project.txt")
-        ):
-            self.assertEqual(antigravity._read_project_id(), " ")
-
-    def test_get_gemini_usage_ignores_browser_argument(self) -> None:
-        with mock.patch.object(
-            antigravity, "get_cached_or_fetch", return_value={"groups": []}
-        ) as cached:
-            self.assertEqual(get_gemini_usage(["firefox"]), {"groups": []})
-            cached.assert_called_once_with(
-                "gemini", antigravity._fetch_gemini_usage_uncached, ttl=antigravity.CACHE_TTL
-            )
-
-
-class KeyringTokenTests(unittest.TestCase):
-    @staticmethod
-    def _mock_secretstorage(items: object) -> tuple[mock.Mock, mock.Mock]:
-        collection = mock.Mock()
-        if isinstance(items, Exception):
-            collection.search_items.side_effect = items
-        else:
-            collection.search_items.return_value = items
-        fake_ss = mock.Mock()
-        fake_ss.dbus_init.return_value = mock.Mock()
-        fake_ss.get_default_collection.return_value = collection
-        return fake_ss, collection
-
-    def test_reads_json_secret_via_search_items(self) -> None:
-        payload = {"token": {"access_token": "tok", "refresh_token": "ref"}}
-        item = mock.Mock()
-        item.get_secret.return_value = json.dumps(payload).encode("utf-8")
-        fake_ss, collection = self._mock_secretstorage([item])
-
-        with mock.patch.dict(sys.modules, {"secretstorage": fake_ss}):
-            result = antigravity._read_keyring_token()
-
-        self.assertEqual(result, payload)
-        fake_ss.dbus_init.assert_called_once_with()
-        fake_ss.get_default_collection.assert_called_once_with(
-            fake_ss.dbus_init.return_value
+        self.assertEqual(
+            [group["name"] for group in usage["groups"]],
+            ["Gemini Models", "Claude and GPT models"],
         )
-        collection.search_items.assert_called_once_with(
-            {"service": antigravity.KEYRING_SERVICE, "username": antigravity.KEYRING_ACCOUNT}
+        self.assertNotIn("identity", usage)
+
+    def test_stdin_is_closed(self) -> None:
+        # agy asks for a pasted login code on stdin; it must get EOF, not wait.
+        body = 'if read line; then exit 3; fi\ncat "$OUT"\n'
+        with self.fake_agy(body, json.dumps(_cli_result())):
+            self.assertEqual(antigravity._run_agy_usage()["status"], "SUCCESS")
+
+    def test_signed_out_agy_is_stopped_at_the_login_prompt(self) -> None:
+        # The text that agy 1.5.25 writes when it is signed out, then a wait.
+        body = (
+            'echo "Authentication required. Please visit the URL to log in:" >&2\n'
+            'echo "  https://accounts.google.com/o/oauth2/auth?x=y" >&2\n'
+            "sleep 30\n"
         )
-        item.get_attributes.assert_not_called()
+        started = time.monotonic()
+        with self.fake_agy(body):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        self.assertLess(time.monotonic() - started, 10)
 
-    def test_skips_item_raising_exception_and_returns_next_valid_item(self) -> None:
-        payload = {"token": {"access_token": "valid-tok"}}
-        broken_item = mock.Mock()
-        broken_item.get_secret.side_effect = RuntimeError("Item does not exist!")
-        valid_item = mock.Mock()
-        valid_item.get_secret.return_value = json.dumps(payload).encode("utf-8")
-        fake_ss, _ = self._mock_secretstorage([broken_item, valid_item])
+    def test_signed_out_status_skips_the_usage_command(self) -> None:
+        # What agy 1.5.25 prints for "agy login --status" when signed out.
+        status = "echo \"Error: not signed in; run 'agy login' to sign in\" >&2\nexit 1\n"
+        with self.fake_agy('echo "usage ran" >&2\nexit 9\n', status=status):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        self.assertEqual(self.calls(), ["login --status"])
 
-        with mock.patch.dict(sys.modules, {"secretstorage": fake_ss}):
-            result = antigravity._read_keyring_token()
+    def test_unknown_status_skips_the_usage_command(self) -> None:
+        # Only a confirmed sign-in runs /usage: any other run can open a
+        # browser login on every refresh.
+        for status in (
+            'echo "Error: unknown subcommand: login" >&2\nexit 1\n',
+            'echo "something else" >&2\nexit 1\n',
+            "exit 2\n",
+        ):
+            with self.subTest(status=status):
+                (self.dir / "calls.txt").unlink(missing_ok=True)
+                with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result()), status=status):
+                    with self.assertRaisesRegex(RuntimeError, "Could not check the agy sign-in"):
+                        antigravity._run_agy_usage()
+                self.assertEqual(self.calls(), ["login --status"])
 
-        self.assertEqual(result, payload)
+    def test_not_signed_in_with_another_exit_code_is_signed_out(self) -> None:
+        status = 'echo "Error: not signed in" >&2\nexit 2\n'
+        with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result()), status=status):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        self.assertEqual(self.calls(), ["login --status"])
 
-    def test_skips_invalid_json_item_and_returns_next_valid_item(self) -> None:
-        payload = {"token": {"access_token": "valid-tok"}}
-        malformed_item = mock.Mock()
-        malformed_item.get_secret.return_value = b"not-json"
-        valid_item = mock.Mock()
-        valid_item.get_secret.return_value = json.dumps(payload).encode("utf-8")
-        fake_ss, _ = self._mock_secretstorage([malformed_item, valid_item])
+    def test_status_timeout_stops_it_and_skips_the_usage_command(self) -> None:
+        pid_file = self.dir / "status-child.pid"
+        status = f'sleep 30 &\necho $! > "{pid_file}"\nwait\n'
+        started = time.monotonic()
+        with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result()), status=status), \
+                mock.patch.object(antigravity, "STATUS_TIMEOUT", 0.5):
+            with self.assertRaisesRegex(RuntimeError, "login --status` did not finish in 0.5 s"):
+                antigravity._run_agy_usage()
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.calls(), ["login --status"])
+        # The status check runs in its own process group, which is stopped.
+        child = int(pid_file.read_text())
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
 
-        with mock.patch.dict(sys.modules, {"secretstorage": fake_ss}):
-            result = antigravity._read_keyring_token()
+    def test_status_check_and_usage_share_one_deadline(self) -> None:
+        status = "sleep 1\nexit 0\n"
+        started = time.monotonic()
+        with self.fake_agy("sleep 30\n", status=status), \
+                mock.patch.object(antigravity, "AGY_TIMEOUT", 2):
+            with self.assertRaisesRegex(RuntimeError, "did not finish in 2 s"):
+                antigravity._run_agy_usage()
+        self.assertLess(time.monotonic() - started, 3.5)
 
-        self.assertEqual(result, payload)
+    def detached_child(self, name: str) -> tuple[str, Path]:
+        """Shell lines that start a detached child holding stdout and stderr."""
+        pid_file = self.dir / f"{name}.pid"
 
-    def test_returns_none_when_no_valid_item_or_dbus_error(self) -> None:
-        for items in ([], RuntimeError("D-Bus unavailable")):
-            fake_ss, _ = self._mock_secretstorage(items)
-            with mock.patch.dict(sys.modules, {"secretstorage": fake_ss}):
-                self.assertIsNone(antigravity._read_keyring_token())
+        def cleanup() -> None:
+            try:
+                os.kill(int(pid_file.read_text()), 9)
+            except (OSError, ValueError):
+                pass
 
+        self.addCleanup(cleanup)
+        return f'setsid sh -c \'echo $$ > "{pid_file}"; exec sleep 30\' &\nsleep 0.2\n', pid_file
 
-# Fake credentials only: no real OAuth client values appear in this file.
-FAKE_CLIENT_ID = "fake-client-id"
-FAKE_CLIENT_SECRET = "fake-client-secret"
+    def test_detached_child_holding_the_pipes_does_not_block_a_success(self) -> None:
+        start, pid_file = self.detached_child("success")
+        started = time.monotonic()
+        with self.fake_agy(start + 'cat "$OUT"\n', json.dumps(_cli_result())):
+            self.assertEqual(antigravity._run_agy_usage()["status"], "SUCCESS")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(pid_file.exists())
 
+    def test_detached_child_holding_the_pipes_does_not_block_the_login_stop(self) -> None:
+        start, _ = self.detached_child("prompt")
+        body = start + 'echo "Authentication required." >&2\nsleep 30\n'
+        started = time.monotonic()
+        with self.fake_agy(body):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        self.assertLess(time.monotonic() - started, 5)
 
-def _expiry(delta: timedelta) -> str:
-    return (datetime.now(timezone.utc) + delta).isoformat()
+    def test_invalid_utf8_on_stderr_keeps_the_login_guard(self) -> None:
+        body = "printf 'bad \\377 byte\\nAuthentication required\\n' >&2\nsleep 30\n"
+        started = time.monotonic()
+        with self.fake_agy(body):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        self.assertLess(time.monotonic() - started, 5)
 
+    def test_invalid_utf8_in_an_error_is_replaced(self) -> None:
+        with self.fake_agy("printf 'broke \\377\\n' >&2\nexit 1\n"):
+            with self.assertRaisesRegex(RuntimeError, "exit code 1: broke \ufffd"):
+                antigravity._run_agy_usage()
 
-def _stored_token(expiry: str | None) -> dict:
-    token: dict = {
-        "access_token": "stored-access-token",
-        "refresh_token": "stored-refresh-token",
-    }
-    if expiry is not None:
-        token["expiry"] = expiry
-    return {"token": token}
+    def test_interrupt_stops_the_process(self) -> None:
+        pid_file = self.dir / "interrupted.pid"
+        body = f'sleep 30 &\necho $! > "{pid_file}"\nwait\n'
+        def interrupted(proc, deadline):
+            # Let the script start its child, then act like Ctrl+C.
+            while not pid_file.exists() or not pid_file.read_text().strip():
+                time.sleep(0.02)
+            raise KeyboardInterrupt
+
+        started = time.monotonic()
+        with self.fake_agy(body), mock.patch.object(antigravity, "_watch", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                antigravity._run(antigravity._agy_binary(), antigravity.USAGE_COMMAND, 25)
+        self.assertLess(time.monotonic() - started, 5)
+        child = int(pid_file.read_text())
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def test_no_time_left_does_not_start_agy(self) -> None:
+        with mock.patch.object(antigravity.subprocess, "Popen") as popen:
+            for timeout in (0, -1):
+                with self.subTest(timeout=timeout):
+                    with self.assertRaises(antigravity._AgyTimeout):
+                        antigravity._run("agy", antigravity.USAGE_COMMAND, timeout)
+        popen.assert_not_called()
+
+    def test_long_stderr_before_not_signed_in_still_says_signed_out(self) -> None:
+        body = "printf '%0350d' 0 >&2\necho ' Error: not signed in' >&2\nexit 1\n"
+        with self.fake_agy(body):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+
+    def test_login_prompt_stop_reaches_children_after_agy_exits(self) -> None:
+        # agy prints the prompt and exits at once; its child in the same
+        # process group must still be stopped.
+        pid_file = self.dir / "group-child.pid"
+        body = (
+            f'sleep 30 &\necho $! > "{pid_file}"\n'
+            'echo "Authentication required." >&2\nexit 1\n'
+        )
+        with self.fake_agy(body):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        child = int(pid_file.read_text())
+        self.addCleanup(lambda: _kill_quietly(child))
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def test_signed_out_success_exit_with_an_auth_error_says_signed_out(self) -> None:
+        result = _cli_result(status="ERROR", error="authentication failed or timed out")
+        with self.fake_agy('cat "$OUT"\n', json.dumps(result)):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._fetch_gemini_usage_uncached()
+
+    def test_json_auth_error_with_exit_code_1_says_signed_out(self) -> None:
+        # What agy 1.5.25 prints after its 60 s login wait ends.
+        result = {
+            "status": "ERROR",
+            "response": "",
+            "error": "authentication failed or timed out",
+            "num_turns": 0,
+        }
+        with self.fake_agy('cat "$OUT"\nexit 1\n', json.dumps(result)):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+
+    def test_non_zero_exit_rejects_a_success_payload(self) -> None:
+        with self.fake_agy('cat "$OUT"\necho "late failure" >&2\nexit 2\n', json.dumps(_cli_result())):
+            with self.assertRaisesRegex(RuntimeError, "exit code 2"):
+                antigravity._run_agy_usage()
+
+    def test_non_zero_exit_reports_stderr(self) -> None:
+        with self.fake_agy('echo "something broke" >&2\nexit 1\n'):
+            with self.assertRaisesRegex(RuntimeError, "exit code 1: something broke"):
+                antigravity._run_agy_usage()
+
+    def test_non_json_output_is_reported(self) -> None:
+        with self.fake_agy('echo "hello"\n'):
+            with self.assertRaisesRegex(RuntimeError, "did not return JSON \\(hello\\)"):
+                antigravity._run_agy_usage()
+
+    def test_timeout_stops_the_process(self) -> None:
+        pid_file = self.dir / "child.pid"
+        body = f'sleep 30 &\necho $! > "{pid_file}"\nwait\n'
+        with self.fake_agy(body), mock.patch.object(antigravity, "AGY_TIMEOUT", 1):
+            with self.assertRaisesRegex(RuntimeError, "did not finish in 1 s"):
+                antigravity._run_agy_usage()
+        # The child that the script started is stopped with it.
+        child = int(pid_file.read_text())
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def test_missing_cli_is_reported(self) -> None:
+        with mock.patch.object(antigravity, "_agy_binary", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "agy\\) not found"):
+                antigravity._run_agy_usage()
+
+    def test_os_error_is_reported(self) -> None:
+        with mock.patch.object(antigravity, "_agy_binary", return_value=str(self.dir / "missing")):
+            with self.assertRaisesRegex(RuntimeError, "Could not run agy"):
+                antigravity._run_agy_usage()
+
+    def test_binary_lookup_falls_back_when_path_omits_it(self) -> None:
+        fake = self.dir / "agy-binary"
+        fake.write_text("")
+        fake.chmod(0o755)
+        with mock.patch.object(antigravity.shutil, "which", return_value=None), mock.patch.object(
+            antigravity, "_AGY_BIN_CANDIDATES", (self.dir / "missing", fake)
+        ):
+            self.assertEqual(antigravity._agy_binary(), str(fake))
+
+    def test_binary_lookup_skips_a_file_that_cannot_run(self) -> None:
+        blocked = self.dir / "blocked-agy"
+        blocked.write_text("")
+        blocked.chmod(0o644)
+        usable = self.dir / "usable-agy"
+        usable.write_text("")
+        usable.chmod(0o755)
+        with mock.patch.object(antigravity.shutil, "which", return_value=None), mock.patch.object(
+            antigravity, "_AGY_BIN_CANDIDATES", (blocked, usable)
+        ):
+            self.assertEqual(antigravity._agy_binary(), str(usable))
+
+    def test_result_without_usable_buckets_is_an_error(self) -> None:
+        for data in (
+            {"groups": []},
+            {"groups": [{"name": "Gemini Models"}]},
+            {"groups": [{"name": "Gemini Models", "buckets": [{"id": "x", "remaining_fraction": "bad"}]}]},
+        ):
+            with self.subTest(data=data):
+                with mock.patch.object(antigravity, "_run_agy_usage", return_value=_cli_result(data)):
+                    with self.assertRaisesRegex(RuntimeError, "no usable quota buckets"):
+                        antigravity._fetch_gemini_usage_uncached()
+
+    def test_timeout_is_below_the_provider_deadline(self) -> None:
+        from agent_quota import PROVIDER_FETCH_TIMEOUT
+
+        self.assertLess(antigravity.AGY_TIMEOUT, PROVIDER_FETCH_TIMEOUT)
 
 
 class GeminiConfigTests(unittest.TestCase):
@@ -815,362 +806,85 @@ class GeminiConfigTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
 
-    def test_missing_file_yields_no_credentials(self) -> None:
+    def test_missing_file_yields_no_labels(self) -> None:
         config = antigravity.load_gemini_config(self.dir / "missing.conf")
 
-        self.assertEqual(
-            config,
-            {"GEMINI_CLIENT_ID": None, "GEMINI_CLIENT_SECRET": None},
-        )
+        self.assertEqual(config, {"GEMINI_PLAN": None, "GEMINI_USER": None})
 
-    def test_values_are_read_and_whitespace_trimmed(self) -> None:
+    def test_values_are_read_and_old_keys_are_ignored(self) -> None:
         path = self.dir / "gemini.conf"
         path.write_text(
             "# comment\n"
-            "\n"
-            f"GEMINI_CLIENT_ID = {FAKE_CLIENT_ID}  \n"
-            f"GEMINI_CLIENT_SECRET={FAKE_CLIENT_SECRET}\n"
-            "UNRELATED=ignored\n"
+            "GEMINI_CLIENT_ID=old-client-id\n"
+            "GEMINI_CLIENT_SECRET=old-secret\n"
+            "GEMINI_PLAN = Google AI Pro  \n"
+            "GEMINI_USER=me@example.com\n"
+            "GEMINI_PLAN_TYPO=x\n",
+            encoding="utf-8",
         )
 
-        config = antigravity.load_gemini_config(path)
-
-        self.assertEqual(config["GEMINI_CLIENT_ID"], FAKE_CLIENT_ID)
-        self.assertEqual(config["GEMINI_CLIENT_SECRET"], FAKE_CLIENT_SECRET)
+        self.assertEqual(
+            antigravity.load_gemini_config(path),
+            {"GEMINI_PLAN": "Google AI Pro", "GEMINI_USER": "me@example.com"},
+        )
 
     def test_blank_and_malformed_entries_stay_missing(self) -> None:
         path = self.dir / "gemini.conf"
-        path.write_text(
-            "GEMINI_CLIENT_ID=\n"
-            "GEMINI_CLIENT_SECRET   # no '=' separator\n"
-            "GEMINI_CLIENT_SECRET=   \n"
-        )
-
-        config = antigravity.load_gemini_config(path)
-
-        self.assertIsNone(config["GEMINI_CLIENT_ID"])
-        self.assertIsNone(config["GEMINI_CLIENT_SECRET"])
-
-    def test_unreadable_path_is_treated_as_missing(self) -> None:
-        # A directory exists but cannot be read as a text file.
-        config = antigravity.load_gemini_config(self.dir)
+        path.write_text("GEMINI_PLAN=\nGEMINI_USER   # no '=' separator\n", encoding="utf-8")
 
         self.assertEqual(
-            config,
-            {"GEMINI_CLIENT_ID": None, "GEMINI_CLIENT_SECRET": None},
+            antigravity.load_gemini_config(path),
+            {"GEMINI_PLAN": None, "GEMINI_USER": None},
+        )
+
+    def test_invalid_utf8_is_treated_as_missing(self) -> None:
+        path = self.dir / "gemini.conf"
+        path.write_bytes(b"# old \xff comment\nGEMINI_PLAN=Pro\n")
+
+        self.assertEqual(
+            antigravity.load_gemini_config(path),
+            {"GEMINI_PLAN": None, "GEMINI_USER": None},
+        )
+
+    def test_unreadable_path_is_treated_as_missing(self) -> None:
+        self.assertEqual(
+            antigravity.load_gemini_config(self.dir),
+            {"GEMINI_PLAN": None, "GEMINI_USER": None},
         )
 
 
-class GeminiRefreshTests(unittest.TestCase):
-    def setUp(self) -> None:
-        antigravity._cached_access.clear()
-        antigravity._agy_binary_credentials.cache_clear()
-        self.addCleanup(antigravity._cached_access.clear)
-        self.addCleanup(antigravity._agy_binary_credentials.cache_clear)
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.token_cache_path = Path(self._tmp.name) / "gemini-token.json"
-        self._cache_patch = mock.patch.object(
-            antigravity, "TOKEN_CACHE_PATH", self.token_cache_path
-        )
-        self._cache_patch.start()
-        self.addCleanup(self._cache_patch.stop)
-
-    @staticmethod
-    def _response(payload: dict, status: int = 200) -> mock.Mock:
-        resp = mock.Mock(status_code=status)
-        resp.json.return_value = payload
-        return resp
-
-    def test_refresh_posts_the_configured_client_credentials(self) -> None:
+class GetUsageTests(unittest.TestCase):
+    def test_labels_are_read_after_the_cache_and_browsers_are_ignored(self) -> None:
+        cached_usage = {
+            "groups": [],
+            # An entry that an older version cached still carries its identity.
+            "identity": {"plan": "pro", "email": "old@example.com", "source": "agy oauth"},
+        }
         with mock.patch.object(
-            antigravity.requests,
-            "post",
-            return_value=self._response({"access_token": "fresh", "expires_in": 3600}),
-        ) as post:
-            payload = antigravity._refresh_access_token(
-                "stored-refresh-token", FAKE_CLIENT_ID, FAKE_CLIENT_SECRET
-            )
+            antigravity, "get_cached_or_fetch", return_value=cached_usage
+        ) as cached, mock.patch.object(
+            antigravity,
+            "load_gemini_config",
+            return_value={"GEMINI_PLAN": "Pro", "GEMINI_USER": None},
+        ):
+            usage = get_gemini_usage(["firefox"])
 
-        self.assertEqual(payload["access_token"], "fresh")
-        post.assert_called_once_with(
-            antigravity._TOKEN_URL,
-            json={
-                "client_id": FAKE_CLIENT_ID,
-                "client_secret": FAKE_CLIENT_SECRET,
-                "refresh_token": "stored-refresh-token",
-                "grant_type": "refresh_token",
-            },
-            timeout=antigravity.REQUEST_TIMEOUT,
-            impersonate="chrome",
+        cached.assert_called_once_with(
+            "gemini", antigravity._fetch_gemini_usage_uncached, ttl=antigravity.CACHE_TTL
         )
+        self.assertEqual(usage["identity"], {"plan": "Pro", "email": "", "source": "agy cli"})
+        self.assertEqual(cached_usage["identity"]["plan"], "pro")
 
-    def test_refresh_http_error_is_reported(self) -> None:
-        with mock.patch.object(
-            antigravity.requests, "post", return_value=self._response({}, status=400)
-        ):
-            with self.assertRaisesRegex(RuntimeError, "HTTP 400"):
-                antigravity._refresh_access_token(
-                    "stored-refresh-token", FAKE_CLIENT_ID, FAKE_CLIENT_SECRET
-                )
+    def test_fetch_one_shows_the_configured_labels(self) -> None:
+        provider = _build_providers()["gemini"]
+        raw = {
+            "groups": _parse_usage(SAMPLE_PAYLOAD),
+            "identity": {"plan": "Pro", "email": "me@example.com", "source": "agy cli"},
+        }
+        with mock.patch.object(provider, "fetch", return_value=raw):
+            status = fetch_one("gemini", provider, None)[0]
 
-    def test_refresh_without_access_token_is_rejected(self) -> None:
-        with mock.patch.object(
-            antigravity.requests,
-            "post",
-            return_value=self._response({"expires_in": 3600}),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "no access_token"):
-                antigravity._refresh_access_token(
-                    "stored-refresh-token", FAKE_CLIENT_ID, FAKE_CLIENT_SECRET
-                )
-
-    def test_unexpired_token_never_reads_the_config(self) -> None:
-        with (
-            mock.patch.object(
-                antigravity,
-                "_load_token_data",
-                return_value=_stored_token(_expiry(timedelta(hours=1))),
-            ),
-            mock.patch.object(
-                antigravity, "load_gemini_config", side_effect=AssertionError("config read")
-            ),
-            mock.patch.object(
-                antigravity, "_refresh_access_token", side_effect=AssertionError("refresh")
-            ),
-        ):
-            self.assertEqual(antigravity._resolve_access_token(), "stored-access-token")
-
-    def test_in_memory_token_is_reused_without_touching_disk_or_config(self) -> None:
-        antigravity._cached_access["access_token"] = "cached-access-token"
-        antigravity._cached_access["expires_monotonic"] = (
-            antigravity.time.monotonic() + 3600
-        )
-
-        with (
-            mock.patch.object(
-                antigravity, "_load_token_data", side_effect=AssertionError("disk read")
-            ),
-            mock.patch.object(
-                antigravity, "load_gemini_config", side_effect=AssertionError("config read")
-            ),
-        ):
-            self.assertEqual(antigravity._resolve_access_token(), "cached-access-token")
-
-    def test_expired_token_without_config_names_file_and_keys(self) -> None:
-        with (
-            mock.patch.object(
-                antigravity,
-                "_load_token_data",
-                return_value=_stored_token(_expiry(timedelta(hours=-1))),
-            ),
-            mock.patch.object(
-                antigravity,
-                "load_gemini_config",
-                return_value={"GEMINI_CLIENT_ID": None, "GEMINI_CLIENT_SECRET": None},
-            ),
-            mock.patch.object(antigravity, "_agy_binary_credentials", return_value=[]),
-            mock.patch.object(
-                antigravity, "_refresh_access_token", side_effect=AssertionError("refresh")
-            ),
-        ):
-            with self.assertRaises(RuntimeError) as ctx:
-                antigravity._resolve_access_token()
-
-        message = str(ctx.exception)
-        self.assertIn(str(antigravity.CONFIG_PATH), message)
-        self.assertIn("GEMINI_CLIENT_ID", message)
-        self.assertIn("GEMINI_CLIENT_SECRET", message)
-        self.assertIn("agy", message)
-        self.assertEqual(_classify(ctx.exception), "auth_err")
-
-    def test_partial_config_names_only_the_missing_key(self) -> None:
-        with (
-            mock.patch.object(
-                antigravity,
-                "_load_token_data",
-                return_value=_stored_token(_expiry(timedelta(hours=-1))),
-            ),
-            mock.patch.object(
-                antigravity,
-                "load_gemini_config",
-                return_value={"GEMINI_CLIENT_ID": FAKE_CLIENT_ID, "GEMINI_CLIENT_SECRET": None},
-            ),
-        ):
-            with self.assertRaises(RuntimeError) as ctx:
-                antigravity._resolve_access_token()
-
-        message = str(ctx.exception)
-        self.assertIn("GEMINI_CLIENT_SECRET", message)
-        self.assertNotIn("GEMINI_CLIENT_ID,", message)
-
-    def test_expired_token_with_config_refreshes_and_caches_in_memory(self) -> None:
-        with (
-            mock.patch.object(
-                antigravity,
-                "_load_token_data",
-                return_value=_stored_token(_expiry(timedelta(hours=-1))),
-            ),
-            mock.patch.object(
-                antigravity,
-                "load_gemini_config",
-                return_value={
-                    "GEMINI_CLIENT_ID": FAKE_CLIENT_ID,
-                    "GEMINI_CLIENT_SECRET": FAKE_CLIENT_SECRET,
-                },
-            ),
-            mock.patch.object(
-                antigravity,
-                "_refresh_access_token",
-                return_value={"access_token": "fresh-access-token", "expires_in": 3600},
-            ) as refresh,
-        ):
-            self.assertEqual(antigravity._resolve_access_token(), "fresh-access-token")
-            # Second call within the same process uses the in-memory token.
-            self.assertEqual(antigravity._resolve_access_token(), "fresh-access-token")
-
-        refresh.assert_called_once_with(
-            "stored-refresh-token", FAKE_CLIENT_ID, FAKE_CLIENT_SECRET
-        )
-
-    def test_refreshed_token_is_persisted_on_disk_for_subsequent_processes(self) -> None:
-        with (
-            mock.patch.object(
-                antigravity,
-                "_load_token_data",
-                return_value=_stored_token(_expiry(timedelta(hours=-1))),
-            ),
-            mock.patch.object(
-                antigravity,
-                "load_gemini_config",
-                return_value={
-                    "GEMINI_CLIENT_ID": FAKE_CLIENT_ID,
-                    "GEMINI_CLIENT_SECRET": FAKE_CLIENT_SECRET,
-                },
-            ),
-            mock.patch.object(
-                antigravity,
-                "_refresh_access_token",
-                return_value={"access_token": "disk-cached-token", "expires_in": 3600},
-            ) as refresh,
-        ):
-            self.assertEqual(antigravity._resolve_access_token(), "disk-cached-token")
-
-        self.assertTrue(self.token_cache_path.is_file())
-        # Simulate a new process where the in-memory cache is empty.
-        antigravity._cached_access.clear()
-        with (
-            mock.patch.object(
-                antigravity,
-                "_load_token_data",
-                return_value=_stored_token(_expiry(timedelta(hours=-1))),
-            ),
-            mock.patch.object(
-                antigravity, "load_gemini_config", side_effect=AssertionError("config read")
-            ),
-            mock.patch.object(
-                antigravity, "_refresh_access_token", side_effect=AssertionError("refresh")
-            ),
-        ):
-            self.assertEqual(antigravity._resolve_access_token(), "disk-cached-token")
-
-        self.assertEqual(refresh.call_count, 1)
-
-    def test_disk_cached_token_is_invalidated_when_refresh_token_changes(self) -> None:
-        antigravity._write_cached_access_token(
-            "old-refresh-token", "stale-cached-token", 3600.0
-        )
-        with (
-            mock.patch.object(
-                antigravity,
-                "_load_token_data",
-                return_value=_stored_token(_expiry(timedelta(hours=-1))),
-            ),
-            mock.patch.object(
-                antigravity,
-                "load_gemini_config",
-                return_value={
-                    "GEMINI_CLIENT_ID": FAKE_CLIENT_ID,
-                    "GEMINI_CLIENT_SECRET": FAKE_CLIENT_SECRET,
-                },
-            ),
-            mock.patch.object(
-                antigravity,
-                "_refresh_access_token",
-                return_value={"access_token": "new-account-token", "expires_in": 3600},
-            ) as refresh,
-        ):
-            self.assertEqual(antigravity._resolve_access_token(), "new-account-token")
-
-        refresh.assert_called_once()
-
-    def test_extract_agy_credentials_prioritizes_73_byte_client_id(self) -> None:
-        cid_72 = "1" * 12 + "-" + "a" * 32 + ".apps.googleusercontent.com"
-        cid_73 = "2" * 13 + "-" + "b" * 32 + ".apps.googleusercontent.com"
-        csec_1 = "GOCSPX-" + "x" * 28
-        csec_2 = "GOCSPX-" + "y" * 28
-        blob = (
-            b"padding"
-            + csec_1.encode("ascii")
-            + csec_2.encode("ascii")
-            + b"middle"
-            + cid_72.encode("ascii")
-            + cid_73.encode("ascii")
-            + b"tail"
-        )
-
-        candidates = antigravity._extract_agy_credentials_from_bytes(blob)
-
-        self.assertEqual(candidates[0], (cid_73, csec_1))
-        self.assertIn((cid_72, csec_2), candidates)
-
-    def test_expired_token_falls_back_to_agy_binary_credentials_and_retries_candidates(
-        self,
-    ) -> None:
-        with (
-            mock.patch.object(
-                antigravity,
-                "_load_token_data",
-                return_value=_stored_token(_expiry(timedelta(hours=-1))),
-            ),
-            mock.patch.object(
-                antigravity,
-                "load_gemini_config",
-                return_value={"GEMINI_CLIENT_ID": None, "GEMINI_CLIENT_SECRET": None},
-            ),
-            mock.patch.object(
-                antigravity,
-                "_agy_binary_credentials",
-                return_value=[("wrong-id", "wrong-secret"), (FAKE_CLIENT_ID, FAKE_CLIENT_SECRET)],
-            ),
-            mock.patch.object(
-                antigravity,
-                "_refresh_access_token",
-                side_effect=[
-                    RuntimeError("Token refresh failed with HTTP 401."),
-                    {"access_token": "binary-refreshed-token", "expires_in": 3600},
-                ],
-            ) as refresh,
-        ):
-            self.assertEqual(
-                antigravity._resolve_access_token(), "binary-refreshed-token"
-            )
-
-        self.assertEqual(refresh.call_count, 2)
-
-    def test_expired_token_without_refresh_token_does_not_read_config(self) -> None:
-        with (
-            mock.patch.object(
-                antigravity,
-                "_load_token_data",
-                return_value={"token": {"access_token": "stored-access-token"}},
-            ),
-            mock.patch.object(
-                antigravity, "load_gemini_config", side_effect=AssertionError("config read")
-            ),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "no refresh token"):
-                antigravity._resolve_access_token()
+        self.assertEqual((status.plan, status.user, status.source), ("Pro", "me@example.com", "agy cli"))
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ CLI's own keys (enabled, show_user) and has to keep that table verbatim.
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import os
 import stat
@@ -18,7 +19,9 @@ from pathlib import Path
 from unittest import mock
 
 import agent_quota
+import go_accounts
 import toml_edit
+from providers import antigravity
 
 
 _HOME = tempfile.TemporaryDirectory()
@@ -30,14 +33,66 @@ _CACHE_PATCH = mock.patch.dict(
 )
 
 
+_PRIVATE_CONFIG_DIR = Path(_HOME.name) / ".config" / "agent-quota"
+# The credential paths are resolved when their module is first imported.  In a
+# full run another test module imports them before HOME is redirected, so they
+# point at the real ~/.config/agent-quota files.  A `run_setup` test that does
+# not mock a prompt then wrote to the real go.conf and removed the saved keys.
+# Redirect every path that setup can write, whatever the import order.
+_PATH_PATCHES = [
+    mock.patch.object(agent_quota, "CONFIG_PATH", _PRIVATE_CONFIG_DIR / "config.toml"),
+    mock.patch.object(go_accounts, "GO_CONFIG_PATH", _PRIVATE_CONFIG_DIR / "go.conf"),
+    mock.patch.object(antigravity, "CONFIG_PATH", _PRIVATE_CONFIG_DIR / "gemini.conf"),
+    mock.patch.dict(agent_quota.PROVIDER_META, {
+        key: dataclasses.replace(meta, secret_path=_PRIVATE_CONFIG_DIR / meta.secret_path.name)
+        for key, meta in agent_quota.PROVIDER_META.items()
+        if meta.secret_path is not None
+    }),
+]
+
+
 def setUpModule() -> None:
     # Lock files live under ~/.cache; keep tests out of the real one.
     _CACHE_PATCH.start()
+    for patch in _PATH_PATCHES:
+        patch.start()
 
 
 def tearDownModule() -> None:
+    for patch in reversed(_PATH_PATCHES):
+        patch.stop()
     _CACHE_PATCH.stop()
     _HOME.cleanup()
+
+
+class PrivateConfigPathTests(unittest.TestCase):
+    """No path that `agent-quota setup` writes points outside the test HOME."""
+
+    def test_setup_paths_are_inside_the_test_home(self) -> None:
+        paths = [
+            agent_quota.CONFIG_PATH,
+            go_accounts.GO_CONFIG_PATH,
+            antigravity.CONFIG_PATH,
+            *(meta.secret_path for meta in agent_quota.PROVIDER_META.values() if meta.secret_path),
+        ]
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(path.is_relative_to(_HOME.name), path)
+
+    def test_setup_with_every_answer_yes_writes_go_conf_in_the_test_home(self) -> None:
+        go_accounts.save_go_accounts([{"key": "kept-key", "title": "Work"}])
+        try:
+            with mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
+                    mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
+                    mock.patch.object(agent_quota.Prompt, "ask", return_value=""), \
+                    mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
+                    mock.patch.object(agent_quota, "save_config", side_effect=PermissionError(30, "Read-only file system")):
+                agent_quota.run_setup()
+            # The answers remove every Go account, and the removal must land in
+            # the test HOME, never in the real go.conf.
+            self.assertEqual(go_accounts.load_saved_accounts(), [])
+        finally:
+            go_accounts.GO_CONFIG_PATH.unlink(missing_ok=True)
 
 
 class SaveConfigTests(unittest.TestCase):
@@ -531,6 +586,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                 mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                 mock.patch.object(agent_quota.Confirm, "ask", return_value=True) as ask:
             # A stale snapshot from before the edit must not feed the prompts.
             stale = agent_quota._ConfigSnapshot(path, {"enabled": ["codex"]}, None)
@@ -556,6 +612,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                 mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                 mock.patch.object(agent_quota.Confirm, "ask", side_effect=ask):
             self.assertEqual(agent_quota.run_setup(), 0)
         enable_defaults = [value for prompt, value in defaults.items() if prompt.startswith("  Enable ")]
@@ -581,6 +638,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                                   side_effect=lambda s, show_user: rendered.append(show_user)), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                 mock.patch.object(agent_quota, "Console", return_value=console), \
                 mock.patch.object(agent_quota.Confirm, "ask", side_effect=ask), \
                 mock.patch.object(agent_quota.sys.stdin, "isatty", return_value=True), \
@@ -744,6 +802,100 @@ class SaveSecretValueTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"\xff")
 
 
+class GeminiLabelPromptTests(unittest.TestCase):
+    """`agent-quota setup` writes the optional Gemini plan and user labels.
+
+    The answers go through `input()`, so Rich's real `Prompt.ask` runs: a mock
+    of `Prompt.ask` would hide how Rich handles an empty answer.
+    """
+
+    def run_prompt(self, initial: str | None, confirm: bool, answers: list[str]) -> tuple[str | None, str]:
+        from providers import antigravity
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "gemini.conf"
+            if initial is not None:
+                path.write_text(initial)
+            output = io.StringIO()
+            console = agent_quota.Console(file=output, width=200)
+            with mock.patch.object(antigravity, "CONFIG_PATH", path), \
+                    mock.patch.object(agent_quota.Confirm, "ask", return_value=confirm), \
+                    mock.patch("builtins.input", side_effect=answers) as typed:
+                agent_quota._maybe_prompt_for_gemini_labels(console)
+            self.questions = [str(call.args[0]) if call.args else "" for call in typed.call_args_list]
+            text = path.read_text() if path.exists() else None
+        return text, output.getvalue()
+
+    def test_labels_are_saved_and_other_lines_are_kept(self) -> None:
+        text, output = self.run_prompt(
+            "# keep\nGEMINI_CLIENT_ID=old\n", True, ["Pro", "me@example.com"]
+        )
+        self.assertEqual(
+            text, "# keep\nGEMINI_CLIENT_ID=old\nGEMINI_PLAN=Pro\nGEMINI_USER=me@example.com\n"
+        )
+        self.assertIn("saved", output)
+
+    def test_enter_keeps_the_saved_value_and_dash_removes_it(self) -> None:
+        text, output = self.run_prompt(
+            "GEMINI_PLAN=Pro\nGEMINI_USER=me@example.com\n", True, ["", "-"]
+        )
+        self.assertEqual(text, "GEMINI_PLAN=Pro\nGEMINI_USER=\n")
+        self.assertIn("Press Enter to keep", output)
+
+    def test_saved_values_are_shown_in_the_questions(self) -> None:
+        _, output = self.run_prompt(
+            "GEMINI_PLAN=Pro [x]\nGEMINI_USER=me@example.com\n", True, ["Ultra", ""]
+        )
+        self.assertIn("[saved: Pro [x]]", output)
+        self.assertIn("[saved: me@example.com]", output)
+
+    def test_new_value_replaces_the_saved_one(self) -> None:
+        text, _ = self.run_prompt(
+            "GEMINI_PLAN=Pro\nGEMINI_USER=me@example.com\n", True, ["Ultra", ""]
+        )
+        self.assertEqual(text, "GEMINI_PLAN=Ultra\nGEMINI_USER=me@example.com\n")
+
+    def test_declining_or_no_change_writes_nothing(self) -> None:
+        text, _ = self.run_prompt(None, False, [])
+        self.assertIsNone(text)
+        text, output = self.run_prompt(None, True, ["", ""])
+        self.assertIsNone(text)
+        self.assertIn("No change", output)
+        text, output = self.run_prompt("GEMINI_PLAN=Pro\n", True, ["", ""])
+        self.assertEqual(text, "GEMINI_PLAN=Pro\n")
+        self.assertIn("No change", output)
+
+    def test_value_with_a_line_break_is_asked_again(self) -> None:
+        text, output = self.run_prompt(None, True, ["Pro x", "Pro", ""])
+        self.assertIn("line-break", output)
+        self.assertEqual(text.splitlines()[-2:], ["GEMINI_PLAN=Pro", "GEMINI_USER="])
+
+    def test_label_that_the_settings_page_refuses_is_asked_again(self) -> None:
+        # Same rules as the settings page, so a label saved here never blocks
+        # a save there.
+        for bad, message in (("x" * 121, "longer than 120 characters"), ("Pro\tx", "printable")):
+            with self.subTest(bad=bad[:10]):
+                text, output = self.run_prompt(None, True, [bad, "Pro", ""])
+                self.assertIn(message, output)
+                self.assertEqual(text.splitlines()[-2:], ["GEMINI_PLAN=Pro", "GEMINI_USER="])
+
+    def test_invalid_utf8_file_is_not_overwritten(self) -> None:
+        text_bytes = b"# \xff\nGEMINI_PLAN=Pro\n"
+        from providers import antigravity
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "gemini.conf"
+            path.write_bytes(text_bytes)
+            output = io.StringIO()
+            console = agent_quota.Console(file=output, width=200)
+            with mock.patch.object(antigravity, "CONFIG_PATH", path), \
+                    mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
+                    mock.patch("builtins.input", side_effect=["Ultra", ""]):
+                agent_quota._maybe_prompt_for_gemini_labels(console)
+            self.assertEqual(path.read_bytes(), text_bytes)
+        self.assertIn("✗", output.getvalue())
+
+
 class ConfigProblemWordingTests(unittest.TestCase):
     """An unreadable config.toml is not reported as invalid TOML, and vice versa."""
 
@@ -800,6 +952,8 @@ class ConfigProblemWordingTests(unittest.TestCase):
                     mock.patch.object(agent_quota, "Console", return_value=console), \
                     mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
                     mock.patch.object(agent_quota.Prompt, "ask", return_value=""), \
+                    mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                    mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                     mock.patch.object(agent_quota, "save_config", side_effect=PermissionError(30, "Read-only file system")):
                 self.assertEqual(agent_quota.run_setup(), 1)
         self.assertIn("could not be written", output.getvalue())

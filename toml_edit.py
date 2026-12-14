@@ -291,6 +291,24 @@ def check_secret_value(value: str) -> None:
         raise ValueError("credential value must not contain line-break characters (e.g. U+2028, U+0085, form feed)")
 
 
+# Longest display label (for example the Gemini plan and user) that setup and
+# the settings page accept.
+MAX_LABEL_LENGTH = 120
+
+
+def check_label_value(value: str, max_length: int = MAX_LABEL_LENGTH) -> None:
+    """Raise ValueError unless `value` is a short, printable, one-line label.
+
+    `agent-quota setup` and the settings page use the same rules, so a label
+    that one of them saved never blocks a save in the other.
+    """
+    check_secret_value(value)
+    if len(value) > max_length:
+        raise ValueError(f"longer than {max_length} characters")
+    if not value.isprintable():
+        raise ValueError("must be printable text")
+
+
 def read_secret_lines(path: Path) -> list[str]:
     """Lines of a credential file, split on "\\n" only (CRLF tolerated).
 
