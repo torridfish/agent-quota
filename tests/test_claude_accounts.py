@@ -1002,6 +1002,96 @@ class ClaudeMalformedResponseTests(unittest.TestCase):
 
         return SimpleNamespace(Session=Session)
 
+    def test_a_null_limit_value_is_an_error(self) -> None:
+        with mock.patch.object(
+            claude, "requests", self._session({"limits": [{"percent": None}]})
+        ):
+            with self.assertRaisesRegex(RuntimeError, "invalid response"):
+                claude._fetch_session_account_usage("k1")
+
+    def test_a_nonnumeric_legacy_limit_value_is_an_error(self) -> None:
+        with mock.patch.object(
+            claude,
+            "requests",
+            self._session({"five_hour": {"utilization": "unavailable"}}),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "invalid response"):
+                claude._fetch_session_account_usage("k1")
+
+    def test_a_nonfinite_limit_value_is_an_error(self) -> None:
+        for body in (
+            {"limits": [{"percent": float("nan")}]},
+            {"limits": [{"percent": float("inf")}]},
+            {"five_hour": {"utilization": float("nan")}},
+        ):
+            with self.subTest(body=body), mock.patch.object(
+                claude, "requests", self._session(body)
+            ):
+                with self.assertRaisesRegex(RuntimeError, "invalid response"):
+                    claude._fetch_session_account_usage("k1")
+
+    def test_a_boole_limit_value_is_an_error(self) -> None:
+        with mock.patch.object(
+            claude, "requests", self._session({"limits": [{"percent": True}]})
+        ):
+            with self.assertRaisesRegex(RuntimeError, "invalid response"):
+                claude._fetch_session_account_usage("k1")
+
+    def test_a_valid_zero_utilization_is_preserved(self) -> None:
+        body = {"limits": [{"kind": "session", "percent": 0}]}
+        with mock.patch.object(claude, "requests", self._session(body)):
+            fetched = claude._fetch_session_account_usage("k1")
+        self.assertEqual(fetched["usage"], body)
+
+    def test_malformed_windows_are_excluded_when_one_usable_remains(self) -> None:
+        body = {
+            "limits": [
+                {"kind": "session", "percent": None},
+                {"kind": "weekly_all", "percent": 10},
+            ]
+        }
+        with mock.patch.object(claude, "requests", self._session(body)):
+            fetched = claude._fetch_session_account_usage("k1")
+        windows = claude.claude_limit_windows(fetched["usage"])
+        self.assertEqual([label for label, _window in windows], ["7d"])
+
+    def test_an_invalid_limit_value_exits_non_zero(self) -> None:
+        accounts = [{"key": "bad-limit", "title": "Bad", "index": 1}]
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(
+                    claude,
+                    "requests",
+                    self._session({"limits": [{"percent": None}]}),
+                ), mock.patch.object(
+                    claude, "load_claude_accounts", return_value=accounts
+                ), mock.patch.object(common, "CACHE_DIR", Path(tmp)), \
+                mock.patch.object(sys, "argv", ["claude"]), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                claude.main()
+        self.assertNotEqual(raised.exception.code, 0)
+
+    def test_an_empty_error_object_is_an_error(self) -> None:
+        usage = {"error": {}, "five_hour": {"utilization": 10}}
+        with mock.patch.object(claude, "requests", self._session(usage)):
+            with self.assertRaisesRegex(RuntimeError, "error response"):
+                claude._fetch_session_account_usage("k1")
+
+    def test_an_empty_error_object_in_an_account_is_an_error(self) -> None:
+        usage = {"limits": [{"kind": "session", "percent": 10}]}
+        account = {"error": {}, "full_name": "Ada"}
+        with mock.patch.object(
+            claude, "requests", self._session(usage, account_body=account)
+        ):
+            with self.assertRaisesRegex(RuntimeError, "error response"):
+                claude._fetch_session_account_usage("k1")
+
+    def test_a_none_error_key_is_an_error(self) -> None:
+        usage = {"error": None, "five_hour": {"utilization": 10}}
+        with mock.patch.object(claude, "requests", self._session(usage)):
+            with self.assertRaisesRegex(RuntimeError, "error response"):
+                claude._fetch_session_account_usage("k1")
+
     def test_an_error_payload_is_a_controlled_error(self) -> None:
         with mock.patch.object(
             claude, "requests", self._session({"error": "unavailable"})

@@ -17,6 +17,7 @@ from claude_accounts import (
     workspace_ids as _claude_workspace_ids,
 )
 from common import (
+    finite_float,
     format_eta,
     get_cached_or_fetch,
     load_cookie_candidates,
@@ -476,27 +477,69 @@ _ACCOUNT_IDENTITY_FIELDS = (
 )
 
 
+def _valid_limit_value(limit: Mapping[str, object]) -> bool:
+    """Whether a limit's percentage is a real, finite number.
+
+    ``parse_window_percent`` turns anything unparsable into 0.0 utilization,
+    which renders as 100% remaining, so a malformed value must never reach the
+    renderer.  A boolean is not a number here even though ``float(True)``
+    works, while a genuine zero utilization stays valid.
+    """
+    key = "percent" if "percent" in limit else "utilization"
+    value = limit.get(key)
+    if isinstance(value, bool):
+        return False
+    return finite_float(value) is not None
+
+
 def _check_usage_payload(usage_data: object) -> dict:
     """A structurally usable usage body, or a controlled error.
 
     Non-empty is not enough: an explicit error object or a body with no limit
     window would otherwise look like success, print a plan with no windows and
-    exit 0.  The raw payload is never echoed into the error text.
+    exit 0.  Malformed window values are excluded before the payload is cached
+    or rendered, and the body is rejected when nothing usable remains.  The raw
+    payload is never echoed into the error text.
     """
     if not isinstance(usage_data, dict) or not usage_data:
         raise RuntimeError("Claude usage returned an invalid response")
-    if usage_data.get("error"):
+    if "error" in usage_data:
         raise RuntimeError("Claude usage returned an error response")
-    if not claude_limit_windows(usage_data):
+    windows = claude_limit_windows(usage_data)
+    if not windows:
         raise RuntimeError("Claude usage returned an invalid response")
-    return usage_data
+    if all(_valid_limit_value(window) for _label, window in windows):
+        return usage_data
+
+    # Drop malformed windows so a bad value cannot render as 100% remaining.
+    sanitized = dict(usage_data)
+    limits = usage_data.get("limits")
+    if isinstance(limits, list):
+        sanitized["limits"] = [
+            limit
+            for limit in limits
+            if isinstance(limit, Mapping)
+            and ("percent" in limit or "utilization" in limit)
+            and _valid_limit_value(limit)
+        ]
+    for key, value in usage_data.items():
+        if (
+            isinstance(value, Mapping)
+            and "utilization" in value
+            and (key in {"five_hour", "seven_day"} or key.startswith("seven_day_"))
+            and not _valid_limit_value(value)
+        ):
+            del sanitized[key]
+    if not claude_limit_windows(sanitized):
+        raise RuntimeError("Claude usage returned an invalid response")
+    return sanitized
 
 
 def _check_account_payload(account_data: object) -> dict:
     """A structurally usable account body, or a controlled error."""
     if not isinstance(account_data, dict) or not account_data:
         raise RuntimeError("Claude account returned an invalid response")
-    if account_data.get("error"):
+    if "error" in account_data:
         raise RuntimeError("Claude account returned an error response")
     if not any(account_data.get(field) for field in _ACCOUNT_IDENTITY_FIELDS):
         raise RuntimeError("Claude account returned an invalid response")
