@@ -26,11 +26,16 @@ import {
     fitLayoutToColumns,
     layoutCards,
     legacyCardIds,
+    mergeProviderPools,
     metricMap,
     planLayoutImport,
+    poolSplitProviders,
+    providerPoolNames,
+    providerTitle,
     saveChange,
     saveLayoutColumns,
     showToast,
+    splitProviderIntoPools,
     state,
     subscribe,
 } from './store.js';
@@ -521,6 +526,23 @@ export function renderLayout(container) {
             })
             : packLayout(seeded, metrics, {columns: layout.columns});
         commit(next, cardSelectionSettings(nextIds));
+    };
+
+    // Split one provider into per-pool cards, or merge its pool cards back
+    // into the single card.  Both keep the provider enabled: the pool cards
+    // and the merged card belong to the same provider.
+    const keptCardIds = providerId => layout.providers
+        .map(provider => provider.id)
+        .filter(id => cardProviderId(id) !== providerId);
+    const splitIntoPools = providerId => {
+        const {layout: next, cardIds} = splitProviderIntoPools(layout, providerId, data);
+        if (!cardIds.length)
+            return;
+        commit(next, cardSelectionSettings([...keptCardIds(providerId), ...cardIds]));
+    };
+    const mergePools = providerId => {
+        const {layout: next} = mergeProviderPools(layout, providerId, data);
+        commit(next, cardSelectionSettings([...keptCardIds(providerId), providerId]));
     };
 
     // Hidden gauges are a per-provider setting (`codex:5h`), shared by every
@@ -1053,6 +1075,27 @@ export function renderLayout(container) {
         return chip;
     });
 
+    const poolCapable = data.providers.filter(provider =>
+        providerPoolNames(provider.id, data).length);
+    const splitNow = poolSplitProviders(data);
+    const poolChips = poolCapable.map(provider => {
+        const isSplit = splitNow.has(provider.id);
+        const chip = h('button', {
+            class: 'tray-chip provider-chip',
+            type: 'button',
+            title: isSplit
+                ? `Merge the pool cards of ${providerTitle(provider.id)} back into one card`
+                : `Show each quota pool of ${providerTitle(provider.id)} as its own card`,
+        }, icon(provider.id),
+            h('span', {text: isSplit
+                ? `Merge ${providerTitle(provider.id)} pools`
+                : `Split ${providerTitle(provider.id)} into pools`}),
+            uiIcon(isSplit ? 'minus' : 'plus', 'chip-plus'));
+        chip.addEventListener('click', () =>
+            (isSplit ? mergePools : splitIntoPools)(provider.id));
+        return chip;
+    });
+
     const gaugeChips = hiddenGaugeItems.map(({provider, label}) => {
         const chip = h('button', {
             class: 'tray-chip gauge-chip',
@@ -1220,6 +1263,17 @@ export function renderLayout(container) {
             providerChips.length
                 ? h('div', {class: 'tray-chips'}, providerChips)
                 : null),
+        h('div', {class: 'tray-section'},
+            h('div', {class: 'tray-head'},
+                h('span', {class: 'tray-title', text: 'Quota pools'}),
+                poolChips.length
+                    ? statusPill(`${poolChips.length} provider${poolChips.length === 1 ? '' : 's'} with pools`, 'muted')
+                    : statusPill('None detected', 'muted')),
+            h('p', {class: 'tray-sub',
+                text: poolChips.length
+                    ? 'Split a provider so every quota pool renders as its own card; merge to go back to one card.'
+                    : 'No provider has reported more than one quota pool yet.'}),
+            poolChips.length ? h('div', {class: 'tray-chips'}, poolChips) : null),
         h('div', {class: 'tray-section'},
             h('div', {class: 'tray-head'},
                 h('span', {class: 'tray-title', text: 'Hidden gauges'}),

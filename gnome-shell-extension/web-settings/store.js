@@ -15,11 +15,13 @@ import {
     normalizeMetricOrder,
     packLayout,
     parseLayout,
+    poolLayoutId,
+    poolSplitKeys,
     PREVIEW_METRICS_UNAVAILABLE,
     providerGridSpan,
     sanitizeLayoutSuffix,
 } from '../layout-model.js';
-import {isRetiredMetricLabel, normalizeProviderOrder, parseMetricOptions} from '../meter-layout.js';
+import {isRetiredMetricLabel, normalizeProviderOrder, parseMetricOptions, parsePoolOptions, poolMetricLabels} from '../meter-layout.js';
 import {
     effectiveWorkspaceIds,
     hiddenAccountsAfterToggle,
@@ -268,6 +270,45 @@ function workspaceCard(option, data) {
 export const ACCOUNT_PROVIDER_IDS = ['go'];
 
 /**
+ * Quota pools the backend remembered (`pool-options`, written by the popup)
+ * as `{key, pool}` objects, in stored order.  A provider that is not listed
+ * has no known pools, so it cannot be split into pool cards.
+ */
+export function poolOptionsList(data = state.data) {
+    return parsePoolOptions(data?.settings?.['pool-options'] ?? []);
+}
+
+/** Remembered pool names of `providerId`, in stored order. */
+export function providerPoolNames(providerId, data = state.data) {
+    return poolOptionsList(data)
+        .filter(option => option.key === providerId)
+        .map(option => option.pool);
+}
+
+/**
+ * Providers the user split into pool cards: the saved popup-layout holds at
+ * least one pool card id of the provider (poolSplitKeys answers the same
+ * question the popup asks).
+ */
+export function poolSplitProviders(data = state.data) {
+    return poolSplitKeys(data?.settings?.['popup-layout'] ?? '', poolOptionsList(data));
+}
+
+/**
+ * One card per remembered pool of `providerId`: `id` is poolLayoutId's
+ * `gemini:<pool suffix>`, the id the popup gives the pool's statuses, and
+ * the derived label is the pool name.  Empty while no pools are remembered.
+ */
+export function poolCards(providerId, data = state.data) {
+    return providerPoolNames(providerId, data).map(pool => ({
+        id: poolLayoutId(providerId, pool),
+        providerId,
+        pool,
+        title: pool,
+    }));
+}
+
+/**
  * Saved accounts of `providerId` as `{id, label}`: `id` is the raw
  * `workspace_id` the backend reports for the account (the server's
  * `workspaceId`), `label` its title.  Empty when the provider has no saved
@@ -314,14 +355,21 @@ export function shownAccountCards(providerId, data = state.data) {
 
 /**
  * Every card the Layout page can show: one per provider, except Codex, which
- * has one per remembered workspace (`codex:<suffix>`), and the providers in
- * ACCOUNT_PROVIDER_IDS, which have one per saved account.  With no workspace
- * or account known Codex and OpenCode Go are the single bare provider card.
+ * has one per remembered workspace (`codex:<suffix>`), the providers in
+ * ACCOUNT_PROVIDER_IDS, which have one per saved account, and the providers
+ * the user split into pool cards, which have one per remembered pool
+ * (`<provider>:<pool suffix>`).  With no workspace or account known Codex and
+ * OpenCode Go are the single bare provider card.  A split provider shows only
+ * its pool cards: the merged card is reachable again through the tray's
+ * merge action, never by adding the bare card beside its pools (the popup
+ * renders one or the other, so a bare entry would be a card that never
+ * fills).
  */
 export function layoutCards(data = state.data) {
     if (!data)
         return [];
     const options = workspaceOptions(data);
+    const split = poolSplitProviders(data);
     const seen = new Set();
     const cards = [];
     const add = card => {
@@ -331,14 +379,17 @@ export function layoutCards(data = state.data) {
         }
     };
     for (const provider of data.providers) {
-        const accounts = ACCOUNT_PROVIDER_IDS.includes(provider.id)
+        const accounts = ACCOUNT_PROVIDER_IDS.includes(provider.id) && !split.has(provider.id)
             ? accountCards(provider.id, data)
             : [];
+        const pools = split.has(provider.id) ? poolCards(provider.id, data) : [];
         if (provider.id === 'codex' && options.length) {
             for (const option of options)
                 add(workspaceCard(option, data));
         } else if (accounts.length) {
             accounts.forEach(add);
+        } else if (pools.length) {
+            pools.forEach(add);
         } else {
             add({id: provider.id, providerId: provider.id, title: provider.title ?? provider.id});
         }
@@ -405,6 +456,12 @@ function workspaceIdMap(ids) {
     return ids && typeof ids === 'object' ? ids : {};
 }
 
+// A `poolIds` argument is a `{provider: poolNames}` map; anything else prunes
+// no pool entry.
+function poolIdMap(poolIds) {
+    return poolIds && typeof poolIds === 'object' ? poolIds : {};
+}
+
 /**
  * Ids of the cards the popup shows now: enabled providers, Codex by
  * workspace, OpenCode Go by saved account.
@@ -413,9 +470,12 @@ export function enabledCardIds(data = state.data) {
     if (!data)
         return [];
     const options = workspaceOptions(data);
+    const split = poolSplitProviders(data);
     const ids = [];
     for (const id of enabledProviderIds(data)) {
-        const accounts = ACCOUNT_PROVIDER_IDS.includes(id) ? shownAccountCards(id, data) : [];
+        const accounts = ACCOUNT_PROVIDER_IDS.includes(id) && !split.has(id)
+            ? shownAccountCards(id, data) : [];
+        const pools = split.has(id) ? poolCards(id, data) : [];
         if (id === 'codex' && options.length) {
             for (const option of selectedWorkspaces(data)) {
                 const card = codexLayoutId(option.id);
@@ -424,6 +484,11 @@ export function enabledCardIds(data = state.data) {
             }
         } else if (accounts.length) {
             for (const card of accounts) {
+                if (!ids.includes(card.id))
+                    ids.push(card.id);
+            }
+        } else if (pools.length) {
+            for (const card of pools) {
                 if (!ids.includes(card.id))
                     ids.push(card.id);
             }
@@ -527,6 +592,17 @@ export function metricMap(data = state.data) {
             continue;
         for (const card of accountCards(providerId, data))
             result.set(card.id, result.get(providerId));
+    }
+    // A pool card shows only the gauges of its pool: the backend names a
+    // metric label `<pool> <window>`, so the pool name is the label prefix.
+    // A provider with no remembered gauges keeps the placeholder for its
+    // pool cards too (they have none to show either).
+    for (const option of poolOptionsList(data)) {
+        if (!result.has(option.key))
+            continue;
+        const labels = result.get(option.key);
+        result.set(poolLayoutId(option.key, option.pool),
+            Array.isArray(labels) ? poolMetricLabels(labels, option.pool) : []);
     }
     return result;
 }
@@ -768,7 +844,7 @@ function sanitizeSavedEntry(entry, fallbackColumns) {
  */
 export function mergeDisabledProviders(
     view, previousRaw, knownIds, legacyCardId = null, workspaceIds = null,
-    ambiguousAccountIds = null,
+    ambiguousAccountIds = null, poolIds = null,
 ) {
     if (!view)
         return view;
@@ -806,6 +882,28 @@ export function mergeDisabledProviders(
             ...accountLayoutIds(providerId, knownWorkspaces),
             ...ambiguous,
         ]));
+    }
+    // Quota pool cards (`<provider>:<pool suffix>`, or the @-composed account
+    // and pool form) survive like workspace cards: a pool the popup no longer
+    // reports is pruned once the ok payload that dropped it is remembered, an
+    // empty list means "no pools any more" and prunes every entry of that
+    // provider, and a provider the map does not know prunes nothing.  The
+    // composed ids use each account's plain sanitised suffix, so a
+    // collision-resolved account id (`#2` counter) loses its pool entries;
+    // no provider has accounts and pools at once yet.
+    for (const [providerId, pools] of Object.entries(poolIdMap(poolIds))) {
+        if (!Array.isArray(pools))
+            continue;
+        const set = remembered.get(providerId) ?? new Set();
+        const accounts = Array.isArray(workspaceMap[providerId])
+            ? workspaceMap[providerId].map(id => sanitizeLayoutSuffix(id)) : [];
+        for (const pool of pools) {
+            const suffix = sanitizeLayoutSuffix(pool);
+            set.add(`${providerId}:${suffix}`);
+            for (const account of accounts)
+                set.add(`${providerId}:${account}@${suffix}`);
+        }
+        remembered.set(providerId, set);
     }
     const rememberedFor = id => remembered.get(cardProviderId(id)) ?? null;
     // A card the page still has a reason to keep: a known provider (even a
@@ -892,6 +990,86 @@ export function addProviderEntry(
         entry = {id: providerId, gaugeColumns: columns, order: Array.isArray(available) ? available : []};
     }
     return {...layout, providers: [...layout.providers, entry]};
+}
+
+/**
+ * `layout` with provider `providerId` split into one card per remembered
+ * pool (the tray's split action).  Every current card of the provider (the
+ * merged card, or pool cards of an earlier split) is removed and each pool
+ * card is appended by addProviderEntry, so a saved entry for that pool seeds
+ * its gauge shape and the pool's own gauges (metricMap) seed a fresh one.
+ * Positions are dropped: the packer places the new cards.
+ *
+ * Returns `{layout, cardIds}` with the pool cards in remembered pool order;
+ * `cardIds` is empty (and the layout unchanged) when the provider has no
+ * remembered pools, so a provider the backend has not reported pools for
+ * cannot be split.
+ */
+export function splitProviderIntoPools(layout, providerId, data = state.data) {
+    const pools = providerPoolNames(providerId, data);
+    if (!pools.length || !layout)
+        return {layout, cardIds: []};
+    const stripped = {
+        ...layout,
+        providers: (layout?.providers ?? [])
+            .filter(provider => cardProviderId(provider.id) !== providerId),
+    };
+    const metrics = metricMap(data);
+    const knownIds = data?.providers?.map(provider => provider.id) ?? null;
+    const previousRaw = data?.settings?.['popup-layout'] ?? '';
+    const legacy = legacyCardIds(data);
+    let next = stripped;
+    const cardIds = [];
+    for (const pool of pools) {
+        const id = poolLayoutId(providerId, pool);
+        if (cardIds.includes(id))
+            continue;
+        cardIds.push(id);
+        next = addProviderEntry(next, id, previousRaw, metrics, knownIds, legacy);
+    }
+    return {layout: next, cardIds};
+}
+
+/**
+ * `layout` with every pool card of `providerId` removed and the provider's
+ * merged card added back (the tray's merge action).  addProviderEntry seeds
+ * the merged card from the saved bare entry that mergeDisabledProviders kept
+ * while the provider was split, so its gauge shape returns; with none saved
+ * it gets the defaults.  Returns `{layout, cardId}` with the bare card id.
+ */
+export function mergeProviderPools(layout, providerId, data = state.data) {
+    if (!layout)
+        return {layout, cardId: null};
+    const removed = (layout?.providers ?? [])
+        .filter(provider => cardProviderId(provider.id) === providerId);
+    const stripped = {
+        ...layout,
+        providers: (layout?.providers ?? [])
+            .filter(provider => cardProviderId(provider.id) !== providerId),
+    };
+    const metrics = metricMap(data);
+    const next = addProviderEntry(
+        stripped, providerId, data?.settings?.['popup-layout'] ?? '', metrics,
+        data?.providers?.map(provider => provider.id) ?? null, legacyCardIds(data));
+    const merged = next.providers.find(provider => provider.id === providerId);
+    // A saved bare entry seeds the merged card's shape.  Without one (the
+    // last persist pruned it while the provider was split), rebuild the gauge
+    // order from the pool cards' orders and keep the first pool card's width.
+    const available = metrics.get(providerId);
+    const fresh = removed.length && Array.isArray(available)
+        && JSON.stringify(merged?.order) === JSON.stringify(available);
+    if (fresh && merged) {
+        merged.order = normalizeMetricOrder(
+            removed.flatMap(provider => provider.order ?? []), available);
+        const width = removed.find(provider => Number.isInteger(provider.gaugeColumns))?.gaugeColumns;
+        if (width !== undefined)
+            merged.gaugeColumns = normalizeLayoutColumns(width, normalizeLayoutColumns(layout.columns));
+    }
+    return {
+        layout: {...next, providers: next.providers.map(provider =>
+            provider.id === providerId ? (merged ?? provider) : provider)},
+        cardId: providerId,
+    };
 }
 
 export function hydrate(data) {
@@ -1199,7 +1377,16 @@ function persistedLayout(layout, previousRaw) {
         layout, previousRaw, state.data?.providers.map(provider => provider.id),
         legacyCardIds(), cardWorkspaceIds(), {
             go: ambiguousLegacyAccountLayoutIds('go', state.data?.goAccounts ?? []),
-        });
+        }, poolNamesMap());
+}
+
+// Remembered pool names per provider (`{gemini: ['Gemini', 'C/C']}`), the
+// pruning list of mergeDisabledProviders for pool card entries.
+function poolNamesMap(data = state.data) {
+    const map = {};
+    for (const option of poolOptionsList(data))
+        (map[option.key] ??= []).push(option.pool);
+    return map;
 }
 
 // Settings POST /api/layout applies together with the layout in one

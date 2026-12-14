@@ -91,6 +91,39 @@ export function codexLayoutId(workspaceId) {
 }
 
 /**
+ * Suffix grammar of a scope built from an account id and a quota pool: the
+ * account id alone (`go:<fingerprint>`), the pool name alone
+ * (`gemini:C_C`), or both joined with `@` (`go:<fingerprint>@C_C`), so a
+ * provider that has accounts AND pools can compose the two.  Both parts are
+ * sanitized first and truncated so the join stays inside the 64 character
+ * suffix bound; the pool-matching rule reads the tail after the LAST `@`, so
+ * the one collision a hand-typed workspace id containing `@` cannot create
+ * is a false pool match.
+ */
+export function scopeSuffix(workspaceId, pool) {
+    const poolName = pool ? sanitizeLayoutSuffix(pool) : '';
+    const workspace = workspaceId ? sanitizeLayoutSuffix(workspaceId) : '';
+    if (workspace && poolName) {
+        // Both parts are truncated first, so the join stays inside the 64
+        // character suffix bound whatever the two raw values are.
+        const poolPart = poolName.slice(0, 32);
+        const workspacePart = workspace.slice(0, LAYOUT_ID_SUFFIX_MAX - poolPart.length - 1);
+        return `${workspacePart}@${poolPart}`;
+    }
+    return workspace || poolName;
+}
+
+/**
+ * Layout id of one quota pool card of `key`: `key:<sanitised pool name>`
+ * (for example `gemini:Gemini`, `gemini:C_C`).  The same sanitizer that
+ * builds the workspace card ids builds the pool part, so the settings
+ * server's `_LAYOUT_ID_SUFFIX` accepts the id unchanged.
+ */
+export function poolLayoutId(key, pool) {
+    return `${String(key)}:${sanitizeLayoutSuffix(pool)}`;
+}
+
+/**
  * Layout ids of the account cards of provider `key`, one per raw workspace id
  * in `workspaceIds`, with the same collision rules as assignLayoutIds (the
  * popup gives these cards ids from their statuses the same way).
@@ -367,34 +400,38 @@ function hasWorkspaceId(status) {
  * `#n` counter (still within 64 characters, truncating the workspace part),
  * assigned in raw-id order so fetch order never matters.
  *
- * A status WITHOUT a workspace id has no stable identity: the first keeps the
- * bare provider key (the id of its saved entry), later ones become
+ * A status WITHOUT a workspace id or pool has no stable identity: the first
+ * keeps the bare provider key (the id of its saved entry), later ones become
  * `key:#<index>`.  These never take a workspace's id.
+ *
+ * A status that carries a quota `pool` (the backend's per-metric pool name,
+ * split into per-pool cards) gets `key:<sanitised pool name>`; with both a
+ * workspace id and a pool the suffix is the `@`-composed form of
+ * scopeSuffix.  Pool ids claim their plain suffixes in the same first pass
+ * as workspace ids, so a pool named like another card's suffix is never
+ * displaced by a counter.
  */
 export function assignLayoutIds(statuses) {
     const list = statuses ?? [];
     const ids = new Array(list.length);
     const used = new Set();
-    const withWorkspace = [];
+    const withScope = [];
     list.forEach((status, index) => {
-        if (hasWorkspaceId(status)) {
-            withWorkspace.push({
-                index,
-                key: String(status?.key ?? ''),
-                raw: String(status.workspace_id),
-                suffix: sanitizeLayoutSuffix(status.workspace_id),
-            });
-        }
+        const workspace = hasWorkspaceId(status) ? String(status.workspace_id) : '';
+        const pool = typeof status?.pool === 'string' ? status.pool : '';
+        const suffix = scopeSuffix(workspace, pool);
+        if (suffix)
+            withScope.push({index, key: String(status?.key ?? ''), raw: workspace || pool, suffix});
     });
     // Code-unit order, so it is locale independent.
     const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-    withWorkspace.sort((a, b) =>
+    withScope.sort((a, b) =>
         compare(a.key, b.key) || compare(a.raw, b.raw) || a.index - b.index);
 
     // First pass: every distinct plain id is claimed before any counter id is
     // generated, so a literal workspace id such as 'a#2' is never displaced.
     const pending = [];
-    for (const item of withWorkspace) {
+    for (const item of withScope) {
         const id = `${item.key}:${item.suffix}`;
         if (used.has(id)) {
             pending.push(item);
@@ -636,6 +673,145 @@ export function expandFailedWorkspaceStatuses(statuses, key, remembered = [], se
         result.push(status);
     }
     return result;
+}
+
+/**
+ * Split the statuses of pool-split providers into one status per quota pool.
+ *
+ * A provider key in `splitKeys` (the set poolSplitKeys computes from the
+ * saved layout and the remembered pools) whose status is ok has its metrics
+ * grouped by the backend's per-metric `pool` name, in first-appearance
+ * order; each group becomes one status with `pool` set to that name, so
+ * `assignLayoutIds` gives it the pool card id and the header shows the pool
+ * name.  A payload that carries no pool identities (an older backend, or a
+ * provider without pools) yields one unnamed group and the status passes
+ * through unchanged, so an upgrade can never blank a card.
+ *
+ * A failed status of a split provider becomes one placeholder per remembered
+ * pool of that key (`poolOptions`: `{key, pool}` objects), copying the failed
+ * status so its error stays reachable, so every pool card keeps its saved id,
+ * position and shape while the provider is down.  With no remembered pools
+ * the failed status passes through unchanged.  A successful fetch reports
+ * every live pool, so there is no placeholder for a remembered pool its ok
+ * status does not cover; the card disappears and a later layout save prunes
+ * its entry (mergeDisabledProviders).
+ *
+ * Pure: returns a new array and never mutates its input.
+ */
+export function expandPoolStatuses(statuses, splitKeys = [], poolOptions = []) {
+    const list = statuses ?? [];
+    const split = splitKeys instanceof Set ? splitKeys : new Set((splitKeys ?? []).map(String));
+    if (!split.size)
+        return list;
+    const poolsByKey = new Map();
+    for (const option of poolOptions ?? []) {
+        if (!option || typeof option.key !== 'string' || typeof option.pool !== 'string'
+            || !option.key || !option.pool || !split.has(option.key))
+            continue;
+        let pools = poolsByKey.get(option.key);
+        if (!pools) {
+            pools = [];
+            poolsByKey.set(option.key, pools);
+        }
+        if (!pools.includes(option.pool))
+            pools.push(option.pool);
+    }
+    const result = [];
+    for (const status of list) {
+        const key = String(status?.key ?? '');
+        if (!split.has(key)) {
+            result.push(status);
+            continue;
+        }
+        if (status?.state !== 'ok') {
+            const pools = poolsByKey.get(key) ?? [];
+            if (!pools.length) {
+                result.push(status);
+                continue;
+            }
+            for (const pool of pools)
+                result.push({...status, pool, metrics: [], placeholder: true});
+            continue;
+        }
+        const groups = new Map();
+        const order = [];
+        for (const metric of status.metrics ?? []) {
+            const pool = typeof metric?.pool === 'string' ? metric.pool : '';
+            let group = groups.get(pool);
+            if (!group) {
+                group = [];
+                groups.set(pool, group);
+                order.push(pool);
+            }
+            group.push(metric);
+        }
+        // No pool identities at all: the status cannot be split.
+        if (!order.length || (order.length === 1 && !order[0])) {
+            result.push(status);
+            continue;
+        }
+        for (const pool of order) {
+            const metrics = groups.get(pool);
+            result.push({
+                ...status,
+                ...(pool ? {pool} : {}),
+                metrics,
+            });
+        }
+    }
+    return result;
+}
+
+/**
+ * Provider keys that are pool-split in the saved layout.
+ *
+ * `layoutRaw` is the saved `popup-layout` JSON.  A provider `key` is split
+ * when the layout holds at least one entry whose id is `key:<pool suffix>`
+ * for a pool the provider remembers, or the `@`-composed form with that pool
+ * suffix as its tail (scopeSuffix's account+pool ids).  The pool suffixes
+ * come from `poolOptions` (`{key, pool}` objects, the parsed `pool-options`
+ * key), so an entry for an id the backend no longer reports never splits a
+ * provider on its own.  The editor answers the same question from the same
+ * two settings, so the popup and the layout page always agree.
+ */
+export function poolSplitKeys(layoutRaw, poolOptions = []) {
+    const parsed = parseLayoutObject(layoutRaw);
+    const entries = Array.isArray(parsed?.providers) ? parsed.providers : [];
+    if (!entries.length)
+        return new Set();
+    const suffixes = new Map();
+    for (const option of poolOptions ?? []) {
+        if (!option || typeof option.key !== 'string' || typeof option.pool !== 'string'
+            || !option.key || !option.pool)
+            continue;
+        let set = suffixes.get(option.key);
+        if (!set) {
+            set = new Set();
+            suffixes.set(option.key, set);
+        }
+        set.add(sanitizeLayoutSuffix(option.pool));
+    }
+    const split = new Set();
+    for (const entry of entries) {
+        const id = typeof entry?.id === 'string' ? entry.id : '';
+        const separator = id.indexOf(':');
+        if (separator <= 0)
+            continue;
+        const key = id.slice(0, separator);
+        const set = suffixes.get(key);
+        if (!set)
+            continue;
+        const suffix = id.slice(separator + 1);
+        if (set.has(suffix)) {
+            split.add(key);
+            continue;
+        }
+        // The @-composed account and pool form matches on the pool tail.
+        const at = suffix.lastIndexOf('@');
+        if (at > 0 && set.has(suffix.slice(at + 1)))
+            split.add(key);
+    }
+    return split;
 }
 
 export function normalizeLayoutColumns(value, fallback = DEFAULT_LAYOUT_COLUMNS) {

@@ -645,6 +645,105 @@ export function mergeMetricOptions(current, statuses, knownKeys = null) {
     return result;
 }
 
+/**
+ * Quota pool identities the backend reported, as the editor sees them.
+ *
+ * A pool card derives its metric list from the provider's remembered gauge
+ * labels (see poolMetricLabels), so a separate `metric-options`-style key is
+ * not needed here; the pool NAMES are, because `hidden-metrics` empty and
+ * gauge data missing must not make a split provider lose its pools.
+ */
+
+/** The remembered `pool-options` as `{key, pool}` objects, in stored order.
+ * Entries that are not JSON objects with non-empty key and pool strings are
+ * skipped. */
+export function parsePoolOptions(entries) {
+    const result = [];
+    for (const entry of entries ?? []) {
+        let option = null;
+        try {
+            option = JSON.parse(entry);
+        } catch (_error) {
+            continue;
+        }
+        if (!option || typeof option !== 'object')
+            continue;
+        if (typeof option.key !== 'string' || !option.key
+            || typeof option.pool !== 'string' || !option.pool)
+            continue;
+        result.push({key: option.key, pool: option.pool});
+    }
+    return result;
+}
+
+/**
+ * Merge freshly reported quota pools into the remembered `pool-options`
+ * strv (the stored JSON-string shape, returned in the same shape).
+ *
+ * Providers with an ok status this cycle are replaced by the pools their
+ * metrics report, in first-appearance order; a provider whose fetch failed
+ * or that is absent keeps what was remembered (absence is not evidence a
+ * pool is gone).  An ok provider that reports no pools at all is pruned: the
+ * backend owns the pool list, so an empty answer is a real answer.
+ * Duplicates collapse to the first occurrence.  An empty status set leaves
+ * `previous` unchanged.
+ */
+export function mergePoolOptions(previous, statuses) {
+    const list = statuses ?? [];
+    if (!list.length)
+        return [...(previous ?? [])];
+    // Per provider: the fresh pool list of an ok status, or null when the
+    // fetch failed (keep what is remembered), or undefined when absent (keep
+    // what is remembered too).
+    const answered = new Map();
+    for (const status of list) {
+        const key = String(status?.key ?? '');
+        if (!key || answered.has(key))
+            continue;
+        answered.set(key, status.state === 'ok'
+            ? (status.metrics ?? [])
+                .map(metric => (typeof metric?.pool === 'string' ? metric.pool : ''))
+                .filter(Boolean)
+            : null);
+    }
+    const fresh = [];
+    const freshSeen = new Set();
+    for (const [key, pools] of answered) {
+        if (!pools)
+            continue;
+        for (const pool of pools) {
+            const id = `${key}\n${pool}`;
+            if (freshSeen.has(id))
+                continue;
+            freshSeen.add(id);
+            fresh.push(JSON.stringify({key, pool}));
+        }
+    }
+    // A failed or absent provider keeps its remembered entries; an ok one
+    // without pools gets none.
+    const kept = parsePoolOptions(previous)
+        .filter(option => !answered.has(option.key) || answered.get(option.key) === null)
+        .filter(option => !freshSeen.has(`${option.key}\n${option.pool}`))
+        .map(option => JSON.stringify({key: option.key, pool: option.pool}));
+    return [...fresh, ...kept];
+}
+
+/**
+ * Gauge labels that belong to quota pool `pool`: the backend builds a metric
+ * label as `<pool name> <window>` (providers/antigravity.py), so the pool
+ * name is the label's leading token.  A label equal to the pool name (a pool
+ * without a window) belongs to it too.
+ */
+export function poolMetricLabels(labels, pool) {
+    const name = String(pool ?? '');
+    if (!name)
+        return [];
+    const prefix = `${name} `;
+    return (labels ?? []).filter(label =>
+        (typeof label === 'string' || typeof label === 'number')
+        && (String(label) === name || String(label).startsWith(prefix)));
+}
+
 export const MAX_REMEMBERED_WORKSPACES = 50;
 
 function workspaceEntryId(entry) {
