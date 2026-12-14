@@ -411,7 +411,9 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     }
 
     _addProviderHeader(container, provider, status, options) {
-        const {title, user} = providerHeaderLabels(status, options);
+        // A saved custom label overrides the plan/name derived from the
+        // status; hide-title still hides both.
+        const {title, user} = providerHeaderLabels(status, {...options, customTitle: provider.title});
         const {x, y, width, height} = provider.header;
         const titleRow = new St.BoxLayout({
             x, y, height,

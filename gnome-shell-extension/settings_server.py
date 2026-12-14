@@ -94,8 +94,9 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # state()'s settings, the topbarMetricOptions list the Appearance page uses, the
 # shared /reset-display.js preview asset, the goAccounts state plus
 # /api/go-accounts endpoint, and the goAccounts workspaceId plus the
-# hidden-accounts setting, and the geminiLabels state plus /api/gemini-labels.
-SERVER_VERSION = 9
+# hidden-accounts setting, the geminiLabels state plus /api/gemini-labels,
+# and the per-card custom title in popup-layout.
+SERVER_VERSION = 10
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -113,6 +114,10 @@ MAX_LAYOUT_PROVIDERS = 100
 # MAX_GRID_ROWS there.  Columns are capped at 5 by validate_layout.
 MAX_LAYOUT_ROW = 1000
 MAX_LAYOUT_COL = 100
+# Longest custom card label.  Keep equal to MAX_CARD_TITLE_LENGTH in
+# layout-model.js, which normalizes the same value in the settings page and
+# the popup before it ever reaches this check.
+MAX_CARD_TITLE_LENGTH = 120
 # GSettings keys the extension writes or migrates itself (detected gauges,
 # detected workspaces, the selected workspace ids, layout JSON).  dconf is
 # their only home: they are never pushed from config.toml (that would
@@ -788,6 +793,22 @@ def validate_layout(layout: object, provider_ids: set[str]) -> str:
         if not isinstance(order, list) or not all(isinstance(label, str) for label in order):
             raise ValueError(f"invalid gauge order for {identifier}")
         item["order"] = order
+        title = entry.get("title")
+        if title is not None:
+            if not isinstance(title, str):
+                raise ValueError(f"invalid title for {identifier}")
+            # One line of text: line breaks and tabs collapse to spaces, and an
+            # empty value stores no override so the card keeps its derived label.
+            title = re.sub(r"[\x00-\x1f\x7f]+", " ", title)
+            title = " ".join(title.split())
+            if any(0xD800 <= ord(character) <= 0xDFFF for character in title):
+                raise ValueError(f"invalid title for {identifier}")
+            if len(title) > MAX_CARD_TITLE_LENGTH:
+                raise ValueError(
+                    f"title for {identifier} is longer than {MAX_CARD_TITLE_LENGTH} characters"
+                )
+            if title:
+                item["title"] = title
         for axis, limit in (("col", MAX_LAYOUT_COL), ("row", MAX_LAYOUT_ROW)):
             if axis in entry:
                 value = entry[axis]

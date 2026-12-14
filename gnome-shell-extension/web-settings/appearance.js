@@ -226,7 +226,8 @@ function liveSampleCard() {
             if (!provider.placeholder && (providerId === 'claude' || providerId === 'codex'))
                 plan = `${plan} (Acme)`;
             const {title, user} = providerHeaderLabels(
-                {key: providerId, plan, user: 'you@example.com'}, headerOptions);
+                {key: providerId, plan, user: 'you@example.com'},
+                {...headerOptions, customTitle: provider.title});
             const singleColumnTitle = provider.w === 1 && Boolean(title);
             const planLabel = title
                 ? h('span', {class: 'sample-plan', text: title, title}) : null;

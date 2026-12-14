@@ -1657,6 +1657,34 @@ select { min-width: 160px; cursor: pointer; }
   .range-value-wrap input.range-value { min-height: 40px; }
 }
 
+/* Card labels: one text field per card, empty means the derived label. */
+.card-title-rows { display: grid; gap: 6px; }
+.card-title-row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+}
+.card-title-row img {
+  width: 24px;
+  height: 24px;
+  padding: 4px;
+  border-radius: 7px;
+  background: var(--tile);
+}
+.card-title-derived {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.card-title-row input.card-title-input { grid-column: 1 / -1; width: 100%; min-height: 36px; }
+
 /* Unscaled card controls (narrow screens) */
 .card-rows { display: grid; gap: 4px; }
 .card-row {

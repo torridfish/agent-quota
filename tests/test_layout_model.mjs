@@ -13,12 +13,14 @@ function loadModule(name) {
 const layoutModule = loadModule('layout-model.js');
 const {
     DEFAULT_LAYOUT_COLUMNS,
+    MAX_CARD_TITLE_LENGTH,
     defaultLayout,
     insertGauge,
     layoutGrid,
     layoutReadingOrder,
     layoutToJson,
     moveGauge,
+    normalizeCardTitle,
     normalizeLayoutColumns,
     normalizeMetricOrder,
     packLayout,
@@ -29,6 +31,7 @@ const {
     providerGridSpan,
     removeProvider,
     setProviderGaugeColumns,
+    setProviderTitle,
 } = await loadModule('layout-model.js');
 
 const metrics = new Map([
@@ -155,6 +158,49 @@ test('a colliding explicit position is re-packed instead of overlapping', () => 
         {col: byId.get('a').col, row: byId.get('a').row},
         {col: byId.get('b').col, row: byId.get('b').row},
     );
+});
+
+test('a saved custom card title survives parsing and clearing it restores the derived title', () => {
+    const saved = JSON.stringify({version: 1, columns: 3, providers: [{
+        id: 'claude', gaugeColumns: 2, order: ['5h', '7d'], title: '  Work  Claude  ',
+    }]});
+    const parsed = parseLayout(saved, ['claude'], metrics, {columns: 3});
+    assert.equal(parsed.providers[0].title, 'Work Claude');
+
+    const cleared = setProviderTitle(parsed, 'claude', '   ');
+    assert.ok(!('title' in cleared.providers[0]));
+    // Clearing is a round trip: a reload shows the derived label again.
+    const reloaded = parseLayout(layoutToJson(cleared), ['claude'], metrics, {columns: 3});
+    assert.ok(!('title' in reloaded.providers[0]));
+    assert.equal(reloaded.providers[0].gaugeColumns, 2);
+});
+
+test('custom card titles are single-line text with a shared length bound', () => {
+    assert.equal(normalizeCardTitle('  a\tb\nc  '), 'a b c');
+    assert.equal(normalizeCardTitle(12), '');
+    assert.equal(normalizeCardTitle('x'.repeat(MAX_CARD_TITLE_LENGTH + 20)).length,
+        MAX_CARD_TITLE_LENGTH);
+    // Truncation counts characters, never half of a surrogate pair.
+    const emoji = '\u{1f600}'.repeat(MAX_CARD_TITLE_LENGTH);
+    assert.equal(normalizeCardTitle(emoji), emoji);
+    const shortened = normalizeCardTitle(emoji + '\u{1f600}');
+    assert.equal(Array.from(shortened).length, MAX_CARD_TITLE_LENGTH);
+    assert.ok(!/\p{Surrogate}/u.test(shortened));
+    // Slicing and dropping never leaves a trailing or doubled space behind.
+    assert.equal(normalizeCardTitle('a'.repeat(119) + ' bc'), 'a'.repeat(119));
+    assert.equal(normalizeCardTitle('a \ud800 b'), 'a b');
+});
+
+test('the popup header uses a custom title and falls back when it is cleared', async () => {
+    const {providerHeaderLabels} = await import('../gnome-shell-extension/provider-header.js');
+    const status = {key: 'claude', plan: 'Pro', user: 'me@example.com'};
+    assert.deepEqual(providerHeaderLabels(status, {customTitle: 'Work'}),
+        {title: 'Work', user: 'me@example.com'});
+    assert.deepEqual(providerHeaderLabels(status, {customTitle: ''}),
+        {title: 'Pro', user: 'me@example.com'});
+    // Hide-title still hides a custom label.
+    assert.deepEqual(providerHeaderLabels(status, {customTitle: 'Work', showCardTitle: false}),
+        {title: '', user: ''});
 });
 
 test('parseLayout tolerates invalid JSON and appends missing providers', () => {

@@ -274,7 +274,7 @@ test('floating tooltips wrap long text instead of ellipsizing it', () => {
 });
 
 test('the popup applies the overflow rule to titled one-column headers', () => {
-    assert.match(extensionSource, /providerHeaderLabels\(status, options\)/);
+    assert.match(extensionSource, /providerHeaderLabels\(status, \{\.\.\.options, customTitle: provider\.title\}\)/);
     assert.match(extensionSource, /_addProviderHeader\(container, provider, status, options\)/);
     assert.match(extensionSource, /provider\.w === 1 && Boolean\(title\)/);
     assert.match(extensionSource, /hideTitle = providerTitleOverflows\(provider\.w, naturalWidth, width\)/);
