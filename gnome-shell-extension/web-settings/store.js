@@ -369,22 +369,53 @@ export function poolCards(providerId, data = state.data) {
  * whose every pool is hidden is not split: it renders its merged card.
  */
 export function poolSplitProviders(data = state.data) {
-    const visible = new Map();
-    for (const option of poolOptionsList(data)) {
-        const hidden = new Set(hiddenPools(data)
-            .filter(entry => entry.key === option.key)
-            .map(entry => entry.pool));
-        if (hidden.has(option.pool))
-            continue;
-        if (!visible.has(option.key))
-            visible.set(option.key, []);
-        visible.get(option.key).push(option.pool);
-    }
-    return poolSplitKeys(
+    const options = poolOptionsList(data);
+    // Identity comes from EVERY remembered pool, hidden or not, so hiding one
+    // pool never renumbers another (the popup asks the same question the same
+    // way).  Visibility only decides which providers still render cards.
+    const split = poolSplitKeys(
         data?.settings?.['popup-layout'] ?? '',
-        [...visible].flatMap(([key, pools]) => pools.map(pool => ({key, pool}))),
+        options,
         poolAccountSuffixes(data),
     );
+    const hidden = new Set(hiddenPools(data).map(entry => `${entry.key}\n${entry.pool}`));
+    for (const key of [...split]) {
+        const visible = options.some(option =>
+            option.key === key && !hidden.has(`${key}\n${option.pool}`));
+        if (!visible)
+            split.delete(key);
+    }
+    return split;
+}
+
+/**
+ * Whether the account behind a pool card is shown (`hidden-accounts`).  A
+ * pool card without an account is always shown.  The popup filters the
+ * account statuses before pool expansion, so the editor uses this rule to
+ * build the same card list.
+ */
+export function poolCardAccountShown(card, data = state.data) {
+    if (!card?.workspaceId || !ACCOUNT_PROVIDER_IDS.includes(card.providerId))
+        return true;
+    const shown = shownAccountIds(
+        card.providerId,
+        accountOptions(card.providerId, data).map(option => option.id),
+        data?.settings?.['hidden-accounts'] ?? []);
+    return shown.includes(card.workspaceId);
+}
+
+/**
+ * Pool cards of `providerId` that the popup shows: identities from every
+ * remembered pool and configured account, filtered by the same visibility
+ * rules the popup applies afterwards (hidden pools and hidden accounts).  An
+ * empty list means the provider is not split or shows its merged card.
+ */
+export function shownPoolCards(providerId, data = state.data) {
+    if (!poolSplitProviders(data).has(providerId))
+        return [];
+    const pools = new Set(visiblePoolNames(providerId, data));
+    return poolCards(providerId, data).filter(card =>
+        pools.has(card.pool) && poolCardAccountShown(card, data));
 }
 
 /** `{providerId: [resolved account suffixes]}` for the account providers. */
@@ -474,10 +505,7 @@ export function layoutCards(data = state.data) {
         const accounts = ACCOUNT_PROVIDER_IDS.includes(provider.id) && !split.has(provider.id)
             ? accountCards(provider.id, data)
             : [];
-        const visible = new Set(visiblePoolNames(provider.id, data));
-        const pools = split.has(provider.id)
-            ? poolCards(provider.id, data).filter(card => visible.has(card.pool))
-            : [];
+        const pools = shownPoolCards(provider.id, data);
         if (provider.id === 'codex' && options.length) {
             for (const option of options)
                 add(workspaceCard(option, data));
@@ -571,10 +599,7 @@ export function enabledCardIds(data = state.data) {
     for (const id of enabledProviderIds(data)) {
         const accounts = ACCOUNT_PROVIDER_IDS.includes(id) && !split.has(id)
             ? shownAccountCards(id, data) : [];
-        const visible = new Set(visiblePoolNames(id, data));
-        const pools = split.has(id)
-            ? poolCards(id, data).filter(card => visible.has(card.pool))
-            : [];
+        const pools = shownPoolCards(id, data);
         if (id === 'codex' && options.length) {
             for (const option of selectedWorkspaces(data)) {
                 const card = codexLayoutId(option.id);
@@ -1008,9 +1033,14 @@ export function mergeDisabledProviders(
         if (!Array.isArray(ids))
             continue;
         const set = remembered.get(providerId) ?? new Set();
-        // A merged provider (its bare card is in the view) keeps no pool
-        // entries: the empty set prunes them.
-        if (!present.has(providerId)) {
+        // A merged provider keeps no pool entries: the empty set prunes them.
+        // That is a bare provider card (`gemini`), or, for a provider with
+        // accounts, any of its non-pool cards (`go:<account>`), which is what
+        // its merged layout holds.
+        const poolIds = new Set(ids.map(String));
+        const merged = present.has(providerId)
+            || [...present].some(id => cardProviderId(id) === providerId && !poolIds.has(id));
+        if (!merged) {
             for (const id of ids)
                 set.add(String(id));
         }
@@ -1117,7 +1147,11 @@ export function addProviderEntry(
  * cannot be split.
  */
 export function splitProviderIntoPools(layout, providerId, data = state.data) {
-    const cards = poolCards(providerId, data);
+    // Splitting shows every remembered pool again, but hidden ACCOUNTS stay
+    // hidden: their pool cards would never render in the popup, so they must
+    // not appear in the editor either (same rule as shownPoolCards).
+    const cards = poolCards(providerId, data)
+        .filter(card => poolCardAccountShown(card, data));
     if (!cards.length || !layout)
         return {layout, cardIds: []};
     const stripped = {

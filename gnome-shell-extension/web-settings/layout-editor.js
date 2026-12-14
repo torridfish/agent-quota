@@ -31,6 +31,7 @@ import {
     legacyCardIds,
     mergeProviderPools,
     metricMap,
+    poolCardAccountShown,
     poolCards,
     planLayoutImport,
     poolSplitProviders,
@@ -543,7 +544,8 @@ export function renderLayout(container) {
             commit(layout, {'hidden-pools': hidden});
             return;
         }
-        const available = poolCards(key, data).filter(card => card.pool === pool);
+        const available = poolCards(key, data)
+            .filter(card => card.pool === pool && poolCardAccountShown(card, data));
         let next = layout;
         for (const card of available) {
             if (next.providers.some(provider => provider.id === card.id))

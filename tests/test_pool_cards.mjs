@@ -36,10 +36,12 @@ const {
     mergePoolOptions,
     parsePoolOptions,
     poolMetricLabels,
+    topbarIconState,
 } = meters;
 
 const selection = await loadModule('workspace-selection.js');
 const {
+    filterHiddenPoolMetrics,
     hiddenPoolEntry,
     hiddenPoolTokens,
     hiddenPoolsWith,
@@ -161,8 +163,8 @@ test('an account provider composes account and pool ids once, in both consumers'
         {key: 'go', name: 'OpenCode', workspace_id: account, state: 'ok',
             metrics: pools.map(pool => ({label: `${pool} 5h`, pool}))},
     ];
-    const popup = popupIds(statuses, options, accountSuffixByStatusKey);
-    const editor = [...poolCardIds('go', pools, accountSuffixes).values()];
+    const popup = popupIds(statuses, options, accountSuffixByStatusKey).sort();
+    const editor = [...poolCardIds('go', pools, accountSuffixes).values()].sort();
     assert.deepEqual(popup, editor);
     // Two distinct cards, never the account id twice (the pre-fix bug).
     assert.equal(new Set(popup).size, pools.length);
@@ -360,9 +362,10 @@ const {
     poolCards,
     poolSplitProviders,
     providerPoolNames,
-    state,
     saveChange,
+    shownPoolCards,
     splitProviderIntoPools,
+    state,
     visiblePoolNames,
 } = store;
 
@@ -699,4 +702,186 @@ test('a split Go provider composes one card per account and pool in the editor',
     ]));
     assert.deepEqual(popup.sort(), cards.map(card => card.id).sort());
     assert.equal(new Set(popup).size, 4);
+});
+
+// ---- Review round 2: the cases that combine visibility, collisions and
+// accounts.  Each test is named after the finding it pins. ----
+
+test('hiding a colliding pool keeps the remaining pool id across save and reload (finding 1)', async () => {
+    const pools = ['C/C', 'C_C'];
+    const options = pools.map(pool => ({key: 'gemini', pool}));
+    // The complete mapping gives C/C the plain suffix and C_C the counter.
+    assert.deepEqual([...poolCardIds('gemini', pools)], [
+        [poolCardKey('', 'C/C'), 'gemini:C_C'],
+        [poolCardKey('', 'C_C'), 'gemini:C_C#2'],
+    ]);
+    const data = baseData({
+        'pool-options': options.map(option => JSON.stringify(option)),
+        'metric-options': ['gemini:C/C 5h', 'gemini:C_C 5h'],
+        'hidden-pools': [hiddenPoolEntry('gemini', 'C/C')],
+        // The remove action drops the hidden card's entry: only C_C's card
+        // (under its collision-resolved id) is left in the saved layout.
+        'popup-layout': JSON.stringify({columns: 3, providers: [
+            {id: 'claude', order: ['5h']},
+            {id: 'gemini:C_C#2', order: ['C_C 5h']},
+        ]}),
+    });
+    hydrate(data);
+    // The visible pool keeps its collision-resolved id, not the freed one.
+    assert.deepEqual(shownPoolCards('gemini', data).map(card => card.id), ['gemini:C_C#2']);
+    assert.deepEqual(enabledCardIds(), ['claude', 'gemini:C_C#2']);
+    // The popup applies the same complete mapping, so hiding C/C leaves the
+    // C_C card under its saved id.
+    const status = {
+        key: 'gemini', state: 'ok',
+        metrics: [{label: 'C_C 5h', pool: 'C_C'}],
+    };
+    const expanded = expandPoolStatuses([status], new Set(['gemini']), [{key: 'gemini', pool: 'C_C'}]);
+    assert.deepEqual(
+        withPoolLayoutIds(expanded, assignLayoutIds(expanded), options),
+        ['gemini:C_C#2'],
+    );
+    // Save through the editor path and reload: the split survives and the
+    // remaining card keeps its entry.
+    const log = installServer();
+    await saveChange({layout: state.layout});
+    const saved = log.finished.filter(entry => entry.path === '/api/layout').at(-1).payload;
+    assert.ok(saved.layout.providers.some(provider => provider.id === 'gemini:C_C#2'));
+    hydrate({...data, settings: {...data.settings,
+        'popup-layout': JSON.stringify(saved.layout)}});
+    assert.deepEqual(enabledCardIds(), ['claude', 'gemini:C_C#2']);
+    assert.deepEqual([...poolSplitProviders()], ['gemini']);
+});
+
+test('hidden pool metrics never return when the visible pool has no gauges (finding 2)', () => {
+    const visible = [{key: 'gemini', pool: 'Gemini'}];
+    // Every Gemini gauge is hidden (filtered out before expansion); only the
+    // hidden C/C metric is left in the status.
+    const status = {key: 'gemini', state: 'ok', metrics: [{label: 'C/C 5h', pool: 'C/C'}]};
+    const expanded = expandPoolStatuses([status], new Set(['gemini']), visible);
+    assert.deepEqual(expanded.map(entry => entry.pool), ['Gemini']);
+    assert.deepEqual(expanded[0].metrics, []);
+    // A payload with no pool identities at all still passes through, so an
+    // older backend keeps its merged card.
+    const legacy = {key: 'gemini', state: 'ok', metrics: [{label: '5h', pct: 50}]};
+    assert.deepEqual(expandPoolStatuses([legacy], new Set(['gemini']), visible), [legacy]);
+});
+
+test('hidden pools do not drive the unpinned top-bar icon (finding 3)', () => {
+    const statuses = [{
+        key: 'gemini', state: 'ok',
+        metrics: [
+            {label: 'Gemini 5h', pool: 'Gemini', pct: 95, remaining: 95, state: 'ok'},
+            {label: 'C/C 5h', pool: 'C/C', pct: 0, remaining: 0, state: 'critical'},
+        ],
+    }];
+    const hidden = [hiddenPoolEntry('gemini', 'C/C')];
+    assert.equal(topbarIconState(statuses), 'critical');
+    const filtered = filterHiddenPoolMetrics(statuses, hidden);
+    assert.deepEqual(filtered[0].metrics.map(metric => metric.label), ['Gemini 5h']);
+    assert.equal(topbarIconState(filtered), 'ok');
+    // A metric without a pool belongs to the merged card and is kept.
+    const merged = [{key: 'gemini', state: 'ok', metrics: [{label: '5h', pct: 10}]}];
+    assert.deepEqual(filterHiddenPoolMetrics(merged, hidden), merged);
+});
+
+test('composed account and pool ids stay unique after truncation (finding 4)', () => {
+    const account = '123456abcdef';
+    const shared = 'x'.repeat(32);
+    const pools = [`${shared}A`, `${shared}B`];
+    const ids = [...poolCardIds('go', pools, [account]).values()];
+    assert.equal(ids.length, 2);
+    assert.equal(new Set(ids).size, 2);
+    assert.ok(ids.every(id => id.length <= 'go:'.length + 64), ids.join());
+    // A common prefix longer than the composed pool budget resolves with a
+    // counter instead of collapsing onto one id.
+    const long = ['y'.repeat(60) + 'A', 'y'.repeat(60) + 'B'];
+    const longIds = [...poolCardIds('go', long, [account]).values()];
+    assert.equal(new Set(longIds).size, 2);
+    // Literal counter suffixes in the composed namespace stay distinct too.
+    const counters = ['C/C', 'C_C', 'C_C#2'];
+    const counterIds = [...poolCardIds('go', counters, [account]).values()];
+    assert.equal(new Set(counterIds).size, 3);
+    assert.ok(counterIds.every(id => id.length <= 'go:'.length + 64));
+    // The popup composes the same ids as the editor for these names.
+    const options = counters.map(pool => ({key: 'go', pool}));
+    const suffixes = accountLayoutIds('go', [account]).map(id => id.slice('go:'.length));
+    const popup = popupIds(
+        [{key: 'go', workspace_id: account, state: 'ok',
+            metrics: counters.map(pool => ({label: `${pool} 5h`, pool}))}],
+        options,
+        new Map([['go\n' + account, suffixes[0]]]),
+    ).sort();
+    assert.deepEqual(popup, counterIds.sort());
+});
+
+function goData(extra = {}) {
+    const data = baseData({
+        'provider-order': ['claude', 'go'],
+        'pool-options': [
+            JSON.stringify({key: 'go', pool: 'Gemini'}),
+            JSON.stringify({key: 'go', pool: 'C/C'}),
+        ],
+        'metric-options': ['go:Gemini 5h', 'go:C/C 5h'],
+        ...extra,
+    });
+    data.providers = [{id: 'claude'}, {id: 'go', title: 'OpenCode'}];
+    data.goAccounts = [
+        {title: 'Work', workspaceId: 'abc123def456'},
+        {title: 'Home', workspaceId: '123456abcdef'},
+    ];
+    data.settings.providers = ['claude', 'go'];
+    return data;
+}
+
+function goSplitLayout(accountIds) {
+    const suffixes = accountLayoutIds('go', accountIds).map(id => id.slice('go:'.length));
+    const ids = poolCardIds('go', ['Gemini', 'C/C'], suffixes);
+    return JSON.stringify({
+        columns: 3,
+        providers: [
+            {id: 'claude', order: ['5h']},
+            ...[...ids.values()].map(id => ({id, order: []})),
+        ],
+    });
+}
+
+test('an account-scoped split merges and persists through reload (finding 5)', async () => {
+    const accountIds = ['abc123def456'];
+    const data = goData({
+        'popup-layout': goSplitLayout(accountIds),
+        providers: ['claude', 'go'],
+    });
+    data.goAccounts = data.goAccounts.filter(account => account.workspaceId === accountIds[0]);
+    hydrate(data);
+    assert.equal(enabledCardIds().length, 3);
+    // Save the split, then merge and save through the same path.
+    const log = installServer();
+    await saveChange({layout: state.layout});
+    const merged = mergeProviderPools(state.layout, 'go', data).layout;
+    await saveChange({layout: merged});
+    const saved = log.finished.filter(entry => entry.path === '/api/layout').at(-1).payload;
+    assert.ok(!saved.layout.providers.some(provider => provider.id.includes('@')),
+        'the merged layout must not retain account-scoped pool entries');
+    hydrate({...data, settings: {...data.settings,
+        'popup-layout': JSON.stringify(saved.layout)}});
+    assert.deepEqual([...poolSplitProviders()], []);
+    assert.deepEqual(enabledCardIds().sort(), ['claude', 'go:abc123def456'].sort());
+});
+
+test('splitting an account provider keeps hidden accounts hidden (finding 6)', () => {
+    const data = goData({'hidden-accounts': ['go:123456abcdef']});
+    hydrate(data);
+    // Before the split the editor shows one account card.
+    assert.deepEqual(enabledCardIds(), ['claude', 'go:abc123def456']);
+    const {layout: split, cardIds} = splitProviderIntoPools(state.layout, 'go', data);
+    assert.equal(cardIds.length, 2, 'only the visible account contributes cards');
+    const suffixes = accountLayoutIds('go', ['abc123def456']).map(id => id.slice('go:'.length));
+    const expected = [...poolCardIds('go', ['Gemini', 'C/C'], suffixes).values()];
+    assert.deepEqual([...cardIds].sort(), [...expected].sort());
+    // The cards the editor would show after the split match the popup's.
+    const splitData = {...data, settings: {...data.settings, 'popup-layout': layoutToJson(split)}};
+    hydrate(splitData);
+    assert.deepEqual(shownPoolCards('go', splitData).map(card => card.id).sort(), [...expected].sort());
+    assert.deepEqual(enabledCardIds().sort(), ['claude', ...expected].sort());
 });

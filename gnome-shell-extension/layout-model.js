@@ -90,33 +90,59 @@ export function codexLayoutId(workspaceId) {
     return `codex:${sanitizeLayoutSuffix(workspaceId)}`;
 }
 
+// Room a resolved suffix keeps for a collision counter such as '#99' when it
+// also has to carry a composed account part.
+const COUNTER_RESERVE = 4;
+
 /**
- * Compose an already-resolved account suffix and pool suffix into one card
- * suffix, keeping the 64 character bound (the account part gives way first).
+ * Claim the suffixes of `items`: every distinct plain suffix first (in the
+ * order `items` arrives in), then a `#n` counter for the colliding ones, in
+ * that same order.  A suffix, once resolved, is unique within `items` and
+ * never longer than `budget`.  `items` entries carry `base` (the sanitized
+ * candidate) and receive `resolved`.
  */
-function composeScope(accountSuffix, poolSuffix) {
-    if (!accountSuffix)
-        return poolSuffix;
-    if (!poolSuffix)
-        return accountSuffix;
-    const poolPart = poolSuffix.slice(0, 32);
-    const accountPart = accountSuffix.slice(0, LAYOUT_ID_SUFFIX_MAX - poolPart.length - 1);
-    return `${accountPart}@${poolPart}`;
+function claimSuffixes(items, budget) {
+    const used = new Set();
+    const pending = [];
+    for (const item of items) {
+        const base = item.base.slice(0, budget);
+        if (used.has(base)) {
+            pending.push(item);
+        } else {
+            used.add(base);
+            item.resolved = base;
+        }
+    }
+    for (const item of pending) {
+        for (let n = 2; ; n++) {
+            const counter = `#${n}`;
+            const suffix = `${item.base.slice(0, Math.max(1, budget - counter.length))}${counter}`;
+            if (!used.has(suffix)) {
+                used.add(suffix);
+                item.resolved = suffix;
+                break;
+            }
+        }
+    }
 }
 
 /**
  * Resolved suffix of every remembered quota pool of one provider.
  *
- * Sanitised pool names, resolved with the same plain-suffix-first-then-`#n`
- * counter rule as assignLayoutIds: plain suffixes are claimed in raw-name
- * code-unit order, then the colliding ones get `#2`, `#3`, ... in that order,
- * so no two pools of a provider share a suffix.  This is the ONE mapping
- * every consumer uses (popup rendering, editor cards, metric maps, split
- * detection and pruning), so a punctuation collision such as `C/C` vs `C_C`
- * resolves the same everywhere.  Returns a Map from the raw pool name (first
- * occurrence) to its suffix, inserted in remembered order.
+ * Sanitised pool names (truncated to `budget`), resolved with the same
+ * plain-suffix-first-then-`#n` counter rule as assignLayoutIds: plain
+ * suffixes are claimed in raw-name code-unit order, then the colliding ones
+ * get `#2`, `#3`, ... in that order, so no two pools of a provider share a
+ * suffix.  This is the ONE mapping every consumer uses (popup rendering,
+ * editor cards, metric maps, split detection and pruning), so a punctuation
+ * collision such as `C/C` vs `C_C` resolves the same everywhere.  Returns a
+ * Map from the raw pool name (first occurrence) to its suffix, inserted in
+ * remembered order.
  */
-export function poolSuffixes(pools) {
+export function poolSuffixes(pools, budget = LAYOUT_ID_SUFFIX_MAX) {
+    // A suffix shorter than a counter could not be made unique; keep the
+    // budget above the counter reserve whatever a caller passes.
+    const limit = Math.max(COUNTER_RESERVE + 1, Math.trunc(Number(budget)) || LAYOUT_ID_SUFFIX_MAX);
     const names = [];
     const seen = new Set();
     for (const pool of pools ?? []) {
@@ -126,35 +152,17 @@ export function poolSuffixes(pools) {
         seen.add(name);
         names.push(name);
     }
-    const items = names.map((pool, index) => ({pool, index, suffix: sanitizeLayoutSuffix(pool)}));
+    const items = names.map((pool, index) => ({
+        pool,
+        index,
+        base: sanitizeLayoutSuffix(pool).slice(0, limit),
+    }));
     // Raw-name code-unit order (locale independent), then list order for
     // duplicate names: the same rule assignLayoutIds uses, so the plain
     // suffix goes to the same pool whatever order the pools arrive in.
     const compare = (a, b) => (a.pool < b.pool ? -1 : a.pool > b.pool ? 1 : 0);
     items.sort((a, b) => compare(a, b) || a.index - b.index);
-    // First pass: every distinct plain suffix is claimed before any counter
-    // suffix is generated, so a pool literally named `C_C#2` keeps its id.
-    const used = new Set();
-    const pending = [];
-    for (const item of items) {
-        if (used.has(item.suffix)) {
-            pending.push(item);
-        } else {
-            used.add(item.suffix);
-            item.resolved = item.suffix;
-        }
-    }
-    for (const item of pending) {
-        for (let n = 2; ; n++) {
-            const counter = `#${n}`;
-            const suffix = `${item.suffix.slice(0, LAYOUT_ID_SUFFIX_MAX - counter.length)}${counter}`;
-            if (!used.has(suffix)) {
-                used.add(suffix);
-                item.resolved = suffix;
-                break;
-            }
-        }
-    }
+    claimSuffixes(items, limit);
     items.sort((a, b) => a.index - b.index);
     return new Map(items.map(item => [item.pool, item.resolved]));
 }
@@ -172,28 +180,60 @@ export function poolCardKey(accountSuffix, pool) {
  * `pools` are raw pool names in remembered order.  Without account suffixes
  * the id is `key:<pool suffix>` (for example `gemini:C_C`).  With them the
  * provider has one card per (account, pool) pair, `key:<account>@<pool>`,
- * using the account suffixes accountLayoutIds resolved for the account cards
- * and the pool suffixes poolSuffixes resolved for `pools`.  Both inputs are
- * already collision-resolved, so the popup and the settings page build the
- * same ids from the same remembered lists.
+ * using the account suffixes accountLayoutIds resolved for the account cards.
+ *
+ * The composed suffix is resolved inside the length budget that composition
+ * leaves after the longest account part and a counter reserve, and collisions
+ * are claimed in a stable order over the composed candidates.  Truncating the
+ * pool part to a fixed width would let two pools that share a long prefix
+ * collapse onto one id; resolving after truncation keeps every card distinct.
+ * Both inputs are already collision-resolved, so the popup and the settings
+ * page build the same ids from the same remembered lists.
  */
 export function poolCardIds(key, pools, accountSuffixes = null) {
-    const suffixes = poolSuffixes(pools);
-    const names = [...suffixes.keys()];
-    const accounts = (accountSuffixes ?? [])
-        .map(suffix => String(suffix ?? ''))
-        .filter((suffix, index, list) => suffix && list.indexOf(suffix) === index);
+    const names = [];
+    const seen = new Set();
+    for (const pool of pools ?? []) {
+        const name = String(pool ?? '');
+        if (!name || seen.has(name))
+            continue;
+        seen.add(name);
+        names.push(name);
+    }
+    const accounts = [];
+    for (const suffix of accountSuffixes ?? []) {
+        const account = String(suffix ?? '');
+        if (account && !accounts.includes(account))
+            accounts.push(account);
+    }
+    const prefix = `${String(key)}:`;
     const result = new Map();
     if (!accounts.length) {
+        const suffixes = poolSuffixes(names);
         for (const pool of names)
-            result.set(poolCardKey('', pool), `${String(key)}:${suffixes.get(pool)}`);
+            result.set(poolCardKey('', pool), `${prefix}${suffixes.get(pool)}`);
         return result;
     }
+    const budget = LAYOUT_ID_SUFFIX_MAX - COUNTER_RESERVE;
+    const accountRoom = Math.max(1, budget - 2);
+    const items = [];
     for (const account of accounts) {
-        for (const pool of names)
-            result.set(poolCardKey(account, pool),
-                `${String(key)}:${composeScope(account, suffixes.get(pool))}`);
+        const accountPart = account.slice(0, accountRoom);
+        for (const pool of names) {
+            const room = Math.max(1, budget - accountPart.length - 1);
+            const poolPart = sanitizeLayoutSuffix(pool).slice(0, room);
+            items.push({account, pool, base: `${accountPart}@${poolPart}`});
+        }
     }
+    // Stable claim order over the composed candidates, independent of the
+    // order the accounts and pools arrived in.
+    const compare = (a, b) => (a.base < b.base ? -1 : a.base > b.base ? 1 : 0);
+    items.sort((a, b) => compare(a, b)
+        || (a.account < b.account ? -1 : a.account > b.account ? 1 : 0)
+        || (a.pool < b.pool ? -1 : a.pool > b.pool ? 1 : 0));
+    claimSuffixes(items, budget);
+    for (const item of items)
+        result.set(poolCardKey(item.account, item.pool), `${prefix}${item.resolved}`);
     return result;
 }
 
@@ -808,22 +848,28 @@ export function expandFailedWorkspaceStatuses(statuses, key, remembered = [], se
  * Split the statuses of pool-split providers into one status per quota pool.
  *
  * A provider key in `splitKeys` (the set poolSplitKeys computes from the
- * saved layout and the VISIBLE remembered pools) whose status is ok has its metrics
- * grouped by the backend's per-metric `pool` name, in first-appearance
- * order; each group becomes one status with `pool` set to that name, so
- * `assignLayoutIds` gives it the pool card id and the header shows the pool
- * name.  A payload that carries no pool identities (an older backend, or a
- * provider without pools) yields one unnamed group and the status passes
- * through unchanged, so an upgrade can never blank a card.
+ * saved layout and the remembered pools) whose status is ok becomes one
+ * status per visible pool listed for that key in `poolOptions`
+ * (`{key, pool}` objects), in remembered order, each carrying only that
+ * pool's metrics and `pool` set to its name, so withPoolLayoutIds gives it
+ * the shared pool card id and the header shows the pool name.  A hidden pool
+ * (`hidden-pools`) and a pool the backend no longer reports get no status,
+ * even when the payload still carries metrics for them.  A pool whose
+ * metrics were all filtered out (hidden-metrics) keeps its status with an
+ * empty metric list, so its card keeps its empty state instead of
+ * disappearing and a hidden pool's metrics never return through a fallback.
+ * A payload that carries no pool identities at all (an older backend, or a
+ * provider without pools) cannot be split and passes through unchanged, so
+ * an upgrade can never blank a card.
  *
- * A failed status of a split provider becomes one placeholder per remembered
- * pool of that key (`poolOptions`: `{key, pool}` objects), copying the failed
- * status so its error stays reachable, so every pool card keeps its saved id,
- * position and shape while the provider is down.  With no remembered pools
- * the failed status passes through unchanged.  A successful fetch reports
- * every live pool, so there is no placeholder for a remembered pool its ok
- * status does not cover; the card disappears and a later layout save prunes
- * its entry (mergeDisabledProviders).
+ * A failed status of a split provider becomes one placeholder per visible
+ * remembered pool of that key, copying the failed status so its error stays
+ * reachable, so every pool card keeps its saved id, position and shape while
+ * the provider is down.  With no remembered pools the failed status passes
+ * through unchanged.  A successful fetch reports every live pool, so there
+ * is no placeholder for a remembered pool its ok status does not cover; the
+ * card disappears and a later layout save prunes its entry
+ * (mergeDisabledProviders).
  *
  * Pure: returns a new array and never mutates its input.
  */
@@ -862,30 +908,33 @@ export function expandPoolStatuses(statuses, splitKeys = [], poolOptions = []) {
                 result.push({...status, pool, metrics: [], placeholder: true});
             continue;
         }
-        // Only pools listed for this key get a card: a hidden pool is not
-        // expanded even when the payload still reports metrics for it.
-        const allowed = new Set(poolsByKey.get(key) ?? []);
-        const groups = new Map();
-        const order = [];
-        for (const metric of status.metrics ?? []) {
-            const pool = typeof metric?.pool === 'string' ? metric.pool : '';
-            if (!pool || (allowed.size && !allowed.has(pool)))
-                continue;
-            let group = groups.get(pool);
-            if (!group) {
-                group = [];
-                groups.set(pool, group);
-                order.push(pool);
-            }
-            group.push(metric);
-        }
-        // No pool identities at all: the status cannot be split.
-        if (!order.length) {
+        const metrics = status.metrics ?? [];
+        // A payload that carries no pool identities (an older backend, or a
+        // provider without pools) cannot be split: the merged status passes
+        // through unchanged.
+        const identified = metrics.some(metric =>
+            typeof metric?.pool === 'string' && metric.pool);
+        if (!identified) {
             result.push(status);
             continue;
         }
-        for (const pool of order)
-            result.push({...status, pool, metrics: groups.get(pool)});
+        const allowed = poolsByKey.get(key) ?? [];
+        if (!allowed.length) {
+            result.push(status);
+            continue;
+        }
+        // One status per VISIBLE pool, in remembered order, even when every
+        // metric of that pool was filtered out (hidden-metrics).  The card
+        // keeps its empty state; a hidden pool's metrics are never exposed
+        // through a fallback to the whole status.
+        for (const pool of allowed) {
+            result.push({
+                ...status,
+                pool,
+                metrics: metrics.filter(metric =>
+                    typeof metric?.pool === 'string' && metric.pool === pool),
+            });
+        }
     }
     return result;
 }

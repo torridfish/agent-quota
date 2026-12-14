@@ -15,6 +15,7 @@ import {
     effectiveWorkspaceIds,
     filterCodexStatuses,
     filterHiddenAccounts,
+    filterHiddenPoolMetrics,
     hiddenPoolTokens,
 } from './workspace-selection.js';
 import {
@@ -394,15 +395,16 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         this._rememberPoolOptions(statuses);
         // Which providers the user split into per-pool cards: the saved layout
         // holds their pool card ids, matched against the remembered pools.
-        // Hidden pools (`hidden-pools`) are left out, so a provider whose
-        // every pool is hidden keeps its merged card.
+        // The mapping uses EVERY remembered pool, hidden or not, so hiding one
+        // pool never renumbers the others; visibility only decides which of
+        // the resulting cards are rendered.
         this._poolOptions = parsePoolOptions(this._settings.get_strv('pool-options'));
         const hiddenPools = hiddenPoolTokens(this._settings.get_strv('hidden-pools'));
         this._visiblePoolOptions = this._poolOptions.filter(option =>
             !hiddenPools.has(`${option.key}\n${option.pool}`));
         this._poolSplit = poolSplitKeys(
             this._settings.get_string('popup-layout'),
-            this._visiblePoolOptions,
+            this._poolOptions,
             this._accountSuffixesByKey,
         );
         statuses = filterHiddenAccounts(statuses, this._settings.get_strv('hidden-accounts'));
@@ -417,10 +419,13 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // The icon colour follows the same severity rules as the popup. A
         // pinned gauge keeps driving the icon even when the popup hides it
         // (the pin list is the icon's own scope); an empty list follows the
-        // gauges the popup actually shows.  A red icon means quota is
-        // exhausted.  Keep that meaning even when a provider request failed,
-        // and add a small badge for the failure.
-        const iconScope = this._settings.get_strv('topbar-metrics').length ? statuses : visible;
+        // gauges the popup actually shows, so a hidden pool card contributes
+        // nothing to it.  A red icon means quota is exhausted.  Keep that
+        // meaning even when a provider request failed, and add a small badge
+        // for the failure.
+        const iconScope = this._settings.get_strv('topbar-metrics').length
+            ? statuses
+            : filterHiddenPoolMetrics(visible, this._settings.get_strv('hidden-pools'));
         this._setIconState(this._iconState(iconScope));
         this._setErrorBadge(failed.length > 0);
 
@@ -591,12 +596,14 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // remembered metric options stay per provider (status.key).
         // Pool statuses then take the shared pool card ids (the same
         // poolCardIds mapping the layout page builds), composed with the
-        // account suffix when the provider has accounts AND pools.
+        // account suffix when the provider has accounts AND pools.  The
+        // mapping uses every remembered pool, so a hidden pool never changes
+        // the id of a visible one.
         const layoutIds = withPoolLayoutIds(
             poolStatuses,
             withAccountLayoutIds(
                 poolStatuses, assignLayoutIds(poolStatuses), this._accountLayoutIds),
-            visiblePools,
+            this._poolOptions ?? visiblePools,
             this._accountSuffixes ?? new Map(),
         );
         const metricsByProvider = new Map();

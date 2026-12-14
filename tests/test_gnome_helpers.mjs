@@ -805,7 +805,11 @@ test('extension wires the hidden-metrics migration and the top bar icon', () => 
     // The picker only offers gauges the icon can judge, and a pinned scope
     // reaches past the popup's hidden gauges.
     assert.ok(extensionSource.includes('metric.pct === null || metric.pct === undefined || metric.insufficient'));
-    assert.ok(extensionSource.includes("this._settings.get_strv('topbar-metrics').length ? statuses : visible"));
+    assert.ok(extensionSource.includes("this._settings.get_strv('topbar-metrics').length"));
+    // A pinned scope still reaches past hidden gauges; the unpinned scope
+    // follows the popup, so hidden pool cards contribute nothing to the icon.
+    assert.match(extensionSource,
+        /\? statuses\n\s*: filterHiddenPoolMetrics\(visible, this\._settings\.get_strv\('hidden-pools'\)\)/);
 });
 
 // --- mergeMetricOptions keeps gauges of providers the Layout editor removed ---

@@ -242,3 +242,35 @@ export function prunedHiddenPools(configuredEntries, remembered) {
     });
     return kept.length === configured.length ? configured : kept;
 }
+
+/**
+ * `statuses` with the metrics of hidden pool cards removed, so a consumer
+ * that judges the provider as a whole (the unpinned top-bar icon) sees only
+ * the gauges the popup shows.  A status whose provider has no hidden pool is
+ * returned as it is; a metric without a pool belongs to the merged card and
+ * is kept.
+ */
+export function filterHiddenPoolMetrics(statuses, entries) {
+    const list = statuses ?? [];
+    const hiddenByKey = new Map();
+    for (const entry of parseHiddenPoolEntries(entries)) {
+        let pools = hiddenByKey.get(entry.key);
+        if (!pools) {
+            pools = new Set();
+            hiddenByKey.set(entry.key, pools);
+        }
+        pools.add(entry.pool);
+    }
+    if (!hiddenByKey.size)
+        return list;
+    return list.map(status => {
+        const hidden = hiddenByKey.get(String(status?.key ?? ''));
+        if (!hidden)
+            return status;
+        return {
+            ...status,
+            metrics: (status.metrics ?? []).filter(metric =>
+                !hidden.has(typeof metric?.pool === 'string' ? metric.pool : '')),
+        };
+    });
+}
