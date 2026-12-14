@@ -442,6 +442,7 @@ def _adapt_gemini(raw: dict) -> list[Metric]:
                 is_remaining=True,
                 is_blocking_period=window["is_blocking_period"],
                 constraint_group=window["constraint_group"],
+                pool=window.get("pool", ""),
             )
         )
     return metrics
@@ -2089,6 +2090,7 @@ def _status_json(statuses: list[ProviderStatus]) -> dict:
                         "is_remaining": metric.is_remaining,
                         "muted": metric.muted,
                         "insufficient": metric.insufficient,
+                        "pool": metric.pool,
                     }
                     for metric in status.metrics
                 ],

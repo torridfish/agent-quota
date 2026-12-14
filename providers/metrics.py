@@ -36,6 +36,10 @@ class Metric:
     insufficient: bool = False
     # Metrics with no explicit group share the default provider pool.
     constraint_group: str | int | None = None
+    # Name of the quota pool the metric belongs to (for example "Gemini" or
+    # "C/C" for Antigravity). Empty when the provider has no pools; it feeds
+    # the GNOME pool-split card identities.
+    pool: str = ""
 
     def __post_init__(self) -> None:
         # A non-finite percentage (NaN or inf from bad API data) is unknown, not

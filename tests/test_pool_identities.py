@@ -1,0 +1,126 @@
+"""Quota pool identities the backend feeds the GNOME pool-split cards.
+
+Issue #53: one provider can render as several cards, one per quota pool. The
+backend owns the pool names, so every metric carries its pool and the JSON
+payload repeats it; these tests pin that contract.
+"""
+
+import json
+import unittest
+
+from agent_quota import _adapt_gemini, _status_json
+from providers.antigravity import _parse_usage, gemini_usage_windows
+from providers.metrics import Metric
+
+
+class PoolLayoutIdTests(unittest.TestCase):
+    """Pool card ids pass the settings server's layout validation."""
+
+    def test_pool_ids_validate_like_workspace_ids(self) -> None:
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "gnome-shell-extension"))
+        try:
+            import settings_server as server
+        finally:
+            sys.path.pop(0)
+        ids = ["gemini:Gemini", "gemini:C_C", "gemini:Aurora", "go:abc123def456@C_C"]
+        raw = server.validate_layout({"columns": 3, "providers": [
+            {"id": identifier, "gaugeColumns": 1, "order": []} for identifier in ids
+        ]}, {"gemini", "go"})
+        self.assertEqual([item["id"] for item in json.loads(raw)["providers"]], ids)
+
+
+SAMPLE_PAYLOAD = {
+    "groups": [
+        {
+            "name": "Gemini Models",
+            "buckets": [
+                {
+                    "id": "gemini-5h",
+                    "window": "5h",
+                    "remaining_fraction": 0.853,
+                },
+                {
+                    "id": "gemini-weekly",
+                    "window": "weekly",
+                    "remaining_fraction": 0.583,
+                },
+            ],
+        },
+        {
+            "name": "Claude and GPT models",
+            "buckets": [
+                {
+                    "id": "3p-5h",
+                    "window": "5h",
+                    "remaining_fraction": 0.7,
+                },
+            ],
+        },
+        {
+            "name": "Aurora models",
+            "buckets": [
+                {
+                    "id": "aurora-5h",
+                    "window": "5h",
+                    "remaining_fraction": 0.9,
+                },
+            ],
+        },
+    ]
+}
+
+
+class PoolIdentityTests(unittest.TestCase):
+    def test_windows_carry_the_canonical_pool_name(self) -> None:
+        rows = gemini_usage_windows({"groups": _parse_usage(SAMPLE_PAYLOAD)})
+
+        pools = {label: window["pool"] for label, window in rows}
+        self.assertEqual(pools["Gemini 5h"], "Gemini")
+        self.assertEqual(pools["Gemini 7d"], "Gemini")
+        self.assertEqual(pools["C/C 5h"], "C/C")
+        # An unknown source group keeps the first word of its title, the same
+        # prefix its label is built from.
+        self.assertEqual(pools["Aurora 5h"], "Aurora")
+
+    def test_adapted_metrics_carry_the_pool(self) -> None:
+        groups = [
+            {"name": "Gemini Models", "buckets": SAMPLE_PAYLOAD["groups"][0]["buckets"]},
+            {"name": "Claude and GPT models", "buckets": SAMPLE_PAYLOAD["groups"][1]["buckets"]},
+        ]
+
+        metrics = _adapt_gemini({"groups": _parse_usage({"groups": groups})})
+
+        self.assertEqual(
+            [(metric.label, metric.pool) for metric in metrics],
+            # Windows sort 5h before 7d; within a window Gemini comes first.
+            [("Gemini 5h", "Gemini"), ("C/C 5h", "C/C"), ("Gemini 7d", "Gemini")],
+        )
+
+    def test_metric_defaults_to_no_pool(self) -> None:
+        self.assertEqual(Metric("Balance", "$1.00").pool, "")
+
+    def test_status_json_repeats_the_pool_per_metric(self) -> None:
+        groups = [
+            {"name": "Gemini Models", "buckets": SAMPLE_PAYLOAD["groups"][0]["buckets"]},
+        ]
+        status = _status_json([type(
+            "S", (), {
+                "key": "gemini", "name": "Gemini", "mode": "usage", "plan": "",
+                "user": "", "source": "", "state": "ok", "error": "",
+                "workspace_id": "", "metrics": _adapt_gemini({"groups": _parse_usage({"groups": groups})}),
+            },
+        )()])
+
+        payload = json.dumps(status["statuses"][0]["metrics"])
+        self.assertIn('"pool": "Gemini"', payload)
+        self.assertEqual(
+            [metric["pool"] for metric in status["statuses"][0]["metrics"]],
+            ["Gemini", "Gemini"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

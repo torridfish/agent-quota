@@ -490,7 +490,9 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
     first, C/C second, and any other pools after them. Each window has
     a constraint group and a flag that marks weekly windows as blocking.
     Known pool aliases share one group. Each unknown source group has
-    its own index as its constraint group.
+    its own index as its constraint group. Every row also carries the
+    canonical pool name in ``pool``, so renderers can split one provider
+    into per-pool cards.
     """
     groups = usage.get("groups") if isinstance(usage, dict) else None
     if not isinstance(groups, list):
@@ -528,6 +530,7 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
                         **bucket,
                         "constraint_group": pool if pool is not None else group_idx,
                         "is_blocking_period": win == "7d",
+                        "pool": prefix,
                     },
                 )
             )
