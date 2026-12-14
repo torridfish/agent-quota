@@ -3307,3 +3307,52 @@ test('cardSelectionSettings moves Codex card drops into hidden-accounts', () => 
     const settings = store.cardSelectionSettings(['claude', CODEX_WORK]);
     assert.deepEqual(settings['hidden-accounts'], [`codex:${CODEX_FP2}`]);
 });
+
+test('a Codex account rename keeps the exact nonempty layout card id', () => {
+    hydrate(codexData());
+    const before = store.accountCards('codex').map(card => card.id);
+    assert.deepEqual(before, [CODEX_WORK, CODEX_HOME]);
+    hydrate(codexData({}, [
+        {index: 1, title: 'Office', workspaceId: CODEX_FP1},
+        {index: 2, title: 'Home', workspaceId: CODEX_FP2},
+    ]));
+    const after = store.accountCards('codex').map(card => card.id);
+    assert.deepEqual(after, [CODEX_WORK, CODEX_HOME]);
+    assert.deepEqual(after, before);
+});
+
+test('workspace layouts survive a browser -> saved accounts -> browser round-trip', () => {
+    const view = {columns: 3, providers: []};
+    const raw = JSON.stringify({columns: 3, providers: [
+        {id: 'codex:ws-a', gaugeColumns: 2, order: ['5h', '7d'], title: 'Browser office'},
+    ]});
+    const known = ['claude', 'codex'];
+    // Browser mode: the remembered workspace card is active and saved.
+    const browserData = codexData({'codex-workspaces': []}, [], known);
+    browserData.workspaces = [{id: 'ws-a', label: 'Business'}];
+    let merged = store.mergeDisabledProviders(
+        view, raw, known, store.legacyCardIds(browserData), store.cardWorkspaceIds(browserData));
+    assert.deepEqual(merged.providers.map(provider => provider.id), ['codex:ws-a']);
+
+    // Account mode renders the account cards, but a save keeps the remembered
+    // workspace entry: cardWorkspaceIds is the union of both modes.
+    const accountData = codexData({}, undefined, known);
+    accountData.workspaces = [{id: 'ws-a', label: 'Business'}];
+    assert.deepEqual(
+        store.layoutCards(accountData).filter(card => card.providerId === 'codex')
+            .map(card => card.id),
+        [CODEX_WORK, CODEX_HOME]);
+    merged = store.mergeDisabledProviders(
+        view, JSON.stringify(merged), known,
+        store.legacyCardIds(accountData), store.cardWorkspaceIds(accountData));
+    const kept = merged.providers.find(provider => provider.id === 'codex:ws-a');
+    assert.ok(kept, 'the account-mode save pruned the browser workspace layout');
+    assert.equal(kept.title, 'Browser office');
+    assert.deepEqual(kept.order, ['5h', '7d']);
+
+    // Removing the accounts brings the workspace selection back, layout intact.
+    merged = store.mergeDisabledProviders(
+        view, JSON.stringify(merged), known,
+        store.legacyCardIds(browserData), store.cardWorkspaceIds(browserData));
+    assert.deepEqual(merged.providers.map(provider => provider.id), ['codex:ws-a']);
+});

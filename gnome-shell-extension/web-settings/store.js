@@ -400,15 +400,19 @@ export function legacyCardIds(data = state.data) {
 export function cardWorkspaceIds(data = state.data) {
     // The account list is null (unknown) while the account file cannot be
     // read; an empty list is a known one and prunes every account entry.
-    // Saved Codex accounts replace the workspace cards of the browser
-    // sign-in, so with accounts the saved entries must keep the account ids,
-    // and without them the workspace ids.
+    // Codex cards are either the remembered browser workspaces or the saved
+    // accounts, depending on which authentication mode is active.  The prune
+    // must keep BOTH sets: an account-mode save would otherwise delete the
+    // saved workspace layouts a user had before adding accounts, and removing
+    // the accounts would bring the workspace selection back with no layout.
+    // Only rendering and selection use the active mode.
     const codexUnknown = Boolean(data?.codexAccountsError);
-    const codexAccounts = codexUnknown ? [] : accountOptions('codex', data);
+    const codexIds = [
+        ...workspaceOptions(data).map(option => option.id),
+        ...(codexUnknown ? [] : accountOptions('codex', data).map(option => option.id)),
+    ];
     const result = {
-        codex: codexUnknown ? null : codexAccounts.length
-            ? codexAccounts.map(option => option.id)
-            : workspaceOptions(data).map(option => option.id),
+        codex: codexUnknown ? null : [...new Set(codexIds)],
     };
     for (const providerId of ACCOUNT_PROVIDER_IDS) {
         if (providerId === 'codex') {
