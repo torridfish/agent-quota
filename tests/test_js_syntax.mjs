@@ -7,8 +7,8 @@
 
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {readdirSync, readFileSync} from 'node:fs';
-import {join, relative} from 'node:path';
+import {existsSync, readdirSync, readFileSync} from 'node:fs';
+import {join, relative, sep} from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 
@@ -16,10 +16,240 @@ const extensionDir = new URL('../gnome-shell-extension/', import.meta.url);
 const webDir = new URL('web-settings/', extensionDir);
 
 // Paths relative to the extension directory, subdirectories included.
+// parentPath needs Node >= 20.12.0 (18.20.0); entry.path is the older name.
+// node_modules and hidden directories (build output, editor state) hold files
+// that are not ES modules and must not be parsed as such.
 const files = readdirSync(extensionDir, {withFileTypes: true, recursive: true})
     .filter(entry => entry.isFile() && /\.m?js$/.test(entry.name))
-    .map(entry => relative(fileURLToPath(extensionDir), join(entry.parentPath, entry.name)))
+    .map(entry => relative(
+        fileURLToPath(extensionDir),
+        join(entry.parentPath ?? entry.path, entry.name),
+    ))
+    .filter(name => !name.split(sep).some(part => part === 'node_modules' || part.startsWith('.')))
     .sort();
+
+/**
+ * Module specifiers of static imports, side-effect imports, dynamic imports
+ * and re-exports. Comments, strings and regex literals are skipped, so text
+ * that merely looks like an import is not reported.
+ *
+ * The scanner is a small tokenizer rather than a regex because the tests must
+ * not mistake a commented-out import or an apostrophe inside a regex literal
+ * for a real module edge.
+ */
+function importSpecifiers(source) {
+    const tokens = scanTokens(source);
+    const specifiers = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+        const token = tokens[i];
+        if (token.type !== 'word')
+            continue;
+        const before = tokens[i - 1];
+        if (before?.type === 'punct' && before.value === '.')
+            continue;  // import.meta, obj.import
+        if (token.value === 'import') {
+            const next = tokens[i + 1];
+            if (!next)
+                continue;
+            if (next.type === 'punct' && next.value === '(') {
+                const argument = tokens[i + 2];
+                if (argument?.type === 'string')
+                    specifiers.push(argument.value);
+                continue;
+            }
+            if (next.type === 'string') {
+                specifiers.push(next.value);  // import './side-effect.js'
+                continue;
+            }
+            const specifier = fromSpecifier(tokens, i + 2);
+            if (specifier !== null)
+                specifiers.push(specifier);
+        } else if (token.value === 'export') {
+            const next = tokens[i + 1];
+            if (next?.type !== 'punct' || (next.value !== '*' && next.value !== '{'))
+                continue;
+            const specifier = fromSpecifier(tokens, i + 2);
+            if (specifier !== null)
+                specifiers.push(specifier);
+        }
+    }
+    return specifiers;
+}
+
+// The string after `from` in an import/export clause, or null. Stops at the
+// end of the statement and at a new top-level statement so a missing semicolon
+// cannot make it report a `from` from a later line.
+function fromSpecifier(tokens, start) {
+    for (let i = start; i < tokens.length; i += 1) {
+        const token = tokens[i];
+        if (token.type === 'punct' && token.value === ';')
+            return null;
+        if (token.type === 'word' && (token.value === 'import' || token.value === 'export'))
+            return null;
+        if (token.type === 'word' && token.value === 'from' && tokens[i + 1]?.type === 'string')
+            return tokens[i + 1].value;
+    }
+    return null;
+}
+
+function scanTokens(source) {
+    const tokens = [];
+    let previous = null;
+    let i = 0;
+    const push = token => {
+        tokens.push(token);
+        previous = token;
+    };
+    const regexAllowed = () => previous === null
+        || (previous.type === 'punct' && REGEX_PRECEDING_PUNCTUATION.has(previous.value))
+        || (previous.type === 'word' && REGEX_PRECEDING_WORDS.has(previous.value));
+    while (i < source.length) {
+        const char = source[i];
+        if (/\s/.test(char)) {
+            i += 1;
+            continue;
+        }
+        if (char === '/' && source[i + 1] === '/') {
+            const end = source.indexOf('\n', i);
+            i = end < 0 ? source.length : end;
+            continue;
+        }
+        if (char === '/' && source[i + 1] === '*') {
+            const end = source.indexOf('*/', i + 2);
+            i = end < 0 ? source.length : end + 2;
+            continue;
+        }
+        if (char === '"' || char === "'") {
+            const end = skipQuoted(source, i);
+            push({type: 'string', value: source.slice(i + 1, end - 1)});
+            i = end;
+            continue;
+        }
+        if (char === '`') {
+            i = skipTemplate(source, i);
+            push({type: 'template'});
+            continue;
+        }
+        if (char === '/' && regexAllowed()) {
+            i = skipRegex(source, i);
+            push({type: 'regex'});
+            continue;
+        }
+        if (/[A-Za-z_$]/.test(char)) {
+            let end = i + 1;
+            while (end < source.length && /[\w$]/.test(source[end]))
+                end += 1;
+            push({type: 'word', value: source.slice(i, end)});
+            i = end;
+            continue;
+        }
+        push({type: 'punct', value: char});
+        i += 1;
+    }
+    return tokens;
+}
+
+const REGEX_PRECEDING_PUNCTUATION = new Set([
+    '(', '[', '{', ',', ';', ':', '=', '!', '?', '&', '|', '+', '-', '*', '%', '^', '~', '<', '>',
+]);
+const REGEX_PRECEDING_WORDS = new Set([
+    'await', 'case', 'delete', 'do', 'else', 'in', 'instanceof', 'new', 'of', 'return',
+    'typeof', 'void', 'yield',
+]);
+
+function skipQuoted(source, start) {
+    const quote = source[start];
+    let i = start + 1;
+    while (i < source.length) {
+        if (source[i] === '\\') {
+            i += 2;
+        } else if (source[i] === quote) {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    return i;
+}
+
+function skipTemplate(source, start) {
+    let i = start + 1;
+    while (i < source.length) {
+        if (source[i] === '\\') {
+            i += 2;
+        } else if (source[i] === '`') {
+            return i + 1;
+        } else if (source[i] === '$' && source[i + 1] === '{') {
+            i = skipTemplateExpression(source, i + 2);
+        } else {
+            i += 1;
+        }
+    }
+    return i;
+}
+
+function skipTemplateExpression(source, start) {
+    let depth = 1;
+    let i = start;
+    while (i < source.length) {
+        const char = source[i];
+        if (char === '\\') {
+            i += 2;
+        } else if (char === '"' || char === "'") {
+            i = skipQuoted(source, i);
+        } else if (char === '`') {
+            i = skipTemplate(source, i);
+        } else if (char === '/' && source[i + 1] === '/') {
+            const end = source.indexOf('\n', i);
+            i = end < 0 ? source.length : end;
+        } else if (char === '/' && source[i + 1] === '*') {
+            const end = source.indexOf('*/', i + 2);
+            i = end < 0 ? source.length : end + 2;
+        } else {
+            if (char === '{')
+                depth += 1;
+            else if (char === '}' && --depth === 0)
+                return i + 1;
+            i += 1;
+        }
+    }
+    return i;
+}
+
+function skipRegex(source, start) {
+    let i = start + 1;
+    let inClass = false;
+    while (i < source.length) {
+        const char = source[i];
+        if (char === '\\') {
+            i += 2;
+        } else if (char === '\n') {
+            return i;  // division, not a regex literal
+        } else if (char === '[') {
+            inClass = true;
+            i += 1;
+        } else if (char === ']') {
+            inClass = false;
+            i += 1;
+        } else if (char === '/' && !inClass) {
+            i += 1;
+            break;
+        } else {
+            i += 1;
+        }
+    }
+    while (i < source.length && /[a-z]/i.test(source[i]))
+        i += 1;
+    return i;
+}
+
+function withoutTrailingSeparator(path) {
+    return path.length > 1 ? path.replace(/[\\/]+$/, '') : path;
+}
+
+function isWithin(root, path) {
+    return path === root || path.startsWith(root + sep);
+}
 
 test('the search finds the extension and the settings page', () => {
     for (const name of ['extension.js', 'prefs.js', 'web-settings/settings.js'])
@@ -44,6 +274,14 @@ test('the settings page module graph links and runs', async () => {
     // path or an import of a name that is not exported rejects the import.
     // No token in the query string, so the page reports that and does not fetch.
     const noop = () => {};
+    // A page without a token must not fetch: load() is not awaited, so a fetch
+    // would run after this test restores the globals. Any fetch is an error.
+    const originalFetch = globalThis.fetch;
+    let fetches = 0;
+    globalThis.fetch = () => {
+        fetches += 1;
+        throw new Error('unexpected fetch during module load');
+    };
     globalThis.window = {
         location: {search: '', hash: ''},
         addEventListener: noop,
@@ -59,7 +297,15 @@ test('the settings page module graph links and runs', async () => {
     };
     try {
         await import(new URL('settings.js', webDir).href);
+        assert.equal(
+            fetches, 0,
+            'settings.js called fetch while its module graph loaded; the page must not fetch before a token is present',
+        );
     } finally {
+        if (originalFetch === undefined)
+            delete globalThis.fetch;
+        else
+            globalThis.fetch = originalFetch;
         delete globalThis.window;
         delete globalThis.document;
     }
@@ -68,16 +314,67 @@ test('the settings page module graph links and runs', async () => {
 test('the settings server serves each parent-directory module that the page imports', () => {
     const server = readFileSync(new URL('settings_server.py', extensionDir), 'utf8');
     // The route set in Handler.do_GET that maps to files next to web-settings/.
-    const routes = server.match(/if route in (\{[^}]*\}):\s*\n\s*self\._static\(self\.app\.web_dir\.parent/);
+    // Comments are removed first: a route mentioned only in a comment is not
+    // served, so matching it would hide a missing route.
+    const routes = server.match(/if route in (\{[\s\S]*?\}):\s*\n\s*self\._static\(self\.app\.web_dir\.parent/);
     assert.ok(routes, 'the parent-directory route set was not found in settings_server.py');
-    const served = new Set([...routes[1].matchAll(/"\/([^"]+)"/g)].map(match => match[1]));
-    const imported = new Set();
-    for (const name of files.filter(name => name.startsWith('web-settings/'))) {
-        const source = readFileSync(new URL(name, extensionDir), 'utf8');
-        for (const match of source.matchAll(/from\s+'\.\.\/([^']+)'/g))
-            imported.add(match[1]);
+    const served = new Set(
+        [...routes[1].replace(/#[^\n]*/g, '').matchAll(/"\/([^"]+)"/g)].map(match => match[1]),
+    );
+
+    const extensionRoot = withoutTrailingSeparator(fileURLToPath(extensionDir));
+    const webRoot = withoutTrailingSeparator(fileURLToPath(webDir));
+    const visited = new Set();
+    // Follow the graph the browser follows, resolving each specifier against
+    // the module that imports it (not against the working directory).
+    const pending = [{url: new URL('settings.js', webDir), importer: 'web-settings/settings.js'}];
+    const external = new Map();  // route name -> first module that imports it
+    while (pending.length) {
+        const {url, importer} = pending.pop();
+        if (visited.has(url.href))
+            continue;
+        visited.add(url.href);
+        let source;
+        try {
+            source = readFileSync(url, 'utf8');
+        } catch (error) {
+            assert.fail(`${importer} cannot be read: ${error.message}`);
+        }
+        const importedBy = relative(extensionRoot, fileURLToPath(url));
+        for (const specifier of importSpecifiers(source)) {
+            // Only files of this tree: dot-relative paths, or a path from the
+            // server root (the page is served from web-settings/). Bare
+            // specifiers (gi://, node:, https:) and //host/ are not files here.
+            const rootRelative = specifier.startsWith('/') && !specifier.startsWith('//');
+            if (!rootRelative && !/^\.\.?\//.test(specifier))
+                continue;
+            const target = rootRelative
+                ? new URL(specifier.slice(1), webDir)  // the server maps / to web-settings/
+                : new URL(specifier, url);
+            const targetPath = fileURLToPath(target);
+            if (isWithin(webRoot, targetPath)) {
+                // web-settings/ files are served by the fallback static route.
+                if (existsSync(targetPath) && /\.m?js$/.test(targetPath))
+                    pending.push({url: target, importer: relative(extensionRoot, targetPath)});
+                continue;
+            }
+            assert.ok(
+                isWithin(extensionRoot, targetPath),
+                `${importedBy} imports ${specifier}, which is outside the extension directory and cannot be served`,
+            );
+            const name = relative(extensionRoot, targetPath);
+            if (!external.has(name))
+                external.set(name, importedBy);
+            if (existsSync(targetPath) && /\.m?js$/.test(targetPath))
+                pending.push({url: target, importer: name});
+        }
     }
-    assert.ok(imported.size > 0, 'no parent-directory imports were found');
-    for (const name of imported)
-        assert.ok(served.has(name), `settings_server.py does not serve /${name}`);
+    assert.ok(external.size > 0, 'no parent-directory imports were found');
+    for (const [name, importer] of external) {
+        assert.ok(
+            served.has(name),
+            `settings_server.py does not serve /${name}, imported by ${importer}; `
+                + 'the browser gets HTTP 404 and the page stays at "Loading settings…"',
+        );
+    }
 });
