@@ -99,7 +99,7 @@ Open **Settings** at the bottom of the popup, or run `gnome-extensions prefs age
 | Provider | Source | What it shows |
 |---|---|---|
 | **Claude** | Browser cookies | Plan/team/user metadata and reported 5-hour and 7-day windows |
-| **OpenAI Codex** | Browser cookies | Standard-seat 5-hour/7-day windows; workspace credit allowance when spend controls expose it; legacy usage-based seats show credits only |
+| **OpenAI Codex** | Browser cookies, or several accounts in `codex.conf` | Standard-seat 5-hour/7-day windows; workspace credit allowance when spend controls expose it; legacy usage-based seats show credits only |
 | **GitHub Copilot** | GitHub PAT or browser cookies | Monthly included Copilot quota and remaining allowance |
 | **Z.ai** | API token (web JWT or GLM Coding Plan key) | Quota windows and remaining allowance |
 | **Gemini (Antigravity)** | `agy -p /usage` | 5-hour and 7-day windows for Gemini, C/C, and other supported pools |
@@ -116,7 +116,7 @@ Pay-as-you-go balances are secondary to subscription windows, but remain first-c
 | Provider | Authentication |
 |---|---|
 | Claude | Be logged into [claude.ai](https://claude.ai) in any supported browser. |
-| Codex | Be logged into [chatgpt.com](https://chatgpt.com). |
+| Codex | Be logged into [chatgpt.com](https://chatgpt.com). For several accounts, add access tokens to `~/.config/agent-quota/codex.conf` (see below). |
 | Copilot | Put a GitHub PAT with **Plan (read)** permission in `~/.config/agent-quota/copilot.conf`, or be logged into github.com for org-managed Copilot. |
 | Z.ai | Put a web JWT or GLM Coding Plan API key in `~/.config/agent-quota/zai.conf`. |
 | Gemini (Antigravity) | Install the `agy` CLI and run `agy` once to sign in. Optionally, write the plan and user labels in `~/.config/agent-quota/gemini.conf` (see below). |
@@ -219,6 +219,26 @@ Standard-seat Codex reports its included 5-hour and 7-day windows. When workspac
 
 After Codex has loaded once, open **Providers → Codex → Displayed workspaces** in the browser settings page to choose which ChatGPT workspaces appear in the popup. Leaving every detected workspace selected preserves the default behaviour and automatically includes newly discovered workspaces.
 
+### Codex accounts
+
+The Codex CLI holds one sign-in at a time: `codex login` replaces `~/.codex/auth.json`. To show several ChatGPT accounts at once (separate sign-ins, not organizations within one account), list each account in `~/.config/agent-quota/codex.conf`:
+
+```ini
+CODEX_ACCESS_TOKEN_1=eyJ...
+CODEX_REFRESH_TOKEN_1=...
+CODEX_TITLE_1=Personal
+CODEX_ACCESS_TOKEN_2=eyJ...
+CODEX_TITLE_2=Work
+```
+
+`CODEX_ACCESS_TOKEN_<n>` is the account's ChatGPT access token. Copy it from the `tokens.access_token` field of that account's `~/.codex/auth.json` (sign in with `codex login`, copy the file aside, sign in as the second account), or read it from a ChatGPT session. `CODEX_REFRESH_TOKEN_<n>` is optional: when the access token is rejected, agent-quota exchanges it for a fresh access token the same way the Codex CLI does, so the card keeps working without a re-paste. `CODEX_ACCOUNT_ID_<n>` is optional and adds the `ChatGPT-Account-Id` header. `CODEX_TITLE_<n>` is the card title and must be unique; without it a card without a title shows the plan the usage endpoint reports, and a failed card shows the first free `Codex N`.
+
+Each saved account becomes its own card. `agent-quota setup`, or **Providers → Codex** in the GNOME settings page, writes this file for you and asks for a token and a title with every account. The editors add up to 10 accounts; more entries in the file are still shown. Stale spellings such as `CODEX_ACCESS_TOKEN_0` are ignored and removed on the next save.
+
+With saved accounts, the browser sign-in is not fetched and the **Displayed workspaces** selection does not apply; remove the saved accounts to bring the workspaces back. In the GNOME extension, each saved account has its own card on the **Layout** page, so you can set its position and gauges separately. With two or more accounts, the **Show** switch on each account row (**Providers → Codex**) hides or shows that card in the popup; you can also drag a card to the tray on the Layout page. At least one account stays visible while Codex is on.
+
+A card's layout follows its refresh token (or, without one, its access token), so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing both tokens gives it a new card.
+
 ### OpenCode Go accounts
 
 By default the Go provider reads the single key that `opencode auth login` stores in `~/.local/share/opencode/auth.json`. To show several subscriptions at once, list each key in `~/.config/agent-quota/go.conf`:
@@ -258,7 +278,7 @@ gnome-extensions prefs agent-quota@torridfish
 The extension launches a local settings server and opens the settings page in your browser. The browser app has four sections:
 
 - **General** — override the `config.toml` provider set, choose which providers appear, reorder them, and set the refresh interval.
-- **Providers** — per-provider authentication and display options: cookie browser, sign-in links, CLI commands, Codex workspaces, write-only API keys, and displayed gauges.
+- **Providers** — per-provider authentication and display options: cookie browser, sign-in links, CLI commands, Codex accounts and workspaces, write-only API keys, and displayed gauges.
 - **Layout** — the shared widget-grid editor. Drag cards, drag gauges, choose gauge columns, adjust grid columns/spacing/padding, undo/redo, reset, and import/export JSON.
 - **Appearance** — quota colours (stored in `[display]`, read by the CLI, no dconf copy), the top bar icon mode and gauge selection, gauge radius, percentage mode/offset/fonts, user/organisation header switches, and the Settings action.
 
@@ -276,7 +296,7 @@ If the widget layout ever throws while rendering, the popup shows a plain "Canno
 
 ## Caching
 
-Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai, OpenCode Go, OpenCode Zen and Gemini. Concurrent runs coordinate through `.updating` marker files.
+Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai, Codex accounts, OpenCode Go, OpenCode Zen and Gemini. Concurrent runs coordinate through `.updating` marker files.
 
 ## Privacy
 
