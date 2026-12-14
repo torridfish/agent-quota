@@ -1,6 +1,7 @@
 import {api, isConfigNotPersisted} from './api.js';
 import {
     accountLayoutIds,
+    ambiguousLegacyAccountLayoutIds,
     codexLayoutId,
     fitParsedLayout,
     LAYOUT_ID_SUFFIX_PATTERN,
@@ -720,12 +721,14 @@ function sanitizeSavedEntry(entry, fallbackColumns) {
  * empty or missing `workspaceIds` prunes nothing (nothing is remembered yet,
  * or the list could not be read).  For an account provider a missing (null)
  * list prunes nothing, but an empty list is the known saved list and prunes
- * every `<provider>:<suffix>` entry.  Finally the total never exceeds
- * MAX_SAVED_LAYOUT_ENTRIES: when over, the entries that match no known
- * provider and no remembered workspace go first, last saved first.
+ * every `<provider>:<suffix>` entry. Ambiguous title IDs are retained only
+ * while their account titles remain configured. Finally the total never
+ * exceeds MAX_SAVED_LAYOUT_ENTRIES: when over, the entries that match no
+ * known provider and no remembered workspace go first, last saved first.
  */
 export function mergeDisabledProviders(
     view, previousRaw, knownIds, legacyCardId = null, workspaceIds = null,
+    ambiguousAccountIds = null,
 ) {
     if (!view)
         return view;
@@ -742,14 +745,26 @@ export function mergeDisabledProviders(
     // for Codex cards and assignLayoutIds' collision-resolved ids the popup
     // saves under.
     const remembered = new Map();
-    for (const [providerId, ids] of Object.entries(workspaceIdMap(workspaceIds))) {
+    const workspaceMap = workspaceIdMap(workspaceIds);
+    const ambiguousMap = ambiguousAccountIds && typeof ambiguousAccountIds === 'object'
+        ? ambiguousAccountIds : {};
+    const rememberedProviders = new Set([
+        ...Object.keys(workspaceMap), ...Object.keys(ambiguousMap),
+    ]);
+    for (const providerId of rememberedProviders) {
+        const ids = workspaceMap[providerId];
+        const ambiguous = Array.isArray(ambiguousMap[providerId])
+            ? ambiguousMap[providerId] : [];
         // An empty Codex list means "nothing remembered yet"; an empty
         // account list is the known saved list, so it prunes every entry.
-        if (!Array.isArray(ids) || (providerId === 'codex' && !ids.length))
+        if ((!Array.isArray(ids) || (providerId === 'codex' && !ids.length))
+            && !ambiguous.length)
             continue;
+        const knownWorkspaces = Array.isArray(ids) ? ids : [];
         remembered.set(providerId, new Set([
-            ...ids.map(id => `${providerId}:${sanitizeLayoutSuffix(id)}`),
-            ...accountLayoutIds(providerId, ids),
+            ...knownWorkspaces.map(id => `${providerId}:${sanitizeLayoutSuffix(id)}`),
+            ...accountLayoutIds(providerId, knownWorkspaces),
+            ...ambiguous,
         ]));
     }
     const rememberedFor = id => remembered.get(cardProviderId(id)) ?? null;
@@ -1140,7 +1155,9 @@ export function saveLayoutColumns(value) {
 function persistedLayout(layout, previousRaw) {
     return mergeDisabledProviders(
         layout, previousRaw, state.data?.providers.map(provider => provider.id),
-        legacyCardIds(), cardWorkspaceIds());
+        legacyCardIds(), cardWorkspaceIds(), {
+            go: ambiguousLegacyAccountLayoutIds('go', state.data?.goAccounts ?? []),
+        });
 }
 
 // Settings POST /api/layout applies together with the layout in one

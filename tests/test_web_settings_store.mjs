@@ -2657,6 +2657,66 @@ test('loadState preserves an ambiguous fingerprint-shaped title in a mixed accou
     assert.equal(secondLoad.finished.length, 0, 'second load must issue no migration writes');
 });
 
+test('a later layout edit keeps ambiguous account entries and prunes removed entries', async () => {
+    const work = '6ab9f1eb8f7d';
+    const ambiguous = 'deadbeefcafe';
+    const accounts = [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: ambiguous, workspaceId: '015f7e6bc5ae'},
+    ];
+    const serverState = goData({
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: `go:${ambiguous}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+                {id: 'go:Removed', gaugeColumns: 1, order: ['5h'], col: 2, row: 1},
+            ],
+        }),
+    }, accounts);
+    const log = installServer({serverState});
+    await store.loadState();
+    assert.deepEqual(
+        JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id),
+        [`go:${work}`, `go:${ambiguous}`, 'go:Removed']);
+
+    await store.saveLayoutColumns(2);
+    const layoutWrite = log.finished.filter(entry => entry.path === '/api/layout').at(-1);
+    const ids = layoutWrite.payload.layout.providers.map(provider => provider.id);
+    assert.ok(ids.includes(`go:${ambiguous}`), 'preserve the ambiguous legacy layout entry');
+    assert.ok(ids.includes(`go:${work}`), 'keep the current fingerprint card');
+    assert.ok(!ids.includes('go:Removed'), 'prune a removed non-ambiguous account');
+    assert.deepEqual(
+        JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id), ids);
+});
+
+test('loadState prunes stale hidden entries with only an ambiguous account', async () => {
+    const title = 'deadbeefcafe';
+    const account = {index: 1, title, workspaceId: '015f7e6bc5ae'};
+    const serverState = goData({
+        'hidden-accounts': [`go:${title}`, 'go:Removed'],
+        'topbar-metrics': [`go:${title}:7d`, 'go:Removed:5h'],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [{id: `go:${title}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0}],
+        }),
+    }, [account]);
+    const log = installServer({serverState});
+    await store.loadState();
+    assert.deepEqual(state.settings['hidden-accounts'], [`go:${title}`]);
+    assert.deepEqual(state.settings['topbar-metrics'], [`go:${title}:7d`]);
+    assert.deepEqual(
+        JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id),
+        [`go:${title}`]);
+    assert.deepEqual(log.finished.map(entry => entry.payload.key), ['hidden-accounts', 'topbar-metrics']);
+
+    const secondState = structuredClone(serverState);
+    secondState.settings = structuredClone(state.settings);
+    const secondLoad = installServer({serverState: secondState});
+    await store.loadState();
+    assert.equal(secondLoad.finished.length, 0, 'second load must issue no migration writes');
+});
+
 test('loadState migrates duplicate-title and sanitizer-collision ids end to end', async () => {
     // The plain settings endpoint rejects popup-layout, as the real one does.
     const fail = entry => entry.path === '/api/settings' && entry.payload?.key === 'popup-layout';
