@@ -647,6 +647,11 @@ export function planLayoutImport(text, {
             next.gaugeColumns = normalizeLayoutColumns(saved.gaugeColumns, columns);
             if (Array.isArray(saved.order))
                 next.order = [...saved.order];
+            // The saved position was fitted to the old width.  Drop it so the
+            // packer places the card by its restored shape instead of keeping
+            // coordinates that may collide or leave gaps.
+            delete next.col;
+            delete next.row;
         }
         const imported = importedEntries.get(provider.id);
         const hasTitleField = Boolean(imported

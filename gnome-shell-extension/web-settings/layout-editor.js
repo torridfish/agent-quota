@@ -131,6 +131,19 @@ export function withPendingCardTitles(layout, drafts = []) {
     return drafts.reduce((next, {id, title}) => setProviderTitle(next, id, title), layout);
 }
 
+/**
+ * Begin a pointer interaction that will rebuild or replace the panel.  The
+ * drag handlers preventDefault on pointerdown, which suppresses focus
+ * transfer, so a focused label field would neither blur nor fire change;
+ * without this flush the typed label is silently lost.
+ */
+export function beginDragWithPendingTitlesIn(document, flushCardTitles) {
+    flushCardTitles();
+    const focused = document.activeElement;
+    if (focused?.classList?.contains('card-title-input'))
+        focused.blur();
+}
+
 /** The JSON written by the Export button, including labels still being typed. */
 export function layoutExportJson(layout, drafts = []) {
     return JSON.stringify(withPendingCardTitles(layout, drafts), null, 2);
@@ -568,6 +581,7 @@ export function renderLayout(container) {
         if (event.button !== 0)
             return;
         event.preventDefault();
+        beginDragWithPendingTitles();
         const scale = Number(canvas.dataset.scale) || 1;
         let columns = layout.columns;
         // Draw outside the scroll container so the preview stays visible.
@@ -620,6 +634,7 @@ export function renderLayout(container) {
         if (event.button !== 0 || event.target.closest('button, .layout-resize-handle, .layout-gauge'))
             return;
         event.preventDefault();
+        beginDragWithPendingTitles();
         const scale = Number(canvas.dataset.scale) || 1;
         const startX = event.clientX;
         const startY = event.clientY;
@@ -686,6 +701,7 @@ export function renderLayout(container) {
             return;
         event.preventDefault();
         event.stopPropagation();
+        beginDragWithPendingTitles();
         const scale = Number(canvas.dataset.scale) || 1;
         const cardRect = card.getBoundingClientRect();
         const maxCols = Math.max(1, Math.min(layout.columns, Math.max(1, gridProvider.order.length)));
@@ -716,6 +732,7 @@ export function renderLayout(container) {
     const startGaugeDrag = (event, element, gridProvider, gauge) => {
         event.preventDefault();
         event.stopPropagation();
+        beginDragWithPendingTitles();
         const scale = Number(canvas.dataset.scale) || 1;
         const rect = canvas.getBoundingClientRect();
         const cardElement = element.closest('.layout-card');
@@ -824,6 +841,7 @@ export function renderLayout(container) {
         if (event.button !== 0)
             return;
         event.preventDefault();
+        beginDragWithPendingTitles();
         const startX = event.clientX;
         const startY = event.clientY;
         const span = providerGridSpan(
@@ -883,6 +901,7 @@ export function renderLayout(container) {
         if (event.button !== 0)
             return;
         event.preventDefault();
+        beginDragWithPendingTitles();
         const startX = event.clientX;
         const startY = event.clientY;
         const cardElement = canvas.querySelector(`.layout-card[data-provider="${providerId}"]`);
@@ -1105,6 +1124,11 @@ export function renderLayout(container) {
                 input.value = setCardTitle(row.dataset.provider, input.value);
         }
     };
+
+    // See beginDragWithPendingTitles above: the drag handlers swallow focus,
+    // so every pointerdown that rebuilds the panel flushes labels first.
+    const beginDragWithPendingTitles = () =>
+        beginDragWithPendingTitlesIn(document, flushCardTitles);
 
     // Custom labels are edited here rather than on the scaled canvas: a text
     // field there would shrink with the preview and fight the drag handlers.

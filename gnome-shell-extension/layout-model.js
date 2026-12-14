@@ -22,15 +22,22 @@ export const MAX_CARD_TITLE_LENGTH = 120;
 export function normalizeCardTitle(value) {
     if (typeof value !== 'string')
         return '';
-    const characters = Array.from(value.replace(/[\u0000-\u001f\u007f]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim())
-        // A lone surrogate is not valid text; drop it instead of storing it.
+    // Drop lone surrogates first so the removed characters cannot leave
+    // double spaces behind, and trim after slicing so the length bound can
+    // neither create a trailing space nor diverge from validate_layout in
+    // settings_server.py.
+    const cleaned = Array.from(value)
         .filter(character => {
             const code = character.codePointAt(0);
             return code < 0xd800 || code > 0xdfff;
-        });
-    return characters.slice(0, MAX_CARD_TITLE_LENGTH).join('');
+        })
+        .join('')
+        .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    // The bound counts code points, so slice the character array, never the
+    // UTF-16 string.
+    return Array.from(cleaned).slice(0, MAX_CARD_TITLE_LENGTH).join('').trim();
 }
 
 // Only the settings previews use this value in their metric map.

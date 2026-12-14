@@ -1683,7 +1683,7 @@ select { min-width: 160px; cursor: pointer; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.card-title-input { grid-column: 1 / -1; width: 100%; min-height: 36px; }
+.card-title-row input.card-title-input { grid-column: 1 / -1; width: 100%; min-height: 36px; }
 
 /* Unscaled card controls (narrow screens) */
 .card-rows { display: grid; gap: 4px; }

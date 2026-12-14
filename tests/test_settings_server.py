@@ -140,6 +140,18 @@ class LayoutValidationTests(unittest.TestCase):
         # An empty override is not stored: the card keeps its derived label.
         self.assertNotIn("title", providers[1])
 
+    def test_custom_card_title_stays_a_single_trimmed_line_at_any_length(self) -> None:
+        # The page normalizes the same value, so both sides must agree: no
+        # trailing space, no doubled space, at the bound and below it.  A lone
+        # surrogate is rejected outright (see the invalid-title test); the page
+        # drops it before saving, so the server never sees one here.
+        for text, expected in (("a" * 118 + "  b", "a" * 118 + " b"),):
+            with self.subTest(text=text):
+                raw = server.validate_layout({"columns": 3, "providers": [
+                    {"id": "copilot", "gaugeColumns": 1, "order": [], "title": text}]},
+                    {"copilot"})
+                self.assertEqual(json.loads(raw)["providers"][0]["title"], expected)
+
     def test_layout_rejects_invalid_custom_card_titles(self) -> None:
         # The settings page normalises the same value, so both bounds must match.
         match = re.search(

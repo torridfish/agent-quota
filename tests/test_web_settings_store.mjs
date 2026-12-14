@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
 
 // store.js reads window/document at call time and api.js reads the token at
@@ -19,7 +20,7 @@ const {previewSetting, previewedSettings, clearPreview, hasPreview} = store;
 // The editor module runs its module-level bookkeeping on import and only
 // touches the DOM inside its render functions, so its pure helpers load here.
 const {createEditHistory} = await import('../gnome-shell-extension/web-settings/edit-history.js');
-const {snapshot, cardWidthControls, cardDisplayTitle, cardTitleEdit, cardTitleKeyAction, committedCardTitle, layoutExportJson, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
+const {snapshot, cardWidthControls, cardDisplayTitle, cardTitleEdit, cardTitleKeyAction, beginDragWithPendingTitlesIn, committedCardTitle, layoutExportJson, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -1940,6 +1941,53 @@ test('a threshold edit that moves its sibling is one /api/settings/batch request
     assert.deepEqual(log.finished[0].payload.settings, edits);
 });
 
+test('beginDragWithPendingTitlesIn flushes and blurs the focused label field', () => {
+    // startCardDrag and its siblings preventDefault on pointerdown, which
+    // suppresses focus transfer; the flush must run before the interaction
+    // rebuilds the panel, or the typed label is silently lost.
+    const beginDragWithPendingTitles = flush =>
+        beginDragWithPendingTitlesIn(document, flush);
+    let blurCount = 0;
+    let flushed = null;
+    const focused = {
+        classList: {contains: name => name === 'card-title-input'},
+        blur: () => blurCount += 1,
+    };
+    document.activeElement = focused;
+    const flushCardTitles = () => { flushed = 'flushed'; };
+    beginDragWithPendingTitles(flushCardTitles);
+    assert.equal(flushed, 'flushed');
+    assert.equal(blurCount, 1);
+    // A focused element outside the label fields is left alone.
+    document.activeElement = {classList: {contains: () => false}, blur: () => blurCount += 10};
+    beginDragWithPendingTitles(flushCardTitles);
+    assert.equal(blurCount, 1);
+    document.activeElement = undefined;
+});
+
+test('every drag start flushes pending labels and the label field keeps full width', () => {
+    const editorSource = readFileSync(
+        new URL('../gnome-shell-extension/web-settings/layout-editor.js', import.meta.url), 'utf8');
+    const cssSource = readFileSync(
+        new URL('../gnome-shell-extension/web-settings/settings.css', import.meta.url), 'utf8');
+    // All six pointerdown handlers that rebuild or replace the panel flush the
+    // label fields first: preventingDefault on pointerdown suppresses focus
+    // transfer, so the field would neither blur nor fire change on its own.
+    const handlers = ['grip', 'startCardDrag', 'startCardResize', 'startGaugeDrag',
+        'startTrayProviderDrag', 'startTrayGaugeDrag'];
+    for (const handler of handlers) {
+        const start = editorSource.indexOf(`const ${handler} = `) >= 0
+            ? editorSource.indexOf(`const ${handler} = `)
+            : editorSource.indexOf(`${handler}.addEventListener('pointerdown'`);
+        assert.ok(start >= 0, handler);
+        const body = editorSource.slice(start, start + 900);
+        assert.match(body, /beginDragWithPendingTitles\(\)/, handler);
+    }
+    // input[type="text"] caps width at 320px with a higher-specificity
+    // selector; the label field must out-specify it to fill the tray column.
+    assert.match(cssSource, /\.card-title-row input\.card-title-input \{[^}]*width: 100%/);
+});
+
 test('export applies a label that is still being typed', () => {
     const layout = {
         version: 1, columns: 3,
@@ -2040,7 +2088,7 @@ test('planLayoutImport applies positions only and never selects providers', () =
 test('a partial import keeps current labels and gauge state for cards it omits', () => {
     const metrics = new Map([['claude', ['5h', '7d']], ['codex', ['5h', '7d']]]);
     const currentLayout = {version: 1, columns: 3, providers: [
-        {id: 'claude', gaugeColumns: 1, order: ['7d'], title: 'Claude work'},
+        {id: 'claude', gaugeColumns: 1, order: ['7d'], col: 2, row: 3, title: 'Claude work'},
         {id: 'codex', gaugeColumns: 2, order: ['5h', '7d'], title: 'Codex work'},
     ]};
     const options = {
@@ -2059,6 +2107,10 @@ test('a partial import keeps current labels and gauge state for cards it omits',
     // Codex is in the file without a title: the file order wins, the label stays.
     assert.equal(at('codex').title, 'Codex work');
     assert.deepEqual(at('codex').order, ['7d', '5h']);
+    // An unlisted card drops its parse-time coordinates (parseLayout already
+    // packed it once at its default shape), so the packer places it by the
+    // restored shape instead of pinning it to a stale cell.
+    assert.deepEqual([at('claude').col, at('claude').row], [2, 0]);
     // A title that the file does carry wins over the current one.
     const titled = store.planLayoutImport(JSON.stringify({providers: [
         {id: 'codex', col: 0, row: 0, gaugeColumns: 2, order: ['5h', '7d'], title: 'Imported'},
