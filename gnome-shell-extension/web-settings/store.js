@@ -1141,14 +1141,21 @@ function rollbackApplied(applied) {
     state.layout = buildLayout();
 }
 
+/**
+ * Save one provider secret.  Like every settings write this goes through the
+ * queue, so `pending` and `editEpoch` cover it: a /api/state read that started
+ * before the secret was written must not be applied over the result.
+ */
 export async function saveSecret(provider, key, value) {
     setSaving(1);
     let succeeded = false;
     try {
-        const response = await api.secret(provider, key, value);
-        state.data.secrets[provider] = response.configured;
-        succeeded = true;
-        return response.configured;
+        return await enqueue(async () => {
+            const response = await api.secret(provider, key, value);
+            state.data.secrets[provider] = response.configured;
+            succeeded = true;
+            return response.configured;
+        });
     } catch (error) {
         showToast(error.message, true);
         throw error;
@@ -1157,35 +1164,42 @@ export async function saveSecret(provider, key, value) {
     }
 }
 
-/** Replace the saved OpenCode Go account list (keys are never returned). */
+/**
+ * Replace the saved OpenCode Go account list (keys are never returned).
+ * Queued with the settings writes for the same reason as saveSecret: a
+ * /api/state read that started before this save may carry the old list, and
+ * it must not hydrate over the saved one (issue #49).
+ */
 export async function saveGoAccounts(accounts, expected = null) {
     setSaving(1);
     let succeeded = false;
     try {
-        const response = await api.goAccounts(accounts, expected);
-        // The accounts before the save, or null when go.conf was unreadable.
-        const previousIds = state.data.goAccountsError ? null
-            : (state.data.goAccounts ?? []).map(account => account.workspaceId).filter(Boolean);
-        state.data.goAccounts = response.accounts;
-        state.data.goAccountsError = null;
-        // The account list decides which OpenCode Go cards exist.
-        state.layout = buildLayout();
-        // Forget hidden entries of accounts that are gone (see
-        // prunedHiddenAccounts).  The entries are first pruned against the
-        // accounts before the save: entries that already showed every
-        // account (go.conf changed outside this page, or a failed write)
-        // must not hide an account that was shown when one is added or
-        // renamed.  saveSetting reports its own failure.
-        const configured = state.settings['hidden-accounts'] ?? [];
-        const current = previousIds === null ? configured
-            : prunedHiddenAccounts('go', previousIds, configured);
-        const pruned = prunedHiddenAccounts(
-            'go', (response.accounts ?? []).map(account => account.workspaceId).filter(Boolean),
-            current);
-        if (!sameValue(pruned, configured))
-            saveSetting('hidden-accounts', pruned).catch(() => {});
-        succeeded = true;
-        return response.accounts;
+        return await enqueue(async () => {
+            const response = await api.goAccounts(accounts, expected);
+            // The accounts before the save, or null when go.conf was unreadable.
+            const previousIds = state.data.goAccountsError ? null
+                : (state.data.goAccounts ?? []).map(account => account.workspaceId).filter(Boolean);
+            state.data.goAccounts = response.accounts;
+            state.data.goAccountsError = null;
+            // The account list decides which OpenCode Go cards exist.
+            state.layout = buildLayout();
+            // Forget hidden entries of accounts that are gone (see
+            // prunedHiddenAccounts).  The entries are first pruned against the
+            // accounts before the save: entries that already showed every
+            // account (go.conf changed outside this page, or a failed write)
+            // must not hide an account that was shown when one is added or
+            // renamed.  saveSetting reports its own failure.
+            const configured = state.settings['hidden-accounts'] ?? [];
+            const current = previousIds === null ? configured
+                : prunedHiddenAccounts('go', previousIds, configured);
+            const pruned = prunedHiddenAccounts(
+                'go', (response.accounts ?? []).map(account => account.workspaceId).filter(Boolean),
+                current);
+            if (!sameValue(pruned, configured))
+                saveSetting('hidden-accounts', pruned).catch(() => {});
+            succeeded = true;
+            return response.accounts;
+        });
     } catch (error) {
         showToast(error.message, true);
         throw error;
