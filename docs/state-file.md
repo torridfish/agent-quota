@@ -46,8 +46,10 @@ Behavior both modes share:
   the exit code stays `0`.
 - Exit codes: `0` when the file was written (or the loop ended normally),
   `2` when the file could not be written (missing directory, permission
-  refused). The message goes to stderr, and the previous file, if any, stays
-  intact.
+  refused, or a target that is not a file such as `.` or `/`). The message
+  goes to stderr, and the previous file, if any, stays intact. An empty
+  `--write-state` value is rejected the same way rather than silently
+  falling back to table output.
 - `--interval SECS` takes a minimum of 1. It requires `--write-state`, and
   `--write-state` cannot be combined with `--json`, `--watch`, or a
   subcommand. Rounds are scheduled against a monotonic deadline: `SECS` is the
@@ -174,7 +176,9 @@ Field notes:
   by its own name, and auxiliary caches such as `copilot_user.json` (username
   metadata, one-hour lifetime) are never used as a card's freshness source.
   `null` when the fetch used no cache at all (it failed before reading or
-  writing one).
+  writing one). If writing the cache fails, the provider warns once on
+  stderr and its freshness uses the fetch time, not the stale mtime of the
+  file left on disk.
 - `age_seconds` is measured when the payload is written. A reader must add the
   time since `generated_at` to get the data age at read time; the waybar
   example shows how. A stopped writer otherwise leaves a frozen, fresh-looking
@@ -188,17 +192,20 @@ Field notes:
   validated with finite checks: a balance that is not a finite number renders
   as `0`, valid balances keep their decimal precision (`12345.67` is not
   rounded), and a malformed or non-finite percentage becomes JSON `null`
-  instead of escaping into the payload. The writer uses `allow_nan=False`, so
-  a non-standard JSON number fails the write rather than reaching the file.
+  instead of escaping into the payload. Absurd magnitudes (an exponent above
+  1000, or more than 1000 digits) are rejected and render as `0`, so a
+  hostile `1e999999999` cannot exhaust memory. The writer uses
+  `allow_nan=False`, so a non-standard JSON number fails the write rather
+  than reaching the file.
 - `metrics[].reset`: a short human countdown (`4h19′`) as the CLI renders it.
 - No credentials: cookies, API keys, and tokens never appear in the payload.
-  Every string in the payload, including metric text and nested identity
-  values, receives a final redaction pass. A provider that knows its own
-  credential removes the exact value from response-derived text at the
-  boundary, before formatting or caching: Z.ai scrubs the whole response (so
-  `data.level` and unknown `limits[].type` cannot reach the plan or a metric
-  label in a formatted or case-changed shape) and scrubs again when reading a
-  cache written by an earlier version.
+  Every string in the payload, including metric text, nested identity values,
+  and dictionary keys, receives a final redaction pass. A provider that knows
+  its own credential removes the exact value from response-derived text at the
+  boundary, before formatting or caching: Z.ai scrubs the whole response
+  (values and keys, so `data.level` and unknown `limits[].type` cannot reach
+  the plan or a metric label in a formatted or case-changed shape) and scrubs
+  again when reading a cache written by an earlier version.
 
 ## Example consumer
 

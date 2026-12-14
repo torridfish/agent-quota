@@ -282,7 +282,7 @@ If the widget layout ever throws while rendering, the popup shows a plain "Canno
 
 ## Caching
 
-Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai, OpenCode Go, OpenCode Zen and Gemini. Concurrent runs coordinate through `.updating` marker files.
+Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai, OpenCode Go, OpenCode Zen and Gemini. Concurrent runs coordinate through `.updating` marker files. If a cache write fails, the CLI warns once on stderr and the reported freshness still uses the fetch time.
 
 ## Privacy
 
@@ -290,7 +290,7 @@ Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache 
 - API keys live only in `~/.config/agent-quota/*.conf` with restrictive permissions.
 - The GNOME settings page is served only on `127.0.0.1`, requires a per-launch token, and never exposes saved secret values.
 - `agent-quota` reads a small set of known credential, cache, and config locations. It does not crawl the filesystem or scan shell history.
-- `--json` and `--write-state` expose quota data only; neither includes credentials. Providers report HTTP status and reason without copying response bodies, a provider removes its own credential from response metadata before formatting or caching, and every string in a payload (errors, identities, metric text) receives a final redaction pass before output.
+- `--json` and `--write-state` expose quota data only; neither includes credentials. Providers report HTTP status and reason without copying response bodies, a provider removes its own credential from response metadata (values and keys) before formatting or caching, and every string in a payload (errors, identities, metric text, dictionary keys) receives a final redaction pass before output.
 
 ## Development
 
