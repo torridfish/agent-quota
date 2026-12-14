@@ -415,6 +415,205 @@ export function poolCardIds(key, pools, accountSuffixes = null, hints = null) {
 }
 
 /**
+ * Rename plan for remembered pool names that the backend renamed when its
+ * naming rule changed (an unknown group moved from its first word to its full
+ * title).  `remembered` are the pool names stored in the provider's
+ * `pool-options`; `fresh` are the pool names it reports now.
+ *
+ * An old name is migrated only when it is gone from `fresh`, is a single word
+ * (the historic unknown-group abbreviation), exactly one fresh name starts
+ * with `<old> ` at a word boundary, and that fresh name has no entry of its
+ * own.  Anything ambiguous is left alone, so two pools are never merged.
+ * Returns a Map from the old raw name to the new raw name.
+ */
+export function poolNameMigrations(remembered, fresh) {
+    const freshList = [...new Set((fresh ?? []).map(String).filter(Boolean))];
+    const freshSet = new Set(freshList);
+    const rememberedAll = new Set((remembered ?? []).map(String).filter(Boolean));
+    const migrations = new Map();
+    const claimed = new Set();
+    for (const old of [...rememberedAll].sort()) {
+        if (freshSet.has(old))
+            continue;
+        if (old.split(/\s+/).length !== 1)
+            continue;
+        const matches = freshList.filter(name =>
+            !claimed.has(name) && !rememberedAll.has(name)
+            && name.startsWith(`${old} `));
+        if (matches.length !== 1)
+            continue;
+        migrations.set(old, matches[0]);
+        claimed.add(matches[0]);
+    }
+    return migrations;
+}
+
+/**
+ * Saved pool settings after applying `poolNameMigrations` for every provider
+ * in `freshPoolsByKey` (`{key: [pool, ...]}` reported this refresh):
+ * `pool-options` entries and `hidden-pools` entries are renamed, and saved
+ * layout card ids `key:<old suffix>` (or composed `key:<account>@<old>`) are
+ * renamed while keeping their title, order and position.  An entry whose
+ * target id already exists is dropped (the target keeps its own settings).
+ * A renamed `pool-options` entry loses its `suffix` because the id is
+ * re-resolved for the new name.
+ *
+ * `layoutRaw`/`poolOptions`/`hiddenEntries` are the stored shapes (JSON string
+ * and string arrays).  `metricEntries` may carry `hidden-metrics`,
+ * `metric-options` and `topbar-metrics`: their labels start with the pool
+ * name (`Aurora 5h`), so a renamed pool renames them too, and a card's saved
+ * gauge order follows.  Returns the inputs unchanged when no provider needs a
+ * rename.
+ */
+export function migratePoolNameSettings(
+    layoutRaw, poolOptions, hiddenEntries, freshPoolsByKey = {}, metricEntries = {},
+) {
+    const stored = [];
+    const rememberedByKey = new Map();
+    for (const raw of poolOptions ?? []) {
+        let option = null;
+        try {
+            option = JSON.parse(raw);
+        } catch (_error) {
+            option = null;
+        }
+        stored.push({raw, option});
+        if (!option || typeof option.key !== 'string' || typeof option.pool !== 'string'
+            || !option.key || !option.pool)
+            continue;
+        let names = rememberedByKey.get(option.key);
+        if (!names) {
+            names = [];
+            rememberedByKey.set(option.key, names);
+        }
+        if (!names.includes(option.pool))
+            names.push(option.pool);
+    }
+    const plans = new Map();
+    for (const [key, fresh] of Object.entries(freshPoolsByKey ?? {})) {
+        const migrations = poolNameMigrations(rememberedByKey.get(key) ?? [], fresh);
+        if (migrations.size)
+            plans.set(key, migrations);
+    }
+    if (!plans.size) {
+        return {
+            layout: layoutRaw,
+            options: poolOptions,
+            hidden: hiddenEntries,
+            metrics: metricEntries,
+        };
+    }
+
+    const options = [];
+    for (const {raw, option} of stored) {
+        const target = option && typeof option.key === 'string'
+            ? plans.get(option.key)?.get(option.pool) : undefined;
+        if (!target) {
+            options.push(raw);
+            continue;
+        }
+        const {suffix: _suffix, ...rest} = option;
+        options.push(JSON.stringify({...rest, pool: target}));
+    }
+    const hidden = [];
+    for (const raw of hiddenEntries ?? []) {
+        let entry = null;
+        try {
+            entry = JSON.parse(raw);
+        } catch (_error) {
+            entry = null;
+        }
+        const target = entry && typeof entry.key === 'string'
+            ? plans.get(entry.key)?.get(entry.pool) : undefined;
+        hidden.push(target ? JSON.stringify({...entry, pool: target}) : raw);
+    }
+
+    // Rename a metric label that a pool rename moved: `Aurora 5h` becomes
+    // `Aurora models 5h` in a `key:label` entry, a pinned
+    // `key:<scope>:<label>` entry, or a card's saved order.
+    const renameLabel = (key, label) => {
+        const plan = plans.get(key);
+        if (!plan)
+            return null;
+        for (const [oldPool, newPool] of plan) {
+            if (label === oldPool || label.startsWith(`${oldPool} `))
+                return `${newPool}${label.slice(oldPool.length)}`;
+        }
+        return null;
+    };
+    const renameMetricEntry = raw => {
+        const text = String(raw ?? '');
+        const separator = text.indexOf(':');
+        if (separator <= 0)
+            return raw;
+        const key = text.slice(0, separator);
+        const rest = text.slice(separator + 1);
+        const scopeEnd = rest.lastIndexOf(':');
+        const prefix = scopeEnd >= 0 ? rest.slice(0, scopeEnd + 1) : '';
+        const label = scopeEnd >= 0 ? rest.slice(scopeEnd + 1) : rest;
+        const renamed = renameLabel(key, label);
+        return renamed === null ? raw : `${key}:${prefix}${renamed}`;
+    };
+    const metricSettings = {};
+    for (const [listKey, entries] of Object.entries(metricEntries ?? {}))
+        metricSettings[listKey] = (entries ?? []).map(renameMetricEntry);
+
+    let layout = layoutRaw;
+    const parsed = parseLayoutObject(layoutRaw);
+    if (parsed) {
+        const ids = new Set(parsed.providers
+            .map(entry => (typeof entry?.id === 'string' ? entry.id : ''))
+            .filter(Boolean));
+        let changed = false;
+        const providers = [];
+        for (const entry of parsed.providers) {
+            const id = typeof entry?.id === 'string' ? entry.id : '';
+            const separator = id.indexOf(':');
+            const plan = separator > 0 ? plans.get(id.slice(0, separator)) : null;
+            if (!plan) {
+                providers.push(entry);
+                continue;
+            }
+            const key = id.slice(0, separator);
+            const suffix = id.slice(separator + 1);
+            const at = suffix.lastIndexOf('@');
+            const tail = at > 0 ? suffix.slice(at + 1) : suffix;
+            let target = null;
+            for (const [oldPool, newPool] of plan) {
+                if (tail === sanitizeLayoutSuffix(oldPool)) {
+                    target = at > 0
+                        ? `${key}:${suffix.slice(0, at + 1)}${sanitizeLayoutSuffix(newPool)}`
+                        : `${key}:${sanitizeLayoutSuffix(newPool)}`;
+                    break;
+                }
+            }
+            if (!target || target === id) {
+                providers.push(entry);
+                continue;
+            }
+            if (ids.has(target))
+                continue;  // the target keeps its own card
+            ids.delete(id);
+            ids.add(target);
+            changed = true;
+            const next = {...entry, id: target};
+            if (Array.isArray(entry.order)) {
+                next.order = entry.order.map(label => {
+                    if (typeof label !== 'string')
+                        return label;
+                    const renamed = renameLabel(key, label);
+                    return renamed === null ? label : renamed;
+                });
+            }
+            providers.push(next);
+        }
+        if (changed)
+            layout = JSON.stringify({...parsed, providers});
+    }
+    return {layout, options, hidden, metrics: metricSettings};
+}
+
+/**
  * Distinct pool names across `poolOptions` (`{key, pool, workspace?}` objects),
  * in first-appearance order.  This is the provider's identity namespace: the
  * ids poolCardIds builds come from it, so membership filtering never changes

@@ -142,6 +142,28 @@ class UnknownGroupStabilityTests(unittest.TestCase):
         self.assertEqual(pools(["Premium Models", "Premium Extended"]),
                          {"Premium Models", "Premium Extended"})
         self.assertEqual(pools(["Premium Extended"]), {"Premium Extended"})
+        # The gauge labels follow the same stable names.
+        from agent_quota import _adapt_gemini
+
+        def labels(names):
+            payload = {"groups": [
+                {"name": name,
+                 "buckets": [{"window": "5h", "remaining_fraction": 0.5}]}
+                for name in names
+            ]}
+            return [metric.label for metric in
+                    _adapt_gemini({"groups": _parse_usage(payload)})]
+
+        self.assertEqual(labels(["Premium Models"]), ["Premium Models 5h"])
+        self.assertEqual(labels(["Premium Extended"]), ["Premium Extended 5h"])
+
+    def test_unknown_pool_name_depends_only_on_the_title(self) -> None:
+        # The rule is pure: no other group of the refresh can change it.
+        from providers.antigravity import _unknown_pool_name
+
+        self.assertEqual(_unknown_pool_name("Premium Models"), "Premium Models")
+        self.assertEqual(_unknown_pool_name("  Premium   Models "), "Premium Models")
+        self.assertEqual(_unknown_pool_name(""), "Quota")
 
     def test_identical_titles_get_distinct_stable_pools(self) -> None:
         payload = {"groups": [

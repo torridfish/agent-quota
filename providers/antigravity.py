@@ -417,6 +417,17 @@ def _short_group_name(display_name: str) -> str:
     return display_name.strip().split()[0] if display_name.strip() else "Quota"
 
 
+def _unknown_pool_name(display_name: str) -> str:
+    """Stable pool name of an unknown group: its full normalized title.
+
+    The name must depend on the group's own title alone.  A per-refresh
+    decision (first word when nothing collides, full title when it does)
+    lets a group inherit another group's saved card as soon as the CLI list
+    changes, so unknown groups always use the whole title.
+    """
+    return " ".join(str(display_name or "").split()) or "Quota"
+
+
 def _group_pool_prefixes(groups: list[dict]) -> list[str]:
     """Stable pool name per source group, unique among unknown groups.
 
@@ -452,9 +463,11 @@ def _group_pool_prefixes(groups: list[dict]) -> list[str]:
             continue
         base = _short_group_name(name)
         if _known_quota_pool(base) is not None:
+            # The first word IS a canonical pool name: the group joins that
+            # pool, a rule that also depends only on its own title.
             candidates.append((base, False))
             continue
-        candidates.append((" ".join(name.split()) or "Quota", True))
+        candidates.append((_unknown_pool_name(name), True))
 
     # A literal name that appears once is reserved: generating `Premium#1` for
     # two identical titles must not duplicate a third group literally named

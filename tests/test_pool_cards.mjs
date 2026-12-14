@@ -25,7 +25,9 @@ const {
     parseLayoutAtColumns,
     poolCardIds,
     refreshPoolOptionSuffixes,
+    migratePoolNameSettings,
     poolCardKey,
+    poolNameMigrations,
     poolSplitKeys,
     poolCardHints,
     poolSuffixHints,
@@ -1421,4 +1423,82 @@ test('the tray does not offer hidden pools of hidden accounts (round 9)', () => 
         restorableHiddenPools(unscoped).map(entry => entry.workspace ?? ''),
         [''],
     );
+});
+
+// ---- Round 11: backend pool rename upgrade path ----
+
+test('saved cards follow a backend pool-name change (round 11)', () => {
+    // Unknown groups moved from their first word to the full title.  An old
+    // single-word name is migrated only when exactly one new pool extends it.
+    assert.deepEqual(
+        [...poolNameMigrations(['Aurora'], ['Aurora models'])],
+        [['Aurora', 'Aurora models']],
+    );
+    // Ambiguous: two new pools extend the old name -> nothing is renamed.
+    assert.deepEqual(
+        [...poolNameMigrations(['Aurora'], ['Aurora models', 'Aurora extended'])],
+        [],
+    );
+    // A multi-word old name is not a historical abbreviation.
+    assert.deepEqual(
+        [...poolNameMigrations(['Aurora models'], ['Aurora models extra'])],
+        [],
+    );
+    // The new name already has remembered entries of its own.
+    assert.deepEqual(
+        [...poolNameMigrations(['Aurora', 'Aurora models'], ['Aurora models'])],
+        [],
+    );
+
+    const layout = JSON.stringify({columns: 3, providers: [
+        {id: 'claude', order: ['5h']},
+        {id: 'gemini:Aurora', order: ['Aurora 5h'], title: 'Mine', col: 1, row: 0},
+    ]});
+    const options = [JSON.stringify({key: 'gemini', pool: 'Aurora', suffix: 'Aurora'})];
+    const hidden = [hiddenPoolEntry('gemini', 'Aurora')];
+    const migrated = migratePoolNameSettings(
+        layout, options, hidden, {gemini: ['Aurora models']});
+    const migratedLayout = JSON.parse(migrated.layout);
+    const card = migratedLayout.providers.find(provider => provider.id === 'gemini:Aurora_models');
+    assert.ok(card, 'the saved card moved to the new pool id');
+    // Its custom label, position and gauge order survive; the gauge labels
+    // themselves follow the pool name.
+    assert.equal(card.title, 'Mine');
+    assert.deepEqual(card.order, ['Aurora models 5h']);
+    assert.equal(card.col, 1);
+    assert.equal(migratedLayout.providers.some(provider => provider.id === 'gemini:Aurora'), false);
+    // The remembered pool and the hidden entry follow; the suffix is
+    // re-resolved for the new name.
+    assert.deepEqual(parsePoolOptions(migrated.options), [{key: 'gemini', pool: 'Aurora models'}]);
+    assert.deepEqual(parseHiddenPoolEntries(migrated.hidden),
+        [{key: 'gemini', pool: 'Aurora models'}]);
+    // Unrelated settings are returned untouched.
+    const untouched = migratePoolNameSettings(layout, options, hidden, {gemini: ['Gemini']});
+    assert.equal(untouched.layout, layout);
+    assert.deepEqual(untouched.options, options);
+    assert.deepEqual(untouched.hidden, hidden);
+});
+
+test('the upgraded pool card keeps its saved entry through hydrate (round 11)', () => {
+    const layout = JSON.stringify({columns: 3, providers: [
+        {id: 'claude', order: ['5h']},
+        {id: 'gemini:Aurora', order: ['Aurora 5h'], title: 'Mine'},
+    ]});
+    const migrated = migratePoolNameSettings(
+        layout,
+        [JSON.stringify({key: 'gemini', pool: 'Aurora', suffix: 'Aurora'})],
+        [],
+        {gemini: ['Aurora models']},
+    );
+    const data = baseData({
+        'popup-layout': migrated.layout,
+        'pool-options': migrated.options,
+        'metric-options': ['gemini:Aurora models 5h'],
+    });
+    hydrate(data);
+    assert.deepEqual([...poolSplitProviders()], ['gemini']);
+    const card = state.layout.providers.find(provider => provider.id === 'gemini:Aurora_models');
+    assert.ok(card, 'the migrated card renders');
+    assert.equal(card.title, 'Mine');
+    assert.deepEqual(card.order, ['Aurora models 5h']);
 });
