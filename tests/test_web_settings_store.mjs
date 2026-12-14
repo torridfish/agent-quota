@@ -3170,3 +3170,189 @@ test('loadState migrates duplicate-title and sanitizer-collision ids end to end'
             item.expected, `case ${index}`);
     }
 });
+
+// ===== Saved Codex accounts (issue #54) =====
+
+const CODEX_FP1 = 'a1b2c3d4e5f6';
+const CODEX_FP2 = 'b2c3d4e5f6a1';
+const CODEX_WORK = `codex:${CODEX_FP1}`;
+const CODEX_HOME = `codex:${CODEX_FP2}`;
+
+function codexData(extra = {}, accounts = [
+    {index: 1, title: 'Work', workspaceId: CODEX_FP1},
+    {index: 2, title: 'Home', workspaceId: CODEX_FP2},
+], providers = ['claude', 'codex']) {
+    const data = baseData({
+        providers,
+        'provider-order': ['claude', 'codex', 'zai'],
+        'metric-options': ['claude:5h', 'codex:5h', 'codex:7d'],
+        'hidden-accounts': [],
+        ...extra,
+    });
+    data.providers = [
+        {id: 'claude', title: 'Claude'},
+        {id: 'codex', title: 'Codex'},
+        {id: 'zai', title: 'Z.ai'},
+    ];
+    data.codexAccounts = accounts;
+    return data;
+}
+
+test('saved Codex accounts give one card per account with stable fingerprint ids', () => {
+    hydrate(codexData());
+    assert.deepEqual(store.accountOptions('codex'),
+        [{id: CODEX_FP1, label: 'Work'}, {id: CODEX_FP2, label: 'Home'}]);
+    const cards = store.accountCards('codex');
+    assert.deepEqual(cards.map(card => card.id), [CODEX_WORK, CODEX_HOME]);
+    assert.deepEqual(store.layoutCards().filter(card => card.providerId === 'codex')
+        .map(card => card.id), [CODEX_WORK, CODEX_HOME]);
+    // Saved accounts replace the remembered workspace cards of the browser sign-in.
+    assert.ok(!store.layoutCards().some(card => card.id.startsWith('codex:ws-')));
+});
+
+test('a Codex account rename keeps its layout card id', () => {
+    hydrate(codexData());
+    const before = store.accountCards('codex').map(card => card.id);
+    hydrate(codexData({}, [
+        {index: 1, title: 'Office', workspaceId: CODEX_FP1},
+        {index: 2, title: 'Home', workspaceId: CODEX_FP2},
+    ]));
+    assert.deepEqual(store.accountCards('codex').map(card => card.id), before);
+});
+
+test('without saved accounts Codex falls back to the workspace cards', () => {
+    const data = codexData({'codex-workspaces': []}, [], ['claude', 'codex']);
+    data.workspaces = [{id: 'ws-a', label: 'Business · me@example.com'}];
+    hydrate(data);
+    assert.deepEqual(store.accountOptions('codex'), []);
+    assert.deepEqual(store.layoutCards().filter(card => card.providerId === 'codex')
+        .map(card => card.id), ['codex:ws-a']);
+    assert.deepEqual(store.enabledCardIds(), ['claude', 'codex:ws-a']);
+});
+
+test('an unreadable codex.conf prunes nothing and keeps the workspace cards', () => {
+    const data = codexData({}, []);
+    data.workspaces = [{id: 'ws-a', label: 'Business'}];
+    data.codexAccountsError = 'codex.conf could not be read';
+    hydrate(data);
+    assert.equal(store.cardWorkspaceIds().codex, null);
+    const view = {columns: 3, providers: [{id: 'claude', gaugeColumns: 1, order: []}]};
+    const raw = JSON.stringify({columns: 3, providers: [
+        {id: CODEX_WORK, gaugeColumns: 1, order: []},
+        {id: 'codex:ws-a', gaugeColumns: 1, order: []},
+    ]});
+    assert.deepEqual(
+        store.mergeDisabledProviders(view, raw, ['claude', 'codex'],
+            store.legacyCardIds(), store.cardWorkspaceIds()).providers.map(p => p.id),
+        ['claude', CODEX_WORK, 'codex:ws-a']);
+});
+
+test('gone codex accounts are pruned, known ones kept', () => {
+    const view = {columns: 3, providers: [{id: 'claude', gaugeColumns: 1, order: []}]};
+    const raw = JSON.stringify({columns: 3, providers: [
+        {id: CODEX_WORK, gaugeColumns: 1, order: []},
+        {id: 'codex:gone', gaugeColumns: 1, order: []},
+    ]});
+    hydrate(codexData());
+    assert.deepEqual(store.cardWorkspaceIds().codex, [CODEX_FP1, CODEX_FP2]);
+    assert.deepEqual(
+        store.mergeDisabledProviders(view, raw, ['claude', 'codex'],
+            store.legacyCardIds(), store.cardWorkspaceIds()).providers.map(p => p.id),
+        ['claude', CODEX_WORK]);
+});
+
+test('toggleAccount hides and shows Codex account cards through hidden-accounts', async () => {
+    installServer();
+    hydrate(codexData());
+    await store.toggleAccount('codex', CODEX_FP2, false);
+    assert.deepEqual(state.settings['hidden-accounts'], [`codex:${CODEX_FP2}`]);
+    assert.deepEqual(
+        store.shownAccountCards('codex').map(card => card.id), [CODEX_WORK]);
+    assert.equal(store.toggleAccount('codex', CODEX_FP1, false), null);
+    await store.toggleAccount('codex', CODEX_FP2, true);
+    assert.deepEqual(state.settings['hidden-accounts'], []);
+});
+
+test('saved Codex accounts are the cards the popup enables', () => {
+    hydrate(codexData({'hidden-accounts': [`codex:${CODEX_FP2}`]}));
+    assert.deepEqual(store.enabledCardIds(), ['claude', CODEX_WORK]);
+});
+
+test('saveCodexAccounts updates the list and prunes hidden entries of gone accounts', async () => {
+    const writes = [];
+    globalThis.fetch = async (path, {body = null} = {}) => {
+        const payload = body ? JSON.parse(body) : null;
+        if (path === '/api/codex-accounts') {
+            return {ok: true, json: async () => ({accounts: [
+                {index: 1, title: 'Work', workspaceId: CODEX_FP1},
+            ]})};
+        }
+        writes.push({path, payload});
+        return {ok: true, json: async () => ({key: payload?.key, value: payload?.value, ok: true})};
+    };
+    hydrate(codexData({'hidden-accounts': [`codex:${CODEX_FP2}`, 'go:x']}));
+    await store.saveCodexAccounts([{index: 1, title: 'Work'}], []);
+    await sleep(0);
+    assert.deepEqual(state.settings['hidden-accounts'], ['go:x']);
+    assert.deepEqual(state.data.codexAccounts, [
+        {index: 1, title: 'Work', workspaceId: CODEX_FP1},
+    ]);
+    assert.deepEqual(
+        store.layoutCards().filter(card => card.providerId === 'codex').map(card => card.id),
+        [CODEX_WORK]);
+});
+
+test('cardSelectionSettings moves Codex card drops into hidden-accounts', () => {
+    hydrate(codexData());
+    const settings = store.cardSelectionSettings(['claude', CODEX_WORK]);
+    assert.deepEqual(settings['hidden-accounts'], [`codex:${CODEX_FP2}`]);
+});
+
+test('a Codex account rename keeps the exact nonempty layout card id', () => {
+    hydrate(codexData());
+    const before = store.accountCards('codex').map(card => card.id);
+    assert.deepEqual(before, [CODEX_WORK, CODEX_HOME]);
+    hydrate(codexData({}, [
+        {index: 1, title: 'Office', workspaceId: CODEX_FP1},
+        {index: 2, title: 'Home', workspaceId: CODEX_FP2},
+    ]));
+    const after = store.accountCards('codex').map(card => card.id);
+    assert.deepEqual(after, [CODEX_WORK, CODEX_HOME]);
+    assert.deepEqual(after, before);
+});
+
+test('workspace layouts survive a browser -> saved accounts -> browser round-trip', () => {
+    const view = {columns: 3, providers: []};
+    const raw = JSON.stringify({columns: 3, providers: [
+        {id: 'codex:ws-a', gaugeColumns: 2, order: ['5h', '7d'], title: 'Browser office'},
+    ]});
+    const known = ['claude', 'codex'];
+    // Browser mode: the remembered workspace card is active and saved.
+    const browserData = codexData({'codex-workspaces': []}, [], known);
+    browserData.workspaces = [{id: 'ws-a', label: 'Business'}];
+    let merged = store.mergeDisabledProviders(
+        view, raw, known, store.legacyCardIds(browserData), store.cardWorkspaceIds(browserData));
+    assert.deepEqual(merged.providers.map(provider => provider.id), ['codex:ws-a']);
+
+    // Account mode renders the account cards, but a save keeps the remembered
+    // workspace entry: cardWorkspaceIds is the union of both modes.
+    const accountData = codexData({}, undefined, known);
+    accountData.workspaces = [{id: 'ws-a', label: 'Business'}];
+    assert.deepEqual(
+        store.layoutCards(accountData).filter(card => card.providerId === 'codex')
+            .map(card => card.id),
+        [CODEX_WORK, CODEX_HOME]);
+    merged = store.mergeDisabledProviders(
+        view, JSON.stringify(merged), known,
+        store.legacyCardIds(accountData), store.cardWorkspaceIds(accountData));
+    const kept = merged.providers.find(provider => provider.id === 'codex:ws-a');
+    assert.ok(kept, 'the account-mode save pruned the browser workspace layout');
+    assert.equal(kept.title, 'Browser office');
+    assert.deepEqual(kept.order, ['5h', '7d']);
+
+    // Removing the accounts brings the workspace selection back, layout intact.
+    merged = store.mergeDisabledProviders(
+        view, JSON.stringify(merged), known,
+        store.legacyCardIds(browserData), store.cardWorkspaceIds(browserData));
+    assert.deepEqual(merged.providers.map(provider => provider.id), ['codex:ws-a']);
+});

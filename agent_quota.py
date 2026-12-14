@@ -69,10 +69,16 @@ class ProviderMeta:
 # in registration order, which is also the table row order within each section.
 PROVIDER_META: dict[str, ProviderMeta] = {
     "claude": ProviderMeta(
-        "Claude", "Claude.ai 5h / 7d subscription windows (browser cookies)", "usage"
+        "Claude",
+        "Claude.ai 5h / 7d subscription windows (browser cookies, or multiple "
+        "session keys in claude.conf)",
+        "usage",
     ),
     "codex": ProviderMeta(
-        "Codex", "ChatGPT Codex included usage limits (browser cookies)", "usage"
+        "Codex",
+        "ChatGPT Codex included usage limits (browser cookies, or multiple "
+        "accounts in codex.conf)",
+        "usage",
     ),
     "copilot": ProviderMeta(
         "Copilot",
@@ -262,6 +268,10 @@ class ProviderStatus:
     # by common.get_cached_or_fetch on the fetch thread. None when the fetch
     # failed before reading or writing any cache.
     cache: common.CacheEvent | None = None
+    # True for one card of a saved multi-account provider (Codex accounts in
+    # codex.conf, OpenCode Go keys in go.conf); a workspace card of the
+    # browser sign-in has workspace_id set but account False.
+    account: bool = False
 
 
 # ===== Adapters: provider raw dict -> Metric list =====
@@ -465,6 +475,7 @@ def _adapt_gemini(raw: dict) -> list[Metric]:
                 is_remaining=True,
                 is_blocking_period=window["is_blocking_period"],
                 constraint_group=window["constraint_group"],
+                pool=window.get("pool", ""),
             )
         )
     return metrics
@@ -559,6 +570,12 @@ def _find_nested_value(raw, keys: set[str]):
 def _plan_claude(raw: dict) -> str:
     identity = raw.get("identity") or {}
     value = identity.get("plan")
+    if value not in (None, ""):
+        # A user-chosen account title (a saved session-key account) is shown
+        # verbatim; only the plan label from the API goes through plan-name
+        # formatting.
+        if identity.get("workspace_id"):
+            return str(value)
     plan = _format_plan_value(value)
     team_name = identity.get("team_name")
     if plan == "Team" and team_name:
@@ -1294,9 +1311,9 @@ def _maybe_prompt_for_go_accounts(console: Console) -> None:
             break
         # Same first-free default as the display layer, so leaving it blank
         # never creates a duplicate title.
-        default_title = account_titles([
-            *accounts, {"title": "", "index": number}
-        ])[-1]
+        default_title = account_titles(
+            [*accounts, {"title": "", "index": number}]
+        )[-1]
         used = {account["title"] for account in accounts}
         while True:
             try:
@@ -1325,6 +1342,283 @@ def _maybe_prompt_for_go_accounts(console: Console) -> None:
         console.print(f"  [red]✗[/] {exc}")
         return
     console.print(f"  [green]✓ saved[/] [dim]{GO_CONFIG_PATH}[/]")
+
+
+def _maybe_prompt_for_codex_accounts(console: Console) -> None:
+    """Prompt for one or more Codex access tokens, each with a card title."""
+    from codex_accounts import (
+        CODEX_CONFIG_PATH,
+        MAX_ACCOUNTS,
+        account_titles,
+        check_title,
+        credential_snapshot,
+        load_saved_accounts,
+        public_accounts,
+        save_codex_accounts,
+    )
+
+    try:
+        saved = load_saved_accounts()
+    except (OSError, UnicodeDecodeError) as exc:
+        console.print(f"  [red]✗[/] could not read codex.conf: {exc}")
+        return
+    if saved:
+        console.print(
+            f"  [dim]Saved Codex accounts: {', '.join(account_titles(saved))}[/]"
+        )
+    # The page-style stale guard: a save is refused when the list the user saw
+    # is no longer the list on disk.  The credential snapshot is checked again
+    # INSIDE the save's file lock, because a rotation keeps the public list
+    # unchanged and can land while this prompt is open.
+    expected = public_accounts(saved)
+    expected_credentials = credential_snapshot(saved)
+
+    if not Confirm.ask(
+        "  Replace all saved Codex access tokens? "
+        "(the browser sign-in is used when none are saved)",
+        default=False,
+    ):
+        return
+
+    accounts: list[dict] = []
+    console.print(
+        "  [dim]Enter each access token and a title. Leave the access token "
+        "blank to finish.[/]"
+    )
+    console.print(
+        "  [dim]The access token is tokens.access_token from ~/.codex/auth.json "
+        "or a ChatGPT session; the refresh token is optional but renews the "
+        "access token when it expires.[/]"
+    )
+    while len(accounts) < MAX_ACCOUNTS:
+        number = len(accounts) + 1
+        used_tokens = {account["key"] for account in accounts}
+        while True:
+            token = Prompt.ask(
+                f"  Access token {number}", password=True, default="", show_default=False
+            ).strip()
+            if not token:
+                break
+            if token in used_tokens:
+                console.print("  [red]✗[/] this access token is already entered")
+                continue
+            try:
+                toml_edit.check_secret_value(token)
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+                continue
+            break
+        if not token:
+            break
+        while True:
+            refresh = Prompt.ask(
+                f"  Refresh token {number} (optional)",
+                password=True,
+                default="",
+                show_default=False,
+            ).strip()
+            if not refresh:
+                break
+            try:
+                toml_edit.check_secret_value(refresh)
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+                continue
+            break
+        # Same first-free default as the display layer, so leaving it blank
+        # never creates a duplicate title.
+        default_title = account_titles([
+            *accounts, {"title": "", "index": number}
+        ])[-1]
+        used = {account["title"] for account in accounts}
+        while True:
+            try:
+                title = check_title(
+                    Prompt.ask(f"  Title {number}", default=default_title)
+                ) or default_title
+                if title in used:
+                    raise ValueError(f"title already used: {title}")
+                break
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+        accounts.append({"key": token, "refresh_token": refresh, "title": title})
+
+    if not accounts and not saved:
+        console.print("  [yellow]No change.[/]")
+        return
+    if not accounts and not Confirm.ask(
+        "  Remove all saved Codex accounts?", default=False
+    ):
+        console.print("  [yellow]No change.[/]")
+        return
+
+    # The prompt can stay open for minutes.  A background refresh may have
+    # rotated tokens in the meantime; overwriting it with the values read
+    # before the prompt would consume the single-use refresh token for
+    # nothing.  Refuse to save in that case (the expected list below also
+    # covers title/index changes).
+    try:
+        current = load_saved_accounts()
+    except (OSError, UnicodeDecodeError) as exc:
+        console.print(f"  [red]✗[/] could not re-read codex.conf: {exc}")
+        return
+    if credential_snapshot(current) != expected_credentials:
+        console.print(
+            "  [red]✗[/] codex.conf changed while you were entering accounts; "
+            "re-run setup."
+        )
+        return
+
+    # Re-entering an unchanged account keeps its immutable card id and its
+    # ChatGPT account id, and a blank refresh field does not clear a saved
+    # refresh token for the same access token.  The two credentials are
+    # matched separately: one account's access token combined with another
+    # account's refresh token belongs to neither and is refused instead of
+    # being silently merged into one of them.
+    def carry_saved(entry: dict, position: int) -> dict:
+        refresh = str(entry.get("refresh_token") or "")
+        by_access = next(
+            (item for item in saved if item.get("key") == entry.get("key")), None
+        )
+        by_refresh = next(
+            (item for item in saved if refresh and item.get("refresh_token") == refresh),
+            None,
+        )
+        if (
+            by_access is not None
+            and by_refresh is not None
+            and by_access is not by_refresh
+        ):
+            raise ValueError(
+                f"account {position}: this access token and refresh token "
+                "belong to different saved accounts; fix or clear one of them"
+            )
+        match = by_access if by_access is not None else by_refresh
+        if match is None:
+            return entry
+        merged = dict(entry)
+        if not merged.get("id"):
+            merged["id"] = match.get("id", "")
+        if not merged.get("account_id"):
+            merged["account_id"] = match.get("account_id", "")
+        if not merged.get("refresh_token") and match.get("refresh_token"):
+            merged["refresh_token"] = match["refresh_token"]
+        return merged
+
+    try:
+        prepared = [
+            carry_saved(entry, number)
+            for number, entry in enumerate(accounts, 1)
+        ]
+    except ValueError as exc:
+        console.print(f"  [red]✗[/] {exc}")
+        return
+
+    try:
+        save_codex_accounts(
+            prepared,
+            expected=expected,
+            expected_credentials=expected_credentials,
+        )
+    except (ConfigError, OSError, ValueError) as exc:
+        console.print(f"  [red]✗[/] {exc}")
+        return
+    console.print(f"  [green]✓ saved[/] [dim]{CODEX_CONFIG_PATH}[/]")
+
+
+def _maybe_prompt_for_claude_accounts(console: Console) -> None:
+    """Prompt for one or more Claude session keys, each with a card title."""
+    from rich.markup import escape
+
+    from claude_accounts import (
+        CLAUDE_CONFIG_PATH,
+        MAX_ACCOUNTS,
+        account_titles,
+        check_title,
+        layout_accounts,
+        load_saved_accounts,
+        save_claude_accounts,
+    )
+
+    try:
+        saved = load_saved_accounts()
+    except (OSError, UnicodeDecodeError) as exc:
+        console.print(f"  [red]✗[/] could not read claude.conf: {exc}")
+        return
+    # The snapshot this prompt displayed.  Saving with it refuses the write if
+    # another session replaced the credential while the user was answering.
+    expected = layout_accounts(saved)
+    if saved:
+        titles = ", ".join(escape(title) for title in account_titles(saved))
+        console.print(f"  [dim]Saved Claude accounts: {titles}[/]")
+
+    if not Confirm.ask(
+        "  Replace all saved Claude session keys? "
+        "(the signed-in browser account is used when none are saved)",
+        default=False,
+    ):
+        return
+
+    accounts: list[dict] = []
+    console.print(
+        "  [dim]Enter each session key and a title. Leave the key blank to finish.[/]"
+    )
+    while len(accounts) < MAX_ACCOUNTS:
+        number = len(accounts) + 1
+        used_keys = {account["key"] for account in accounts}
+        while True:
+            key = Prompt.ask(
+                f"  Session key {number}",
+                password=True,
+                default="",
+                show_default=False,
+            ).strip()
+            if not key:
+                break
+            if key in used_keys:
+                console.print("  [red]✗[/] this session key is already entered")
+                continue
+            try:
+                toml_edit.check_secret_value(key)
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+                continue
+            break
+        if not key:
+            break
+        # Same first-free default as the display layer, so leaving it blank
+        # never creates a duplicate title.
+        default_title = account_titles(
+            [*accounts, {"title": "", "index": number}]
+        )[-1]
+        used = {account["title"] for account in accounts}
+        while True:
+            try:
+                title = check_title(
+                    Prompt.ask(f"  Title {number}", default=default_title)
+                ) or default_title
+                if title in used:
+                    raise ValueError(f"title already used: {escape(title)}")
+                break
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+        accounts.append({"key": key, "title": title})
+
+    if not accounts and not saved:
+        console.print("  [yellow]No change.[/]")
+        return
+    if not accounts and not Confirm.ask(
+        "  Remove all saved Claude accounts?", default=False
+    ):
+        console.print("  [yellow]No change.[/]")
+        return
+
+    try:
+        save_claude_accounts(accounts, expected=expected)
+    except (ConfigError, OSError, ValueError) as exc:
+        console.print(f"  [red]✗[/] {exc}")
+        return
+    console.print(f"  [green]✓ saved[/] [dim]{CLAUDE_CONFIG_PATH}[/]")
 
 
 def _maybe_prompt_for_gemini_labels(console: Console) -> None:
@@ -1420,6 +1714,10 @@ def run_setup() -> int:
             enabled.append(key)
             if key == "go":
                 _maybe_prompt_for_go_accounts(console)
+            elif key == "codex":
+                _maybe_prompt_for_codex_accounts(console)
+            elif key == "claude":
+                _maybe_prompt_for_claude_accounts(console)
             elif key == "gemini":
                 _maybe_prompt_for_gemini_labels(console)
             else:
@@ -1595,6 +1893,7 @@ def fetch_one(
             item_status.workspace_id = str(identity.get("workspace_id") or "")
             if isinstance(identity, dict):
                 item_status.identity = dict(identity)
+                item_status.account = bool(identity.get("account"))
             item_status.source = str(
                 raw_item.get("source") or identity.get("source") or ""
             )
@@ -1611,6 +1910,7 @@ def fetch_one(
                 item_status.workspace_id = str(identity.get("workspace_id") or "")
                 if isinstance(identity, dict):
                     item_status.identity = dict(identity)
+                    item_status.account = bool(identity.get("account"))
                 item_status.source = str(
                     raw_item.get("source")
                     or identity.get("source")
@@ -1735,6 +2035,9 @@ def fetch_all(
     accumulate extra threads.
     """
     provider_browsers = provider_browsers or {}
+    # Publish the deadline for providers that fan out internally (see
+    # common.ACTIVE_PROVIDER_TIMEOUT).
+    common.ACTIVE_PROVIDER_TIMEOUT = timeout
     started_at = time.time()
     pre_existing = _snapshot_updating_markers(providers)
     results: dict[str, list[ProviderStatus]] = {}
@@ -1803,6 +2106,7 @@ def fetch_all(
             )
         ]
 
+    common.ACTIVE_PROVIDER_TIMEOUT = None
     return [status for key in providers for status in results[key]]
 
 
@@ -2148,15 +2452,24 @@ _EXPORTED_IDENTITY_FIELDS = (
     "source",
     "workspace_id",
     "key_fingerprint",
+    "account_title",
+    "account",
 )
 
 
-def _exported_identity(identity: Mapping[str, object]) -> dict[str, str]:
-    """Whitelisted, redacted identity fields safe for the state file."""
-    exported: dict[str, str] = {}
+def _exported_identity(identity: Mapping[str, object]) -> dict[str, object]:
+    """Whitelisted, redacted identity fields safe for the state file.
+
+    `account` is a boolean flag (a saved multi-account card) and is kept as a
+    boolean; every other exported field is a redacted string.
+    """
+    exported: dict[str, object] = {}
     for field in _EXPORTED_IDENTITY_FIELDS:
         value = identity.get(field)
-        if isinstance(value, str):
+        if field == "account":
+            if isinstance(value, bool):
+                exported[field] = value
+        elif isinstance(value, str):
             exported[field] = redact_secrets(value)
     return exported
 
@@ -2245,7 +2558,7 @@ def _redact_json(value: object) -> object:
 
 def _status_card(status: ProviderStatus, thresholds: tuple[int, int]) -> dict:
     """One provider card. Every text field passes through redact_secrets."""
-    identity = _exported_identity(status.identity)
+    identity = _exported_identity(getattr(status, "identity", None) or {})
     metrics = []
     for metric in status.metrics:
         # A malformed (or hostile) percentage is treated as "no percentage"
@@ -2262,6 +2575,7 @@ def _status_card(status: ProviderStatus, thresholds: tuple[int, int]) -> dict:
                 "is_remaining": metric.is_remaining,
                 "muted": metric.muted,
                 "insufficient": metric.insufficient,
+                "pool": _text(metric.pool),
             }
         )
     return {
@@ -2275,9 +2589,10 @@ def _status_card(status: ProviderStatus, thresholds: tuple[int, int]) -> dict:
         "identity": identity,
         "account_id": identity.get("account_id", ""),
         "key_fingerprint": identity.get("key_fingerprint", ""),
+        "account": bool(getattr(status, "account", False)),
         "state": _text(status.state),
         "error": _text(status.error),
-        "freshness": _freshness_json(status.cache),
+        "freshness": _freshness_json(getattr(status, "cache", None)),
         "metrics": metrics,
     }
 

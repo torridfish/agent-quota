@@ -3,6 +3,8 @@ import {
     followsConfigFile,
     providerSelectionSettings,
     saveChange,
+    saveClaudeAccounts,
+    saveCodexAccounts,
     saveGeminiLabels,
     saveGoAccounts,
     saveSecret,
@@ -29,9 +31,12 @@ import {
 
 // Which provider cards are expanded survives re-renders (e.g. after a save).
 const openIds = new Set();
-// A Go account write is in flight. Module scope so a re-render cannot reset
-// it and let a second request carry a stale expected list.
-let goAccountsBusy = false;
+// An account write (go.conf or codex.conf) is in flight. Module scope so a
+// re-render cannot reset it and let a second request carry a stale expected list.
+let accountsBusy = false;
+// The same guard for the Claude account editor, kept separate so a write in
+// one provider's editor cannot block the other's.
+let claudeAccountsBusy = false;
 
 const REFRESH_PRESETS = [
     [30, '30 seconds'],
@@ -62,6 +67,23 @@ function connectionSummary(provider) {
         if (count)
             return {text: `${count} account${count === 1 ? '' : 's'} from go.conf`, tone: ''};
         return {text: 'Single key from opencode auth.json', tone: 'muted'};
+    }
+    if (provider.id === 'claude') {
+        if (state.data.claudeAccountsError)
+            return {text: 'claude.conf could not be read', tone: 'warn'};
+        const count = state.data.claudeAccounts?.length ?? 0;
+        if (count)
+            return {text: `${count} account${count === 1 ? '' : 's'} from claude.conf`, tone: ''};
+        return {text: signInBrowserText(state.settings[`browser-${provider.id}`]), tone: 'muted'};
+    }
+    if (provider.id === 'codex') {
+        if (state.data.codexAccountsError)
+            return {text: 'codex.conf could not be read', tone: 'warn'};
+        const count = state.data.codexAccounts?.length ?? 0;
+        if (count)
+            return {text: `${count} account${count === 1 ? '' : 's'} from codex.conf`, tone: ''};
+        if (provider.browser)
+            return {text: signInBrowserText(state.settings[`browser-${provider.id}`]), tone: 'muted'};
     }
     if (provider.secret) {
         const configured = Boolean(state.data.secrets[provider.id]);
@@ -200,29 +222,72 @@ function browserEditor(provider) {
         }));
 }
 
-function goAccountsEditor() {
-    const accounts = state.data.goAccounts ?? [];
+// Per-provider copy for the account editors (OpenCode Go keys in go.conf,
+// Codex access tokens in codex.conf).
+const ACCOUNT_EDITOR = {
+    go: {
+        title: 'OpenCode Go accounts',
+        file: 'go.conf',
+        savedLine: count => `${count} key${count === 1 ? '' : 's'} saved in ~/.config/agent-quota/go.conf.`,
+        emptyLine: 'No extra keys saved: the single key in opencode auth.json is used.',
+        emptyAction: 'Use auth.json only',
+        cleared: 'Saved OpenCode Go accounts removed.',
+        rowDesc: 'API key saved. The title is shown on its popup card.',
+        keyPlaceholder: 'Paste API key',
+        added: 'OpenCode Go account added.',
+        addDesc: 'Each key becomes its own card, titled by you.',
+        keyLabel: 'API key',
+    },
+    codex: {
+        title: 'Codex accounts',
+        file: 'codex.conf',
+        savedLine: count => `${count} account${count === 1 ? '' : 's'} saved in ~/.config/agent-quota/codex.conf.`,
+        emptyLine: 'No extra accounts saved: the browser sign-in is used.',
+        emptyAction: 'Use the browser sign-in only',
+        cleared: 'Saved Codex accounts removed.',
+        rowDesc: 'Access token saved. The title is shown on its popup card.',
+        keyPlaceholder: 'Paste access token',
+        added: 'Codex account added.',
+        addDesc: 'Each access token becomes its own card, titled by you. The refresh token renews it when it expires.',
+        keyLabel: 'Access token',
+    },
+};
+
+function accountsEditor(providerId) {
+    const copy = ACCOUNT_EDITOR[providerId];
+    const errorField = providerId === 'go' ? 'goAccountsError' : 'codexAccountsError';
+    const accountsField = providerId === 'go' ? 'goAccounts' : 'codexAccounts';
+    const save = providerId === 'go' ? saveGoAccounts : saveCodexAccounts;
+    const accounts = state.data[accountsField] ?? [];
     // The page's view of the list, sent with every write so a stale tab cannot
-    // edit a different account after the indexes were renumbered.
-    const expected = () => accounts.map(account => ({index: account.index, title: account.title}));
+    // edit a different account after the indexes were renumbered.  Codex also
+    // sends the immutable workspaceId, so the CLI cannot replace an account
+    // while keeping its index and title; the Go endpoint compares the older
+    // index-and-title shape only.
+    const withId = providerId === 'codex';
+    const expected = () => accounts.map(account => ({
+        index: account.index,
+        title: account.title,
+        ...(withId && account.workspaceId ? {workspaceId: account.workspaceId} : {}),
+    }));
     // Titles here are the resolved ones, so saving a row makes its default
     // explicit; that keeps the title stable when another account is removed.
     const keptEntries = list => list.map(account => ({index: account.index, title: account.title}));
     // One write at a time: a second request would carry the expected list from
     // before the first one landed and be refused as stale.
     const mark = (node, baseDisabled = false) => {
-        node.dataset.goAccountControl = '1';
-        node.dataset.goDisabled = baseDisabled ? '1' : '0';
-        node.disabled = baseDisabled || goAccountsBusy;
+        node.dataset.accountControl = '1';
+        node.dataset.accountDisabled = baseDisabled ? '1' : '0';
+        node.disabled = baseDisabled || accountsBusy;
         return node;
     };
     const setBusy = value => {
-        goAccountsBusy = value;
-        for (const control of document.querySelectorAll('[data-go-account-control]'))
-            control.disabled = value || control.dataset.goDisabled === '1';
+        accountsBusy = value;
+        for (const control of document.querySelectorAll('[data-account-control]'))
+            control.disabled = value || control.dataset.accountDisabled === '1';
     };
     const once = async action => {
-        if (goAccountsBusy)
+        if (accountsBusy)
             return;
         setBusy(true);
         try {
@@ -236,14 +301,14 @@ function goAccountsEditor() {
     // only appears with two or more accounts: the last shown account cannot
     // be hidden (turn the provider off instead).
     const shownIds = new Set(shownAccountIds(
-        'go', accounts.map(account => account.workspaceId).filter(Boolean),
+        providerId, accounts.map(account => account.workspaceId).filter(Boolean),
         state.settings['hidden-accounts'] ?? []));
     const visibility = account => {
         if (accounts.length < 2 || !account.workspaceId)
             return null;
         const control = switchControl(shownIds.has(account.workspaceId), async active => {
             // Resolved at click time so quick successive toggles compose.
-            const saving = toggleAccount('go', account.workspaceId, active);
+            const saving = toggleAccount(providerId, account.workspaceId, active);
             if (saving === null) {
                 showToast('Keep at least one account visible.', true);
                 rerender();
@@ -262,7 +327,7 @@ function goAccountsEditor() {
             type: 'text',
             value: account.title,
             maxlength: 40,
-            'aria-label': `Title for OpenCode Go account ${account.index}`,
+            'aria-label': `Title for ${copy.title.replace(/ accounts$/, '')} account ${account.index}`,
         });
         const rename = mark(button('Rename', {
             className: 'button',
@@ -273,12 +338,12 @@ function goAccountsEditor() {
                     return;
                 }
                 try {
-                    await saveGoAccounts(keptEntries(accounts).map(entry =>
+                    await save(keptEntries(accounts).map(entry =>
                         entry.index === account.index ? {...entry, title} : entry), expected());
                     showToast(`Account ${account.index} renamed to ${title}.`);
                     rerender();
                 } catch (_error) {
-                    // saveGoAccounts already surfaced the error.
+                    // save already surfaced the error.
                 }
             }),
         }));
@@ -289,7 +354,7 @@ function goAccountsEditor() {
         return h('div', {class: 'row sub-row'},
             h('div', {class: 'row-copy'},
                 h('div', {class: 'row-title', text: `Account ${account.index}`}),
-                h('div', {class: 'row-desc', text: 'API key saved. The title is shown on its popup card.'})),
+                h('div', {class: 'row-desc', text: copy.rowDesc})),
             h('div', {class: 'secret-controls'},
                 visibility(account),
                 input,
@@ -298,12 +363,12 @@ function goAccountsEditor() {
                     className: 'button danger',
                     onClick: () => once(async () => {
                         try {
-                            await saveGoAccounts(keptEntries(accounts)
+                            await save(keptEntries(accounts)
                                 .filter(entry => entry.index !== account.index), expected());
                             showToast(`Account ${account.index} removed.`);
                             rerender();
                         } catch (_error) {
-                            // saveGoAccounts already surfaced the error.
+                            // save already surfaced the error.
                         }
                     }),
                 }))));
@@ -311,7 +376,213 @@ function goAccountsEditor() {
 
     const keyInput = h('input', {
         type: 'password',
-        placeholder: 'Paste API key',
+        placeholder: copy.keyPlaceholder,
+        autocomplete: 'new-password',
+        spellcheck: false,
+        'aria-label': copy.keyLabel,
+    });
+    // Codex only: an optional refresh token renews the access token when the
+    // backend rejects it.  Go keys never expire.
+    const refreshInput = providerId === 'codex'
+        ? h('input', {
+            type: 'password',
+            placeholder: 'Refresh token (optional)',
+            autocomplete: 'new-password',
+            spellcheck: false,
+            'aria-label': 'Refresh token (optional)',
+        })
+        : null;
+    const titleInput = h('input', {
+        type: 'text',
+        placeholder: 'Title (optional)',
+        maxlength: 40,
+    });
+    const add = mark(button('Add account', {
+        className: 'button primary',
+        onClick: () => once(async () => {
+            const key = keyInput.value.trim();
+            if (!key) {
+                showToast(`Paste an ${copy.keyLabel.toLowerCase()} first.`, true);
+                return;
+            }
+            const title = titleInput.value.trim();
+            const entry = title ? {key, title} : {key};
+            if (refreshInput?.value.trim())
+                entry.refresh_token = refreshInput.value.trim();
+            try {
+                await save([...keptEntries(accounts), entry], expected());
+                showToast(copy.added);
+                rerender();
+            } catch (_error) {
+                // save already surfaced the error.
+            }
+        }),
+    }), Boolean(state.data[errorField]));
+    for (const node of [keyInput, refreshInput, titleInput]) {
+        node?.addEventListener('keydown', event => {
+            if (event.key === 'Enter')
+                add.click();
+        });
+    }
+
+    const error = state.data[errorField];
+    const errorRow = error
+        ? row('Account file', error, statusPill('Error', 'warn'))
+        : null;
+    const count = accounts.length;
+    return h('div', {class: 'workspace-group'},
+        row(copy.title,
+            error
+                ? `${copy.file} could not be read. Fix its permissions or contents, then reload.`
+                : count
+                    ? copy.savedLine(count)
+                    : copy.emptyLine,
+            error
+                ? null
+                : count
+                    ? mark(button(copy.emptyAction, {
+                        className: 'button ghost',
+                        onClick: () => once(async () => {
+                            try {
+                                await save([], expected());
+                                showToast(copy.cleared);
+                                rerender();
+                            } catch (_error) {
+                                // save already surfaced the error.
+                            }
+                        }),
+                    }))
+                : null),
+        errorRow,
+        accountRows,
+        h('div', {class: 'row sub-row'},
+            h('div', {class: 'row-copy'},
+                h('div', {class: 'row-title', text: 'Add an account'}),
+                h('div', {class: 'row-desc', text: copy.addDesc})),
+            h('div', {class: 'secret-controls'}, keyInput, refreshInput, titleInput, add)));
+}
+
+// The Claude account editor mirrors goAccountsEditor deliberately: each
+// provider keeps its own copy so a change to one provider page cannot alter
+// the other's controls, and the two provider branches merge independently.
+function claudeAccountsEditor() {
+    const accounts = state.data.claudeAccounts ?? [];
+    // The page's view of the list, sent with every write so a stale tab cannot
+    // edit a different account after the indexes were renumbered.  The
+    // workspaceId is the account's key fingerprint, so a replaced session key
+    // (same index and title) is still detected as a different account.
+    const expected = () => accounts.map(account => ({
+        index: account.index,
+        title: account.title,
+        workspaceId: account.workspaceId,
+    }));
+    // Titles here are the resolved ones, so saving a row makes its default
+    // explicit; that keeps the title stable when another account is removed.
+    const keptEntries = list => list.map(account => ({index: account.index, title: account.title}));
+    // One write at a time: a second request would carry the expected list from
+    // before the first one landed and be refused as stale.
+    const mark = (node, baseDisabled = false) => {
+        node.dataset.claudeAccountControl = '1';
+        node.dataset.claudeDisabled = baseDisabled ? '1' : '0';
+        node.disabled = baseDisabled || claudeAccountsBusy;
+        return node;
+    };
+    const setBusy = value => {
+        claudeAccountsBusy = value;
+        for (const control of document.querySelectorAll('[data-claude-account-control]'))
+            control.disabled = value || control.dataset.claudeDisabled === '1';
+    };
+    const once = async action => {
+        if (claudeAccountsBusy)
+            return;
+        setBusy(true);
+        try {
+            await action();
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    // Which account cards the popup shows (`hidden-accounts`).  The switch
+    // only appears with two or more accounts: the last shown account cannot
+    // be hidden (turn the provider off instead).
+    const shownIds = new Set(shownAccountIds(
+        'claude', accounts.map(account => account.workspaceId).filter(Boolean),
+        state.settings['hidden-accounts'] ?? []));
+    const visibility = account => {
+        if (accounts.length < 2 || !account.workspaceId)
+            return null;
+        const control = switchControl(shownIds.has(account.workspaceId), async active => {
+            // Resolved at click time so quick successive toggles compose.
+            const saving = toggleAccount('claude', account.workspaceId, active);
+            if (saving === null) {
+                showToast('Keep at least one account visible.', true);
+                rerender();
+                return;
+            }
+            await saving.catch(() => {});
+            rerender();
+        }, 'Show', {title: `Show ${account.title} in the popup`});
+        // Disabled with the other account controls while a write is in flight.
+        mark(control.querySelector('input'));
+        return control;
+    };
+
+    const accountRows = accounts.map(account => {
+        const input = h('input', {
+            type: 'text',
+            value: account.title,
+            maxlength: 40,
+            'aria-label': `Title for Claude account ${account.index}`,
+        });
+        const rename = mark(button('Rename', {
+            className: 'button',
+            onClick: () => once(async () => {
+                const title = input.value.trim();
+                if (!title) {
+                    showToast('Enter a title first.', true);
+                    return;
+                }
+                try {
+                    await saveClaudeAccounts(keptEntries(accounts).map(entry =>
+                        entry.index === account.index ? {...entry, title} : entry), expected());
+                    showToast(`Account ${account.index} renamed to ${title}.`);
+                    rerender();
+                } catch (_error) {
+                    // saveClaudeAccounts already surfaced the error.
+                }
+            }),
+        }));
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter')
+                rename.click();
+        });
+        return h('div', {class: 'row sub-row'},
+            h('div', {class: 'row-copy'},
+                h('div', {class: 'row-title', text: `Account ${account.index}`}),
+                h('div', {class: 'row-desc', text: 'Session key saved. The title is shown on its popup card.'})),
+            h('div', {class: 'secret-controls'},
+                visibility(account),
+                input,
+                rename,
+                mark(button('Remove', {
+                    className: 'button danger',
+                    onClick: () => once(async () => {
+                        try {
+                            await saveClaudeAccounts(keptEntries(accounts)
+                                .filter(entry => entry.index !== account.index), expected());
+                            showToast(`Account ${account.index} removed.`);
+                            rerender();
+                        } catch (_error) {
+                            // saveClaudeAccounts already surfaced the error.
+                        }
+                    }),
+                }))));
+    });
+
+    const keyInput = h('input', {
+        type: 'password',
+        placeholder: 'Paste session key',
         autocomplete: 'new-password',
         spellcheck: false,
     });
@@ -325,22 +596,22 @@ function goAccountsEditor() {
         onClick: () => once(async () => {
             const key = keyInput.value.trim();
             if (!key) {
-                showToast('Paste an API key first.', true);
+                showToast('Paste a session key first.', true);
                 return;
             }
             const title = titleInput.value.trim();
             try {
-                await saveGoAccounts([
+                await saveClaudeAccounts([
                     ...keptEntries(accounts),
                     title ? {key, title} : {key},
                 ], expected());
-                showToast('OpenCode Go account added.');
+                showToast('Claude account added.');
                 rerender();
             } catch (_error) {
-                // saveGoAccounts already surfaced the error.
+                // saveClaudeAccounts already surfaced the error.
             }
         }),
-    }), Boolean(state.data.goAccountsError));
+    }), Boolean(state.data.claudeAccountsError));
     keyInput.addEventListener('keydown', event => {
         if (event.key === 'Enter')
             add.click();
@@ -350,29 +621,29 @@ function goAccountsEditor() {
             add.click();
     });
 
-    const errorRow = state.data.goAccountsError
-        ? row('Account file', state.data.goAccountsError, statusPill('Error', 'warn'))
+    const errorRow = state.data.claudeAccountsError
+        ? row('Account file', state.data.claudeAccountsError, statusPill('Error', 'warn'))
         : null;
     const count = accounts.length;
     return h('div', {class: 'workspace-group'},
-        row('OpenCode Go accounts',
-            state.data.goAccountsError
-                ? 'go.conf could not be read. Fix its permissions or contents, then reload.'
+        row('Claude accounts',
+            state.data.claudeAccountsError
+                ? 'claude.conf could not be read. Fix its permissions or contents, then reload.'
                 : count
-                    ? `${count} key${count === 1 ? '' : 's'} saved in ~/.config/agent-quota/go.conf.`
-                    : 'No extra keys saved: the single key in opencode auth.json is used.',
-            state.data.goAccountsError
+                    ? `${count} session key${count === 1 ? '' : 's'} saved in ~/.config/agent-quota/claude.conf.`
+                    : 'No extra session keys saved: the signed-in browser account is used.',
+            state.data.claudeAccountsError
                 ? null
                 : count
-                    ? mark(button('Use auth.json only', {
+                    ? mark(button('Use browser account only', {
                         className: 'button ghost',
                         onClick: () => once(async () => {
                             try {
-                                await saveGoAccounts([], expected());
-                                showToast('Saved OpenCode Go accounts removed.');
+                                await saveClaudeAccounts([], expected());
+                                showToast('Saved Claude accounts removed.');
                                 rerender();
                             } catch (_error) {
-                                // saveGoAccounts already surfaced the error.
+                                // saveClaudeAccounts already surfaced the error.
                             }
                         }),
                     }))
@@ -382,7 +653,8 @@ function goAccountsEditor() {
         h('div', {class: 'row sub-row'},
             h('div', {class: 'row-copy'},
                 h('div', {class: 'row-title', text: 'Add an account'}),
-                h('div', {class: 'row-desc', text: 'Each key becomes its own card, titled by you.'})),
+                h('div', {class: 'row-desc',
+                    text: 'Copy the sessionKey cookie value from claude.ai in that browser profile. Each key becomes its own card, titled by you.'})),
             h('div', {class: 'secret-controls'}, keyInput, titleInput, add)));
 }
 
@@ -471,12 +743,20 @@ function providerBody(provider) {
         parts.push(browser);
     if (provider.secret)
         parts.push(secretEditor(provider));
-    if (provider.id === 'go')
-        parts.push(goAccountsEditor());
+    if (provider.id === 'go' || provider.id === 'codex')
+        parts.push(accountsEditor(provider.id));
+    if (provider.id === 'claude')
+        parts.push(claudeAccountsEditor());
     if (provider.id === 'gemini')
         parts.push(geminiLabelsEditor());
-    if (provider.id === 'codex')
-        parts.push(workspaceEditor());
+    if (provider.id === 'codex') {
+        // Saved Codex accounts replace the workspace cards of the browser
+        // sign-in; the workspace editor returns once the accounts are gone.
+        parts.push((state.data.codexAccounts ?? []).length
+            ? row('Displayed workspaces',
+                'Saved Codex accounts replace the browser sign-in cards. Remove the accounts above to bring the workspace selection back.')
+            : workspaceEditor());
+    }
     return h('div', {class: 'provider-body'}, parts);
 }
 

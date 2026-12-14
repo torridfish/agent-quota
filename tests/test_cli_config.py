@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 import agent_quota
+import claude_accounts
 import go_accounts
 import toml_edit
 from providers import antigravity
@@ -42,6 +43,9 @@ _PRIVATE_CONFIG_DIR = Path(_HOME.name) / ".config" / "agent-quota"
 _PATH_PATCHES = [
     mock.patch.object(agent_quota, "CONFIG_PATH", _PRIVATE_CONFIG_DIR / "config.toml"),
     mock.patch.object(go_accounts, "GO_CONFIG_PATH", _PRIVATE_CONFIG_DIR / "go.conf"),
+    mock.patch.object(
+        claude_accounts, "CLAUDE_CONFIG_PATH", _PRIVATE_CONFIG_DIR / "claude.conf"
+    ),
     mock.patch.object(antigravity, "CONFIG_PATH", _PRIVATE_CONFIG_DIR / "gemini.conf"),
     mock.patch.dict(agent_quota.PROVIDER_META, {
         key: dataclasses.replace(meta, secret_path=_PRIVATE_CONFIG_DIR / meta.secret_path.name)
@@ -72,6 +76,7 @@ class PrivateConfigPathTests(unittest.TestCase):
         paths = [
             agent_quota.CONFIG_PATH,
             go_accounts.GO_CONFIG_PATH,
+            claude_accounts.CLAUDE_CONFIG_PATH,
             antigravity.CONFIG_PATH,
             *(meta.secret_path for meta in agent_quota.PROVIDER_META.values() if meta.secret_path),
         ]
@@ -86,6 +91,7 @@ class PrivateConfigPathTests(unittest.TestCase):
                     mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
                     mock.patch.object(agent_quota.Prompt, "ask", return_value=""), \
                     mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
+                    mock.patch.object(agent_quota, "_maybe_prompt_for_claude_accounts"), \
                     mock.patch.object(agent_quota, "save_config", side_effect=PermissionError(30, "Read-only file system")):
                 agent_quota.run_setup()
             # The answers remove every Go account, and the removal must land in
@@ -93,6 +99,21 @@ class PrivateConfigPathTests(unittest.TestCase):
             self.assertEqual(go_accounts.load_saved_accounts(), [])
         finally:
             go_accounts.GO_CONFIG_PATH.unlink(missing_ok=True)
+
+
+    def test_setup_prompts_for_claude_accounts(self) -> None:
+        with mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
+                mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_codex_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
+                mock.patch.object(
+                    agent_quota, "_maybe_prompt_for_claude_accounts"
+                ) as claude_prompt, \
+                mock.patch.object(agent_quota, "save_config"):
+            agent_quota.run_setup()
+        claude_prompt.assert_called_once()
 
 
 class SaveConfigTests(unittest.TestCase):
@@ -586,7 +607,9 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                 mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_codex_accounts"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_claude_accounts"), \
                 mock.patch.object(agent_quota.Confirm, "ask", return_value=True) as ask:
             # A stale snapshot from before the edit must not feed the prompts.
             stale = agent_quota._ConfigSnapshot(path, {"enabled": ["codex"]}, None)
@@ -612,7 +635,9 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                 mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_codex_accounts"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_claude_accounts"), \
                 mock.patch.object(agent_quota.Confirm, "ask", side_effect=ask):
             self.assertEqual(agent_quota.run_setup(), 0)
         enable_defaults = [value for prompt, value in defaults.items() if prompt.startswith("  Enable ")]
@@ -638,7 +663,9 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                                   side_effect=lambda s, show_user: rendered.append(show_user)), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_codex_accounts"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_claude_accounts"), \
                 mock.patch.object(agent_quota, "Console", return_value=console), \
                 mock.patch.object(agent_quota.Confirm, "ask", side_effect=ask), \
                 mock.patch.object(agent_quota.sys.stdin, "isatty", return_value=True), \
@@ -953,7 +980,9 @@ class ConfigProblemWordingTests(unittest.TestCase):
                     mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
                     mock.patch.object(agent_quota.Prompt, "ask", return_value=""), \
                     mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_codex_accounts"), \
                     mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
+                    mock.patch.object(agent_quota, "_maybe_prompt_for_claude_accounts"), \
                     mock.patch.object(agent_quota, "save_config", side_effect=PermissionError(30, "Read-only file system")):
                 self.assertEqual(agent_quota.run_setup(), 1)
         self.assertIn("could not be written", output.getvalue())

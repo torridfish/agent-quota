@@ -105,6 +105,7 @@ detect the break instead of misreading the data.
       },
       "account_id": "acc-123",
       "key_fingerprint": "fp:abcd",
+      "account": false,
       "state": "ok",
       "error": "",
       "freshness": {
@@ -124,7 +125,8 @@ detect the break instead of misreading the data.
           "reset": "4h19′",
           "is_remaining": true,
           "muted": false,
-          "insufficient": false
+          "insufficient": false,
+          "pool": ""
         }
       ]
     }
@@ -144,15 +146,23 @@ Field notes:
 - `statuses`: one card per enabled provider account, in provider order.
 - `key` / `name` / `mode`: provider id, display name, and `usage` or `payg`.
 - `plan` / `user` / `source`: what the popup header shows.
+- `account`: boolean, true for one card of a saved multi-account provider
+  (Codex accounts, OpenCode Go keys). A workspace card of a browser sign-in
+  has `workspace_id` set but `account` false. The same flag is repeated
+  inside the `identity` block for Codex cards.
 - `workspace_id` and `identity`: the same account identities the GNOME popup
-  uses for layout and hidden-card matching. For OpenCode Go,
-  `workspace_id` is the API key fingerprint and `identity.key_fingerprint`
-  repeats it, so a widget can match cards across restarts even after an
-  account is renamed. `account_id` and `key_fingerprint` are lifted to the
-  card for convenience; both are `""` when the provider has no such id. The
-  identity block is whitelisted to a fixed set of account fields (plan, team,
-  organization, user, account and workspace ids, source) and every value is
-  redacted; unknown provider fields never reach the payload.
+  uses for layout and hidden-card matching. For OpenCode Go, Codex account
+  cards and Claude session-key account cards, `workspace_id` is the
+  credential fingerprint and `identity.key_fingerprint` repeats it, so a
+  widget can match cards across restarts even after an account is renamed.
+  Codex account cards also carry `identity.account: true` and
+  `identity.account_title`; Claude account cards carry `source: "session
+  key"`. `account_id` and `key_fingerprint` are lifted to the card for
+  convenience; both are `""` when the provider has no such id. The identity
+  block is whitelisted to a fixed set of account fields (plan, team,
+  organization, user, account and workspace ids, source, `account_title`)
+  and every string is redacted; the `account` boolean is preserved as-is and
+  unknown provider fields never reach the payload.
 - `state`: `ok`, `auth_err`, or `net_err` for the card as a whole;
   `error` carries a short reason. Provider errors never remove the card.
   Providers do not copy HTTP response bodies into errors: an HTTP failure is
@@ -210,6 +220,10 @@ Field notes:
   `allow_nan=False`, so a non-standard JSON number fails the write rather
   than reaching the file.
 - `metrics[].reset`: a short human countdown (`4h19′`) as the CLI renders it.
+- `metrics[].pool`: the quota pool name for providers with multiple pools
+  (for example Gemini's `Gemini` / `C/C`), empty when the provider has none;
+  it feeds the GNOME pool-split card identities and is available to external
+  widgets that mirror them.
 - No credentials: cookies, API keys, and tokens never appear in the payload.
   Every string in the payload, including metric text, nested identity values,
   and dictionary keys, receives a final redaction pass. A provider that knows

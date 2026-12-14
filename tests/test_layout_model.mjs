@@ -1244,3 +1244,19 @@ test('pin migration matches full colon-containing account titles', async () => {
         ]),
         ['go:6ab9f1eb8f7d']);
 });
+
+test('accountLayoutIdMap treats Codex account statuses as accounts, workspaces as not', async () => {
+    const {accountLayoutIdMap} = await layoutModule;
+    const statuses = [
+        {key: 'codex', state: 'ok', workspace_id: 'ws-1', account: false},
+        {key: 'codex', state: 'ok', workspace_id: 'fp1', account: true},
+        {key: 'go', state: 'ok', workspace_id: 'Work'},
+    ];
+    const map = accountLayoutIdMap(statuses, ['go', 'codex']);
+    assert.deepEqual(
+        [...map.entries()],
+        [
+            ['codex\nfp1', 'codex:fp1'],
+            ['go\nWork', 'go:Work'],
+        ]);
+});

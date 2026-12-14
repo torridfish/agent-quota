@@ -115,6 +115,34 @@ test('provider plan replaces the provider name and can hide org names', () => {
         providerPlan({key: 'codex', plan: 'Business (Studio)'}, false),
         'Business',
     );
+    // A saved Claude account title is the user's own text and is never
+    // rewritten, even when it ends in parentheses: two accounts titled
+    // "Work (EU)" and "Work (US)" must stay distinguishable.
+    assert.equal(
+        providerPlan({key: 'claude', plan: 'Work (EU)', workspace_id: 'fp-eu'}, false),
+        'Work (EU)',
+    );
+    assert.equal(
+        providerPlan({key: 'claude', plan: 'Work (US)', workspace_id: 'fp-us'}, false),
+        'Work (US)',
+    );
+    // The single browser account has no workspace id and keeps the old rule.
+    assert.equal(providerPlan({key: 'claude', plan: 'Team (Elsa Lab)'}, false), 'Team');
+    // A Codex workspace card still strips the workspace name.
+    assert.equal(
+        providerPlan({key: 'codex', plan: 'Business (Studio)', workspace_id: 'ws-1'}, false),
+        'Business',
+    );
+    // A saved Codex account title is user text: hiding organization names
+    // must not strip a parenthesized part of it.
+    assert.equal(
+        providerPlan({key: 'codex', account: true, plan: 'Work (EU)'}, false),
+        'Work (EU)',
+    );
+    assert.equal(
+        providerPlan({key: 'codex', account: true, plan: 'Business (Studio)'}, true),
+        'Business (Studio)',
+    );
     // Only Claude and Codex strip workspace suffixes.
     assert.equal(providerPlan({key: 'go', plan: 'Team (Studio)'}, false), 'Team (Studio)');
     assert.equal(providerPlan({key: 'gemini', plan: '', name: 'Gemini'}), 'Gemini');
@@ -150,6 +178,8 @@ test('header rendering never mutates the provider payload', () => {
 
 const extensionDir = new URL('../gnome-shell-extension/', import.meta.url);
 const extensionSource = readFileSync(new URL('extension.js', extensionDir), 'utf8');
+const layoutModelSource = readFileSync(
+    new URL('layout-model.js', extensionDir), 'utf8');
 const prefsSource = readFileSync(new URL('prefs.js', extensionDir), 'utf8');
 const webDir = new URL('web-settings/', extensionDir);
 const appearanceSource = readFileSync(new URL('appearance.js', webDir), 'utf8');
@@ -493,8 +523,11 @@ test('remembered Codex workspaces are stored before the layout migration and dri
     assert.ok(remember >= 0 && migrate > remember, 'migration must run after remembering workspaces');
     // The migration reads the remembered list, not the filtered statuses.
     const body = extensionSource.slice(extensionSource.indexOf('    _migrateWorkspaceLayoutIds(statuses = []) {'));
-    assert.match(body.slice(0, 1600), /get_strv\('codex-workspace-options'\)/);
-    assert.match(body.slice(0, 1600), /migrateBareProviderLayoutJson\(current, 'codex', remembered\)/);
+    const method = body.slice(0, body.indexOf('    /** Saved gauge order'));
+    assert.match(method, /get_strv\('codex-workspace-options'\)/);
+    assert.match(method, /codexWorkspaceIds: parseWorkspaceOptions\(/);
+    assert.match(layoutModelSource,
+        /migrateBareProviderLayoutJson\(poolMigration\.layout, 'codex', codexWorkspaceIds\)/);
     assert.match(extensionSource, /expandFailedWorkspaceStatuses\(/);
 });
 
@@ -559,9 +592,11 @@ test('widget layout schema and renderer are wired', () => {
     // Workspace-keyed ids: the legacy bare `codex` entry is migrated once, and
     // the migration's own popup-layout and hidden-accounts writes must not
     // trigger a nested render.
-    assert.match(extensionSource, /migrateBareProviderLayoutJson\(/);
+    assert.match(extensionSource, /persistMigratedSettings\(/);
+    assert.match(extensionSource, /migrateStoredLayout\(stored\)/);
+    assert.match(layoutModelSource, /migrateBareProviderLayoutJson\(/);
     assert.match(extensionSource,
-        /\(key === 'popup-layout' \|\| key === 'hidden-accounts' \|\| key === 'topbar-metrics'\) && this\._migratingLayout/);
+        /\(key === 'popup-layout' \|\| key === 'hidden-accounts'\s*\|\| key === 'hidden-pools' \|\| key === 'hidden-metrics'\s*\|\| key === 'topbar-metrics'\)\s*&& this\._migratingLayout/);
     assert.match(extensionSource, /layoutGrid\(/);
     assert.match(extensionSource, /agent-quota-widget-card/);
     assert.match(extensionSource, /Clutter\.FixedLayout/);
@@ -805,7 +840,16 @@ test('extension wires the hidden-metrics migration and the top bar icon', () => 
     // The picker only offers gauges the icon can judge, and a pinned scope
     // reaches past the popup's hidden gauges.
     assert.ok(extensionSource.includes('metric.pct === null || metric.pct === undefined || metric.insufficient'));
-    assert.ok(extensionSource.includes("this._settings.get_strv('topbar-metrics').length ? statuses : visible"));
+    assert.ok(extensionSource.includes("this._settings.get_strv('topbar-metrics').length"));
+    // A pinned scope still reaches past hidden gauges; the unpinned scope
+    // follows the popup, so hidden pool cards contribute nothing to the icon.
+    assert.match(extensionSource,
+        /\? statuses\n\s*: filterHiddenPoolMetrics\(\n\s*visible, this\._settings\.get_strv\('hidden-pools'\), this\._splitPoolKeys \?\? null\)/);
+    // Only providers that are split at render time filter the icon, so a
+    // stale hidden entry cannot hide a merged card's gauges.
+    assert.match(extensionSource, /this\._splitPoolKeys = new Set\(\[\.\.\.this\._poolSplit\]\n\s*\.filter\(key => this\._visiblePoolOptions\.some\(option => option\.key === key\)\)\)/);
+    // The popup expands exactly those keys (with the visible-pool fallback).
+    assert.match(extensionSource, /const splitForRender = this\._splitPoolKeys\n\s*\?\? new Set\(\[\.\.\.\(this\._poolSplit \?\? new Set\(\)\)\]/);
 });
 
 // --- mergeMetricOptions keeps gauges of providers the Layout editor removed ---
@@ -978,22 +1022,104 @@ test('the popup hides account cards and migrates the bare go entry to the first 
     const remember = render.indexOf('this._rememberMetricOptions(statuses)');
     assert.ok(codex >= 0 && hidden > codex && remember > hidden);
     const body = extensionSource.slice(extensionSource.indexOf('    _migrateWorkspaceLayoutIds(statuses = []) {'));
-    assert.match(body.slice(0, 1600), /status\.key === 'go' && status\.workspace_id/);
-    assert.match(body.slice(0, 1600), /migrateBareAccountLayoutJson\(/);
-    assert.match(body.slice(0, 1600), /'go', goAccounts\)/);
-    // Title-based entries rename before the bare `go` entry moves: otherwise
-    // a saved bare `go` entry claims the first account's fingerprint id and
-    // the newer go:<title> entry is dropped as a duplicate.
-    assert.match(body.slice(0, 1600),
+    const method = body.slice(0, body.indexOf('    /** Saved gauge order'));
+    assert.match(method, /migrateStoredLayout\(stored\)/);
+    assert.match(method, /persistMigratedSettings\(/);
+    // The comparison is against the snapshot read before any migration, never
+    // an intermediate (pool-migrated) layout.
+    assert.ok(!method.includes('const current = poolMigration.layout'));
+    assert.match(method, /persistMigratedSettings\(\s*this\._settings, stored, migrateStoredLayout\(stored\)\)/);
+    // The account-id chain itself lives in layout-model; title-based entries
+    // rename before the bare `go` entry moves, and the top-bar pins follow in
+    // the same pass.
+    assert.match(layoutModelSource, /status\?\.key === 'go' && status\.workspace_id/);
+    assert.match(layoutModelSource,
         /titleMigrated = migrateAccountTitleLayoutJson\(/);
-    assert.match(body.slice(0, 1600),
+    assert.match(layoutModelSource,
         /migrateBareAccountLayoutJson\(titleMigrated, 'go', goAccountIds\)/);
-    // Top-bar pins follow the same migration in the same pass.
-    assert.match(body.slice(0, 2400), /migrateAccountTitleTopbarPins\('go', goAccounts, pins\)/);
-    assert.match(body.slice(0, 2400), /set_strv\('topbar-metrics', migratedPins\)/);
+    assert.match(layoutModelSource,
+        /migrateAccountTitleTopbarPins\(\s*'go', goAccounts, poolMigration\.metrics\['topbar-metrics'\]\)/);
+    // Claude saved accounts move the bare `claude` entry to their first
+    // account card with the same rule (their ids were never title-based).
+    assert.match(layoutModelSource, /status\?\.key === 'claude' && status\.workspace_id/);
+    assert.match(layoutModelSource,
+        /migrateBareAccountLayoutJson\([\s\S]*?'claude', claudeAccountIds\)/);
+    assert.doesNotMatch(layoutModelSource, /migrateAccountTitleLayoutJson\([^)]*'claude'/);
     // Account ids are fixed over every account before the hidden ones go.
-    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go'])");
+    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude', 'codex'])");
     assert.ok(ids >= 0 && ids < hidden);
-    assert.match(extensionSource,
-        /withAccountLayoutIds\(\s*statuses, assignLayoutIds\(statuses\), this\._accountLayoutIds\)/);
+    // Pool-split statuses are expanded before ids are assigned, then the
+    // shared pool mapping overrides their ids (the ids the layout page builds).
+    const expand = render.indexOf('expandPoolStatuses(');
+    const accountIds = render.indexOf(
+        'withAccountLayoutIds(\n                poolStatuses, assignLayoutIds(poolStatuses), this._accountLayoutIds)');
+    const poolIds = render.indexOf('withPoolLayoutIds(\n            poolStatuses,');
+    assert.ok(expand >= 0 && poolIds > expand && accountIds > poolIds);
+    // Hidden pool cards stay out of the popup and its split detection.
+    assert.match(extensionSource, /isPoolHidden\(option\.key, option\.pool, hiddenPools, option\.workspace \?\? ''\)/);
+    // The popup persists the resolved suffix per pool so ids stay stable
+    // when another pool appears or disappears.
+    // The popup refreshes suffixes through the shared helper and keeps the
+    // remembered ones when the provider has no account identity this refresh.
+    assert.match(extensionSource, /refreshPoolOptionSuffixes\(\n\s*key, entries,/);
+    assert.match(extensionSource, /this\._poolAccountsByKey\?\.\[key\] \?\? \{\}/);
+});
+
+// --- Issue #53: pool-split cards ---
+
+const REPO_DIR = new URL('..', import.meta.url).pathname;
+const SCHEMA_PATH = `${REPO_DIR}gnome-shell-extension/schemas/org.gnome.shell.extensions.agent-quota.gschema.xml`;
+
+test('a pool-split card derives its label from the pool name; the custom label still wins', () => {
+    const plan = {plan: 'Pro', name: 'Gemini', key: 'gemini'};
+    const options = {showCardTitle: true, showOrgName: true, showUserInfo: true};
+    assert.equal(providerHeaderLabels({...plan, pool: 'C/C'}, options).title, 'C/C');
+    assert.equal(providerHeaderLabels({...plan, pool: 'C/C', user: 'a@b.c'}, options).user, 'a@b.c');
+    // A user label from #58 overrides the pool name.
+    assert.equal(providerHeaderLabels({...plan, pool: 'C/C'}, {...options, customTitle: 'Mine'}).title, 'Mine');
+    // A merged card (no pool) keeps the plan label.
+    assert.equal(providerHeaderLabels({...plan}, options).title, 'Pro');
+});
+
+test('pool identities are remembered per provider in one extension-owned key', () => {
+    const schema = readFileSync(SCHEMA_PATH, 'utf8');
+    assert.match(schema, /<key name="pool-options" type="as">/);
+    const server = readFileSync(`${REPO_DIR}gnome-shell-extension/settings_server.py`, 'utf8');
+    assert.match(server, /"pool-options",\n/);
+    // The key belongs to the extension: never pushed from or mirrored into
+    // config.toml, like the other detected-state keys.
+    const owned = server.slice(server.indexOf('EXTENSION_OWNED_KEYS = frozenset({'),
+        server.indexOf('})', server.indexOf('EXTENSION_OWNED_KEYS = frozenset({')) + 2);
+    assert.match(owned, /"pool-options"/);
+    // The popup writes it and ignores its own write echo.
+    assert.match(extensionSource, /mergePoolOptions\(\s*this\._settings\.get_strv\('pool-options'\), statuses\)/);
+    assert.match(extensionSource, /key === 'pool-options'/);
+    // The split state is read from the saved layout against the remembered pools.
+    assert.match(extensionSource, /poolSplitKeys\(\s*this\._settings\.get_string\('popup-layout'\),/);
+});
+
+test('the layout editor offers split and merge for providers with pools', () => {
+    const editor = readFileSync(`${REPO_DIR}gnome-shell-extension/web-settings/layout-editor.js`, 'utf8');
+    assert.match(editor, /text: 'Quota pools'/);
+    assert.match(editor, /Split \$\{providerTitle\(provider\.id\)\} into pools/);
+    assert.match(editor, /Merge \$\{providerTitle\(provider\.id\)\} pools/);
+    assert.match(editor, /splitProviderIntoPools\(layout, providerId, data\)/);
+    assert.match(editor, /mergeProviderPools\(layout, providerId, data\)/);
+});
+
+test('the appearance preview labels a pool card with the pool name', () => {
+    const appearance = readFileSync(`${REPO_DIR}gnome-shell-extension/web-settings/appearance.js`, 'utf8');
+    assert.match(appearance, /info\.pool \? providerName : \(SAMPLE_PLANS\[providerId\]/);
+});
+
+test('hidden pool cards have their own extension-owned setting', () => {
+    const schema = readFileSync(SCHEMA_PATH, 'utf8');
+    assert.match(schema, /<key name="hidden-pools" type="as">/);
+    const server = readFileSync(`${REPO_DIR}gnome-shell-extension/settings_server.py`, 'utf8');
+    assert.match(server, /"hidden-pools",\n/);
+    const owned = server.slice(server.indexOf('EXTENSION_OWNED_KEYS = frozenset({'),
+        server.indexOf('})', server.indexOf('EXTENSION_OWNED_KEYS = frozenset({')) + 2);
+    assert.match(owned, /"hidden-pools"/);
+    // The layout endpoint accepts it with the other per-card lists.
+    assert.match(server, /\{"hidden-metrics", "codex-workspaces", "hidden-accounts", "hidden-pools"\}/);
 });

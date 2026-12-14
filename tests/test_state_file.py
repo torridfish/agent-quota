@@ -440,6 +440,7 @@ class MetricRedactionTests(unittest.TestCase):
             is_remaining = True
             muted = False
             insufficient = False
+            pool = ""
 
         status = ProviderStatus(
             key="deepseek", name="DeepSeek", mode="payg", metrics=[BadMetric()]
@@ -909,6 +910,7 @@ class NonFinitePercentageTests(unittest.TestCase):
             is_remaining = True
             muted = False
             insufficient = False
+            pool = ""
 
         metric = BadMetric()
         metric.pct = pct
@@ -1281,10 +1283,19 @@ class CacheWriteFailureTests(unittest.TestCase):
         cache_file.write_text(json.dumps({"old": True}))
         old = self._time.time() - 3600
         os.utime(cache_file, (old, old))
-        cache_file.chmod(0o444)
-        self.addCleanup(cache_file.chmod, 0o644)
+        # Main's cache writer opens the file with os.open(O_CREAT, 0600), so a
+        # read-only file is tightened and overwritten. Fail the open itself to
+        # exercise the write-failure path.
+        real_open = os.open
+
+        def deny_cache_open(path, *args, **kwargs):
+            if Path(path) == cache_file:
+                raise OSError(13, "Permission denied")
+            return real_open(path, *args, **kwargs)
+
         err = io.StringIO()
-        with contextlib.redirect_stderr(err):
+        with mock.patch.object(common.os, "open", deny_cache_open), \
+                contextlib.redirect_stderr(err):
             data = common.get_cached_or_fetch(
                 "write-failure-probe", lambda: {"fresh": True}, ttl=0
             )
@@ -1328,6 +1339,104 @@ class PlatformImportTests(unittest.TestCase):
         result = self.run_python(code)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("controlled", result.stdout)
+
+
+class AccountCardContractTests(unittest.TestCase):
+    """Post-merge contract: multi-account cards keep freshness and identities."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.cache_dir = Path(self._tmp.name)
+        self._patch = mock.patch.object(common, "CACHE_DIR", self.cache_dir)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        self.addCleanup(common.take_cache_events)
+
+    def fetch_accounts(self, key: str, cache_name: str, items: list[dict]) -> list:
+        def fetch(browsers):
+            return common.get_cached_or_fetch(cache_name, lambda: items, ttl=120)
+
+        provider = cache_provider(key, key.title(), fetch)
+        return agent_quota.fetch_one(key, provider, None)
+
+    def test_codex_account_cards_keep_freshness_and_identity_account(self) -> None:
+        items = [
+            {
+                "identity": {
+                    "plan": "Work",
+                    "account": True,
+                    "workspace_id": "fp:aaa",
+                    "key_fingerprint": "fp:aaa",
+                    "account_title": "Work",
+                    "credential_digest": "d1",
+                    "source": "codex.conf",
+                }
+            },
+            {
+                "identity": {
+                    "plan": "Personal",
+                    "account": True,
+                    "workspace_id": "fp:bbb",
+                    "key_fingerprint": "fp:bbb",
+                    "account_title": "Personal",
+                    "credential_digest": "d2",
+                    "source": "codex.conf",
+                }
+            },
+        ]
+        statuses = self.fetch_accounts("codex", "codex:conf", items)
+        self.assertEqual(len(statuses), 2)
+        payload = agent_quota._status_json(statuses)
+        for card, fingerprint, title in zip(
+            payload["statuses"], ("fp:aaa", "fp:bbb"), ("Work", "Personal")
+        ):
+            self.assertEqual(card["workspace_id"], fingerprint)
+            self.assertEqual(card["key_fingerprint"], fingerprint)
+            self.assertIs(card["account"], True)
+            self.assertIs(card["identity"]["account"], True)
+            self.assertEqual(card["identity"]["account_title"], title)
+            # credential_digest is an internal cache id, not exported.
+            self.assertNotIn("credential_digest", card["identity"])
+            self.assertIsNotNone(card["freshness"])
+            self.assertEqual(card["freshness"]["file"], "codex:conf.json")
+            self.assertEqual(card["freshness"]["ttl_seconds"], 120)
+            self.assertFalse(card["freshness"]["stale"])
+
+    def test_claude_account_cards_keep_freshness_and_fingerprint_identity(self) -> None:
+        items = [
+            {
+                "identity": {
+                    "plan": "Claude",
+                    "workspace_id": "fp:c1",
+                    "key_fingerprint": "fp:c1",
+                    "source": "session key",
+                }
+            },
+            {
+                "identity": {
+                    "plan": "Claude 2",
+                    "workspace_id": "fp:c2",
+                    "key_fingerprint": "fp:c2",
+                    "source": "session key",
+                }
+            },
+        ]
+        statuses = self.fetch_accounts("claude", "claude-accounts", items)
+        self.assertEqual(len(statuses), 2)
+        payload = agent_quota._status_json(statuses)
+        for card, fingerprint in zip(
+            payload["statuses"], ("fp:c1", "fp:c2")
+        ):
+            self.assertEqual(card["workspace_id"], fingerprint)
+            self.assertEqual(card["key_fingerprint"], fingerprint)
+            self.assertIs(card["account"], False)
+            self.assertNotIn("account", card["identity"])
+            self.assertEqual(card["identity"]["workspace_id"], fingerprint)
+            self.assertEqual(card["identity"]["key_fingerprint"], fingerprint)
+            self.assertIsNotNone(card["freshness"])
+            self.assertEqual(card["freshness"]["file"], "claude-accounts.json")
+            self.assertEqual(card["freshness"]["ttl_seconds"], 120)
 
 
 class FreshnessTests(unittest.TestCase):

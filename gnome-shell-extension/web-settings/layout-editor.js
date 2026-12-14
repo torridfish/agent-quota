@@ -14,6 +14,7 @@ import {
     setProviderTitle,
 } from '../layout-model.js';
 import {normalizeProviderOrder} from '../meter-layout.js';
+import {hiddenPoolsWith} from '../workspace-selection.js';
 import {createEditHistory} from './edit-history.js';
 import {gaugeColours, previewGrid, previewHeader, previewHeaderCompact, sampleGaugeContent, unavailableGauge} from './gauge-preview.js';
 import {
@@ -24,13 +25,25 @@ import {
     cardSelectionSettings,
     enabledCardIds,
     fitLayoutToColumns,
+    hiddenPools,
+    hiddenPoolsClearedFor,
     layoutCards,
     legacyCardIds,
+    mergeProviderPools,
+    accountOptions,
     metricMap,
+    poolCardAccountShown,
     planLayoutImport,
+    poolCards,
+    restorableHiddenPools,
+    poolSplitProviders,
+    providerPoolNames,
+    providerTitle,
     saveChange,
     saveLayoutColumns,
+    showPoolCards,
     showToast,
+    splitProviderIntoPools,
     state,
     subscribe,
 } from './store.js';
@@ -202,6 +215,7 @@ export function snapshot() {
             'hidden-metrics': [...(state.settings['hidden-metrics'] ?? [])],
             'codex-workspaces': [...(state.settings['codex-workspaces'] ?? [])],
             'hidden-accounts': [...(state.settings['hidden-accounts'] ?? [])],
+            'hidden-pools': [...(state.settings['hidden-pools'] ?? [])],
         },
     });
 }
@@ -504,7 +518,39 @@ export function renderLayout(container) {
     const removeCard = providerId => {
         const nextIds = layout.providers.map(item => item.id).filter(id => id !== providerId);
         const next = removeProvider(layout, providerId);
-        commit(next, cardSelectionSettings(nextIds));
+        const settings = cardSelectionSettings(nextIds);
+        // Removing one pool card hides that pool (the provider stays split,
+        // or turns off when its last card goes).  Without this the pool would
+        // come back on the next render: enabledCardIds lists every visible
+        // pool of an enabled split provider.
+        const poolCard = poolCardOf(providerId);
+        if (poolCard) {
+            settings['hidden-pools'] = hiddenPoolsWith(
+                poolCard.key, poolCard.pool, state.settings['hidden-pools'] ?? [], true,
+                poolCard.workspaceId);
+        }
+        commit(next, settings);
+    };
+
+    // The pool a layout card id belongs to (`gemini:C_C`), or null.
+    const poolCardOf = cardId => {
+        const key = cardProviderId(cardId);
+        const card = poolCards(key, data).find(item => item.id === cardId);
+        return card ? {key, pool: card.pool, workspaceId: card.workspaceId ?? ''} : null;
+    };
+
+    // Show a hidden pool again: drop its hidden entry, and when the provider
+    // is split put its card(s) back on the grid so it is visible at once.
+    const showPool = (key, pool, workspace = '') => {
+        const hidden = hiddenPoolsWith(
+            key, pool, state.settings['hidden-pools'] ?? [], false, workspace);
+        // Showing a pool restores its card even when the provider was turned
+        // off by removing its last pool card.
+        const {layout: next} = showPoolCards(layout, key, pool, data, workspace);
+        commit(next, {
+            ...cardSelectionSettings([...next.providers.map(provider => provider.id)]),
+            'hidden-pools': hidden,
+        });
     };
 
     const addCardAt = (providerId, col = null, row = null) => {
@@ -520,7 +566,43 @@ export function renderLayout(container) {
                 gaugeColumns: layout.columns,
             })
             : packLayout(seeded, metrics, {columns: layout.columns});
-        commit(next, cardSelectionSettings(nextIds));
+        const settings = cardSelectionSettings(nextIds);
+        // Re-adding the merged card of a provider whose pool cards were
+        // hidden shows every pool again: the stale hidden entries would
+        // otherwise filter its gauges out of the top-bar icon while the popup
+        // displays them.  Adding one pool card keeps the other entries.
+        if (!poolCardOf(providerId)) {
+            settings['hidden-pools'] = hiddenPoolsClearedFor(
+                cardProviderId(providerId), state.settings['hidden-pools'] ?? []);
+        }
+        commit(next, settings);
+    };
+
+    // Split one provider into per-pool cards, or merge its pool cards back
+    // into the single card.  Both keep the provider enabled: the pool cards
+    // and the merged card belong to the same provider.
+    const keptCardIds = providerId => layout.providers
+        .map(provider => provider.id)
+        .filter(id => cardProviderId(id) !== providerId);
+    const splitIntoPools = providerId => {
+        const {layout: next, cardIds} = splitProviderIntoPools(layout, providerId, data);
+        if (!cardIds.length)
+            return;
+        // Splitting shows every pool again: it clears the hidden entries of
+        // the provider, so a pool hidden before the merge comes back too.
+        commit(next, {
+            ...cardSelectionSettings([...keptCardIds(providerId), ...cardIds]),
+            'hidden-pools': hiddenPoolsClearedFor(
+                providerId, state.settings['hidden-pools'] ?? []),
+        });
+    };
+    const mergePools = providerId => {
+        const {layout: next} = mergeProviderPools(layout, providerId, data);
+        commit(next, {
+            ...cardSelectionSettings([...keptCardIds(providerId), providerId]),
+            'hidden-pools': hiddenPoolsClearedFor(
+                providerId, state.settings['hidden-pools'] ?? []),
+        });
     };
 
     // Hidden gauges are a per-provider setting (`codex:5h`), shared by every
@@ -1053,6 +1135,48 @@ export function renderLayout(container) {
         return chip;
     });
 
+    const poolCapable = data.providers.filter(provider =>
+        providerPoolNames(provider.id, data).length);
+    const splitNow = poolSplitProviders(data);
+    const poolChips = poolCapable.map(provider => {
+        const isSplit = splitNow.has(provider.id);
+        const chip = h('button', {
+            class: 'tray-chip provider-chip',
+            type: 'button',
+            title: isSplit
+                ? `Merge the pool cards of ${providerTitle(provider.id)} back into one card`
+                : `Show each quota pool of ${providerTitle(provider.id)} as its own card`,
+        }, icon(provider.id),
+            h('span', {text: isSplit
+                ? `Merge ${providerTitle(provider.id)} pools`
+                : `Split ${providerTitle(provider.id)} into pools`}),
+            uiIcon(isSplit ? 'minus' : 'plus', 'chip-plus'));
+        chip.addEventListener('click', () =>
+            (isSplit ? mergePools : splitIntoPools)(provider.id));
+        return chip;
+    });
+    // Pools the user removed from the grid (`hidden-pools`) come back through
+    // one chip each; the other pool cards are untouched.
+    // Restore chips follow the popup's account rules: an entry scoped to a
+    // hidden account is not offered, because restoring it would delete the
+    // hidden-pools entry while the card stays invisible (the account would
+    // have to be re-shown first, on the Providers page).
+    const hiddenPoolChips = restorableHiddenPools(data).map(({key, pool, workspace}) => {
+        const account = workspace
+            ? accountOptions(key, data).find(option => option.id === workspace)?.label ?? workspace
+            : '';
+        const label = account
+            ? `${providerTitle(key)} \u00b7 ${account} \u00b7 ${pool}`
+            : `${providerTitle(key)} \u00b7 ${pool}`;
+        const chip = h('button', {
+            class: 'tray-chip provider-chip',
+            type: 'button',
+            title: `Show the ${label} card again`,
+        }, icon(key), h('span', {text: `Show ${label}`}), uiIcon('plus', 'chip-plus'));
+        chip.addEventListener('click', () => showPool(key, pool, workspace ?? ''));
+        return chip;
+    });
+
     const gaugeChips = hiddenGaugeItems.map(({provider, label}) => {
         const chip = h('button', {
             class: 'tray-chip gauge-chip',
@@ -1219,6 +1343,25 @@ export function renderLayout(container) {
                     : 'Every provider is on the grid.'}),
             providerChips.length
                 ? h('div', {class: 'tray-chips'}, providerChips)
+                : null),
+        h('div', {class: 'tray-section'},
+            h('div', {class: 'tray-head'},
+                h('span', {class: 'tray-title', text: 'Quota pools'}),
+                poolChips.length
+                    ? statusPill(`${poolChips.length} provider${poolChips.length === 1 ? '' : 's'} with pools`, 'muted')
+                    : statusPill('None detected', 'muted')),
+            h('p', {class: 'tray-sub',
+                text: poolChips.length
+                    ? 'Split a provider so every quota pool renders as its own card; remove one card to hide that pool, or merge to go back to one card.'
+                    : 'No provider has reported more than one quota pool yet.'}),
+            poolChips.length ? h('div', {class: 'tray-chips'}, poolChips) : null,
+            hiddenPoolChips.length
+                ? h('div', {class: 'tray-head'},
+                    h('span', {class: 'tray-title', text: 'Hidden pool cards'}),
+                    statusPill(`${hiddenPoolChips.length} hidden`, 'muted'))
+                : null,
+            hiddenPoolChips.length
+                ? h('div', {class: 'tray-chips'}, hiddenPoolChips)
                 : null),
         h('div', {class: 'tray-section'},
             h('div', {class: 'tray-head'},
