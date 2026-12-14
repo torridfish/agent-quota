@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from curl_cffi import requests
 
 from common import (
+    CACHE_TTL,
     format_eta,
     get_cached_or_fetch,
     load_cookie_candidates,
@@ -269,7 +270,10 @@ def get_claude_usage(browsers: list[str] | None = None) -> dict:
     if isinstance(data, dict) and (not data.get("identity") or not data.get("source")):
         # Refresh immediately when a pre-identity cache entry is still fresh.
         data = get_cached_or_fetch(
-            cache_name, lambda: _fetch_claude_usage_uncached(browsers), ttl=0
+            cache_name,
+            lambda: _fetch_claude_usage_uncached(browsers),
+            ttl=0,
+            policy_ttl=CACHE_TTL,
         )
     return data
 

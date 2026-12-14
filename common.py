@@ -7,6 +7,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -35,11 +36,56 @@ def _effective_ttl(ttl: int, ttl_for: Callable[[object], int] | None, data: obje
         return ttl
 
 
+@dataclass(frozen=True)
+class CacheEvent:
+    """The cache file a provider operation actually used, and its real policy.
+
+    `ttl` is the effective lifetime the fetch applied (the shorter of the
+    passed TTL and any per-entry TTL), not a global default: Gemini, OpenCode
+    Go, OpenCode Zen and a Go entry that carries errors each cache for
+    different spans. The state payload reports these values so a panel does
+    not mark valid data stale.
+    """
+
+    name: str
+    path: Path
+    mtime: float
+    ttl: int
+
+
+# Fetch threads are one per provider (see agent_quota._submit_provider), so a
+# thread-local list records exactly the cache events of one provider fetch even
+# when several run concurrently. `take_cache_events` clears it after the read.
+_CACHE_EVENTS = threading.local()
+
+
+def _record_cache_event(name: str, cache_file: Path, ttl: int) -> None:
+    try:
+        mtime = cache_file.stat().st_mtime
+    except OSError:
+        # The data is fresh in this process even if the cache write failed;
+        # the file name still tells a reader which cache it corresponds to.
+        mtime = time.time()
+    events = getattr(_CACHE_EVENTS, "events", None)
+    if events is None:
+        events = _CACHE_EVENTS.events = []
+    events.append(CacheEvent(name=name, path=cache_file, mtime=mtime, ttl=ttl))
+
+
+def take_cache_events() -> list[CacheEvent]:
+    """Return and clear the cache events recorded on the calling thread."""
+    events = list(getattr(_CACHE_EVENTS, "events", []))
+    if events:
+        _CACHE_EVENTS.events = []
+    return events
+
+
 def get_cached_or_fetch(
     cache_name: str,
     fetch_func: Callable[[], T],
     ttl: int = CACHE_TTL,
     ttl_for: Callable[[T], int] | None = None,
+    policy_ttl: int | None = None,
 ) -> T:
     """
     Get data from cache if fresh, otherwise fetch and cache.
@@ -54,6 +100,10 @@ def get_cached_or_fetch(
         ttl_for: Optional per-entry TTL. Called with the cached value; the
             smaller of it and `ttl` decides freshness. Used for results that
             should expire sooner, such as an error that deserves a retry.
+        policy_ttl: TTL that governs the entry after a forced refresh. Callers
+            pass `ttl=0` to bypass the cache; `policy_ttl` then records what a
+            subsequent normal read would use, so freshness metadata stays
+            accurate. Defaults to `ttl`.
 
     Returns:
         Cached or freshly fetched data
@@ -78,6 +128,7 @@ def get_cached_or_fetch(
         if loaded:
             effective_ttl = _effective_ttl(ttl, ttl_for, cached)
             if cache_age < effective_ttl:
+                _record_cache_event(cache_name, cache_file, effective_ttl)
                 return cached  # type: ignore[return-value]
 
     # Check if another process is already updating
@@ -99,6 +150,7 @@ def get_cached_or_fetch(
                     # A forced refresh (ttl=0) never accepts the other
                     # process's cache; it waits, then fetches itself.
                     if effective_ttl > 0 and cache_age < effective_ttl + 10:
+                        _record_cache_event(cache_name, cache_file, effective_ttl)
                         return cast(T, waiting_data)
 
     # Need to fetch fresh data
@@ -120,6 +172,12 @@ def get_cached_or_fetch(
             # Failed to save cache, but we have the data
             pass
 
+        # Record the policy a later normal read would apply, not the `ttl=0`
+        # passed by a forced refresh.
+        policy = ttl if policy_ttl is None else policy_ttl
+        _record_cache_event(
+            cache_name, cache_file, _effective_ttl(policy, ttl_for, data)
+        )
         return data
 
     finally:

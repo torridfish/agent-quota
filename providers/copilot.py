@@ -11,7 +11,7 @@ from pathlib import Path
 
 from curl_cffi import requests
 
-from common import format_eta, get_cached_or_fetch, load_cookies
+from common import CACHE_TTL, format_eta, get_cached_or_fetch, load_cookies
 from toml_edit import read_secret_lines
 
 
@@ -220,7 +220,10 @@ def get_copilot_usage(token: str | None, browsers: list[str] | None = None) -> d
         data = fetch_browser()
         if isinstance(data, dict) and not _extract_copilot_identity(data):
             data = get_cached_or_fetch(
-                browser_cache, lambda: _fetch_copilot_usage_from_browser(browsers), ttl=0
+                browser_cache,
+                lambda: _fetch_copilot_usage_from_browser(browsers),
+                ttl=0,
+                policy_ttl=CACHE_TTL,
             )
         return data
 
@@ -238,6 +241,7 @@ def get_copilot_usage(token: str | None, browsers: list[str] | None = None) -> d
             if token
             else (lambda: _fetch_copilot_usage_from_browser(browsers)),
             ttl=0,
+            policy_ttl=CACHE_TTL,
         )
     return data
 

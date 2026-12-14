@@ -296,7 +296,9 @@ def get_go_usage(browsers: list[str] | None = None) -> list[dict]:
     data = get_cached_or_fetch("go", fetch, ttl=CACHE_TTL, ttl_for=_ttl_for)
     if not _cache_matches(data, expected):
         # Accounts, titles or keys changed since the cache was written.
-        data = get_cached_or_fetch("go", fetch, ttl=0, ttl_for=_ttl_for)
+        data = get_cached_or_fetch(
+            "go", fetch, ttl=0, ttl_for=_ttl_for, policy_ttl=CACHE_TTL
+        )
     return data
 
 

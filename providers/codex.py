@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from curl_cffi import requests
 
 from common import (
+    CACHE_TTL,
     finite_float,
     format_eta,
     get_cached_or_fetch,
@@ -368,7 +369,10 @@ def get_codex_usages(browsers: list[str] | None = None) -> list[dict]:
         # only workspace/source absence marks an old cache shape. A missing
         # identity plan is a legitimate state and must not refetch every run.
         data = get_cached_or_fetch(
-            cache_name, lambda: _fetch_codex_usages_uncached(browsers), ttl=0
+            cache_name,
+            lambda: _fetch_codex_usages_uncached(browsers),
+            ttl=0,
+            policy_ttl=CACHE_TTL,
         )
     return data
 
