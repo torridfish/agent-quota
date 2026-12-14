@@ -530,6 +530,50 @@ class CodexAccountStoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a known provider"):
                 store.set_codex_accounts([])
 
+    def test_expected_workspace_id_catches_a_same_title_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = self.store(directory)
+            first = store.set_codex_accounts(
+                [{"key": "tok1", "title": "Work"}], []
+            )
+            with self.assertRaisesRegex(ValueError, "changed since the page loaded"):
+                store.set_codex_accounts(
+                    [{"index": 1, "title": "Other"}],
+                    [{"index": 1, "title": "Work", "workspaceId": "stale-id"}],
+                )
+            # The id the page rendered is accepted.
+            self.assertEqual(
+                store.set_codex_accounts(
+                    [{"index": 1, "title": "Other"}], first
+                )[0]["workspaceId"],
+                first[0]["workspaceId"],
+            )
+
+    def test_renaming_keeps_the_immutable_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            created = store.set_codex_accounts(
+                [{"key": "tok1", "refresh_token": "r1", "title": "Work"}], []
+            )
+            renamed = store.set_codex_accounts(
+                [{"index": 1, "title": "Office"}], created
+            )
+        self.assertEqual(created[0]["workspaceId"], renamed[0]["workspaceId"])
+        self.assertEqual(renamed[0]["workspaceId"], codex_accounts.key_fingerprint("r1"))
+
+    def test_duplicate_refresh_tokens_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "refresh token"):
+                store.set_codex_accounts(
+                    [
+                        {"key": "t1", "refresh_token": "shared", "title": "A"},
+                        {"key": "t2", "refresh_token": "shared", "title": "B"},
+                    ],
+                    [],
+                )
+
     def test_unreadable_file_is_not_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "codex.conf"

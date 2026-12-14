@@ -248,8 +248,16 @@ function accountsEditor(providerId) {
     const save = providerId === 'go' ? saveGoAccounts : saveCodexAccounts;
     const accounts = state.data[accountsField] ?? [];
     // The page's view of the list, sent with every write so a stale tab cannot
-    // edit a different account after the indexes were renumbered.
-    const expected = () => accounts.map(account => ({index: account.index, title: account.title}));
+    // edit a different account after the indexes were renumbered.  Codex also
+    // sends the immutable workspaceId, so the CLI cannot replace an account
+    // while keeping its index and title; the Go endpoint compares the older
+    // index-and-title shape only.
+    const withId = providerId === 'codex';
+    const expected = () => accounts.map(account => ({
+        index: account.index,
+        title: account.title,
+        ...(withId && account.workspaceId ? {workspaceId: account.workspaceId} : {}),
+    }));
     // Titles here are the resolved ones, so saving a row makes its default
     // explicit; that keeps the title stable when another account is removed.
     const keptEntries = list => list.map(account => ({index: account.index, title: account.title}));
