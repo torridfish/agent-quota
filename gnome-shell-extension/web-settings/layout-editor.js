@@ -1,4 +1,5 @@
 import {
+    MAX_LAYOUT_COLUMNS,
     defaultLayout,
     insertGauge,
     layoutReadingOrder,
@@ -26,6 +27,7 @@ import {
     metricMap,
     planLayoutImport,
     saveChange,
+    saveLayoutColumns,
     showToast,
     state,
     subscribe,
@@ -45,6 +47,12 @@ import {
 // (hydrate) starts it over.
 const history = createEditHistory();
 subscribe('reload', () => history.reset());
+// A failed sequence can end at its original width, so comparing the final
+// snapshot alone cannot identify all undone or rejected writes.
+subscribe('rollback', ({key}) => {
+    if (!key || key === 'layout-columns')
+        history.reset();
+});
 
 function clamp(value, lower, upper) {
     return Math.max(lower, Math.min(upper, value));
@@ -106,12 +114,16 @@ export function layoutCardKeys() {
         ? card.id : `${card.id}\n${card.workspaceId}`));
 }
 
-function snapshot() {
+export function snapshot() {
     return structuredClone({
         layout: state.layout,
+        // Whether a layout has been saved: '' means the popup auto-fits the
+        // cards and only the `layout-columns` setting is persisted.
+        popupLayout: state.settings['popup-layout'] ?? '',
         // Not restored; it only makes the history stale when the cards change.
         cards: layoutCardKeys(),
         settings: {
+            'layout-columns': state.layout.columns,
             providers: [...(state.settings.providers ?? [])],
             'provider-order': [...(state.settings['provider-order'] ?? [])],
             'override-providers': Boolean(state.settings['override-providers']),
@@ -123,13 +135,55 @@ function snapshot() {
     });
 }
 
-function gridDropTarget(clientX, clientY, canvas, grid, options, columns, spanW) {
+/**
+ * The settings and layout that restore one history snapshot.  A snapshot
+ * taken while no layout was saved (`popupLayout` is '') is restored as the
+ * width setting alone, so the cards auto-fit again instead of freezing a
+ * saved layout at their old span.  A saved layout is written back in full.
+ */
+export function restoreSnapshotChanges(saved, metrics, currentPopupLayout = '') {
+    if (saved.popupLayout === '') {
+        // A width-only change (the +/- buttons) never saved a layout, so
+        // restore the width alone and keep the auto-layout empty.  When a
+        // layout was saved after this snapshot, popup-layout cannot be
+        // cleared, so restore the auto-fitted positions as a saved layout.
+        if (!currentPopupLayout) {
+            return {
+                settings: {...saved.settings, 'layout-columns': saved.layout.columns},
+                layout: null,
+            };
+        }
+    }
+    return {
+        settings: saved.settings,
+        layout: fitLayoutToColumns(saved.layout, metrics, saved.layout.columns),
+    };
+}
+
+// Snap the dragged left edge to the grid and widen the popup only when the
+// card crosses its right edge.  `spanAt` is the card's grid width, or a
+// function from a column count to that width, because a placeholder card
+// grows from one column to two once the grid has room.  The drop column and
+// the resulting width then use the span the card will actually take, so the
+// preview and the saved position agree and the grid stays within 1–5 columns.
+export function cardDropColumns(columns, startCol, spanAt, dx, pitch) {
+    const spanFor = typeof spanAt === 'function' ? spanAt : () => spanAt;
+    const span = spanFor(columns);
+    const col = clamp(startCol + Math.round(dx / pitch), 0, MAX_LAYOUT_COLUMNS - span);
+    let nextColumns = Math.max(columns, col + span);
+    // A card that widens with the grid no longer fits where the pointer
+    // landed: recompute with its expanded span and widen the grid to keep
+    // that column.
+    const expandedSpan = spanFor(nextColumns);
+    const expandedCol = clamp(col, 0, MAX_LAYOUT_COLUMNS - expandedSpan);
+    return {col: expandedCol, columns: Math.max(nextColumns, expandedCol + expandedSpan)};
+}
+
+function gridDropTarget(col, clientY, canvas, grid, options, spanW) {
     const rect = canvas.getBoundingClientRect();
     const scale = Number(canvas.dataset.scale) || 1;
-    const localX = (clientX - rect.left) / scale;
     const localY = (clientY - rect.top) / scale;
     const pitch = options.cellWidth + options.gaugeSpacing;
-    const col = clamp(Math.floor(localX / pitch), 0, Math.max(0, columns - spanW));
     const offsets = rowOffsets(grid.rowHeights, options.gaugeSpacing);
     let row = 0;
     if (offsets.length) {
@@ -152,6 +206,18 @@ function isInsideRect(clientX, clientY, rect, margin = 0) {
         && clientX <= rect.right + margin
         && clientY >= rect.top - margin
         && clientY <= rect.bottom + margin;
+}
+
+// On desktop the tray sits beside the grid. Reserve one scaled column
+// for expansion from the start of the drag, before the first column snaps.
+export function removalDropTarget(clientX, clientY, trayRect, workspaceRect, columns, scaledPitch) {
+    const expansionPitch = columns < MAX_LAYOUT_COLUMNS ? scaledPitch : 0;
+    if (trayRect.left >= workspaceRect.right && clientX >= workspaceRect.right
+        && clientX <= workspaceRect.right + expansionPitch
+        && clientY >= workspaceRect.top && clientY <= workspaceRect.bottom)
+        return false;
+    return isInsideRect(clientX, clientY, trayRect, 8)
+        || !isInsideRect(clientX, clientY, workspaceRect, 36);
 }
 
 function makeGauge(provider, gauge, content, handlers) {
@@ -277,9 +343,6 @@ export function renderLayout(container) {
     const settings = state.settings;
     const allIds = data.providers.map(provider => provider.id);
     const metrics = metricMap();
-    // The popup width is the user's maximum (Appearance > Maximum columns):
-    // the editor never changes it.  A card that does not fit is clamped or
-    // re-packed within these columns.
     const maxColumns = normalizeLayoutColumns(settings['layout-columns']);
     const layout = fitLayoutToColumns(state.layout, metrics, maxColumns);
     const info = id => cardInfo(id, data);
@@ -292,7 +355,7 @@ export function renderLayout(container) {
 
         const nextSettings = {...state.settings, ...extraSettings};
         const updatedMetrics = metricMap({...state.data, settings: nextSettings});
-        const packed = fitLayoutToColumns(nextLayout, updatedMetrics, maxColumns);
+        const packed = fitLayoutToColumns(nextLayout, updatedMetrics, nextLayout.columns);
         const reading = layoutReadingOrder(packed).map(cardProviderId);
         const order = normalizeProviderOrder(reading, allIds);
         const mergedSettings = {
@@ -310,15 +373,11 @@ export function renderLayout(container) {
     };
 
     const restoreSnapshot = saved => {
-        // The maximum width is not part of undo: repack for the current one.
         const restoredMetrics = metricMap({
             ...state.data,
             settings: {...state.settings, ...saved.settings},
         });
-        saveChange({
-            settings: saved.settings,
-            layout: fitLayoutToColumns(saved.layout, restoredMetrics, maxColumns),
-        });
+        saveChange(restoreSnapshotChanges(saved, restoredMetrics, state.settings['popup-layout'] ?? ''));
         history.settle(snapshot());
         renderLayout(container);
     };
@@ -413,7 +472,54 @@ export function renderLayout(container) {
     const dropPreview = h('div', {class: 'layout-drop-preview', hidden: true});
     canvas.append(dropPreview);
 
-    stage.append(canvas);
+    const widthLabel = h('span', {class: 'popup-width-value', 'aria-live': 'polite'});
+    const showWidth = columns => {
+        widthLabel.textContent = `Popup: ${columns} column${columns === 1 ? '' : 's'}`;
+    };
+    showWidth(layout.columns);
+    const resizePopup = columns => {
+        if (columns === layout.columns)
+            return;
+        const before = snapshot();
+        // The store reports save failures and rolls back the preview.
+        saveLayoutColumns(columns).catch(() => {});
+        history.record(before, snapshot());
+        renderLayout(container);
+    };
+    const grip = h('div', {
+        class: 'popup-width-grip', title: 'Drag to resize the popup',
+    });
+    grip.addEventListener('pointerdown', event => {
+        if (event.button !== 0)
+            return;
+        event.preventDefault();
+        const scale = Number(canvas.dataset.scale) || 1;
+        let columns = layout.columns;
+        // Draw outside the scroll container so the preview stays visible.
+        const rect = grip.getBoundingClientRect();
+        const guide = grip.cloneNode(false);
+        guide.classList.add('active');
+        guide.style.top = `${rect.top}px`;
+        guide.style.height = `${rect.height}px`;
+        guide.style.left = `${rect.left}px`;
+        document.body.append(guide);
+        grip.hidden = true;
+        trackDrag(event, move => {
+            const delta = Math.round((move.clientX - event.clientX) / (pitch * scale));
+            columns = clamp(layout.columns + delta, 1, MAX_LAYOUT_COLUMNS);
+            const left = rect.left + (columns - layout.columns) * pitch * scale;
+            const minLeft = Math.max(0, workspace.getBoundingClientRect().left);
+            guide.style.left = `${clamp(left, minLeft, window.innerWidth - rect.width)}px`;
+            showWidth(columns);
+        }, cancelled => {
+            guide.remove();
+            grip.hidden = false;
+            showWidth(layout.columns);
+            if (!cancelled)
+                resizePopup(columns);
+        });
+    });
+    stage.append(canvas, grip);
     workspace.append(stage);
 
     const narrowScreen = window.matchMedia('(max-width: 820px)').matches;
@@ -442,6 +548,8 @@ export function renderLayout(container) {
         const scale = Number(canvas.dataset.scale) || 1;
         const startX = event.clientX;
         const startY = event.clientY;
+        const spanAt = columns => providerGridSpan(
+            gridProvider, metrics.get(gridProvider.id) ?? null, columns).w;
         let moved = false;
         let target = null;
         let overTray = false;
@@ -456,16 +564,22 @@ export function renderLayout(container) {
             card.style.transform = `translate(${dx}px, ${dy}px)`;
             card.classList.add('dragging');
             const trayRect = tray.getBoundingClientRect();
-            const canvasRect = workspace.getBoundingClientRect();
-            overTray = isInsideRect(moveEvent.clientX, moveEvent.clientY, trayRect, 8)
-                || !isInsideRect(moveEvent.clientX, moveEvent.clientY, canvasRect, 36);
+            const workspaceRect = workspace.getBoundingClientRect();
+            const drop = cardDropColumns(layout.columns, gridProvider.col, spanAt, dx, pitch);
+            overTray = removalDropTarget(moveEvent.clientX, moveEvent.clientY, trayRect, workspaceRect,
+                layout.columns, pitch * scale);
             tray.classList.toggle('drop-remove', overTray);
             card.classList.toggle('will-remove', overTray);
             if (overTray) {
+                showWidth(layout.columns);
                 hideDropPreview();
                 target = null;
             } else {
-                target = gridDropTarget(moveEvent.clientX, moveEvent.clientY, canvas, grid, options, layout.columns, gridProvider.w);
+                target = {
+                    ...gridDropTarget(drop.col, moveEvent.clientY, canvas, grid, options, spanAt(drop.columns)),
+                    columns: drop.columns,
+                };
+                showWidth(target.columns);
                 showDropPreview({...target, height: gridProvider.card.height});
             }
         };
@@ -473,6 +587,7 @@ export function renderLayout(container) {
         const onEnd = cancelled => {
             card.classList.remove('dragging', 'will-remove');
             card.style.transform = '';
+            showWidth(layout.columns);
             tray.classList.remove('drop-remove');
             hideDropPreview();
             if (cancelled || !moved)
@@ -482,7 +597,8 @@ export function renderLayout(container) {
                 return;
             }
             if (target) {
-                const next = placeProvider(layout, gridProvider.id, target.col, target.row, metrics, {columns: layout.columns});
+                const next = placeProvider({...layout, columns: target.columns},
+                    gridProvider.id, target.col, target.row, metrics);
                 commit(next);
             }
         };
@@ -660,7 +776,10 @@ export function renderLayout(container) {
 
             const wsRect = workspace.getBoundingClientRect();
             if (isInsideRect(moveEvent.clientX, moveEvent.clientY, wsRect, 12)) {
-                target = gridDropTarget(moveEvent.clientX, moveEvent.clientY, canvas, grid, options, layout.columns, span.w);
+                const scale = Number(canvas.dataset.scale) || 1;
+                const dx = (moveEvent.clientX - canvas.getBoundingClientRect().left) / scale;
+                const col = clamp(Math.floor(dx / pitch), 0, layout.columns - span.w);
+                target = gridDropTarget(col, moveEvent.clientY, canvas, grid, options, span.w);
                 showDropPreview(target);
             } else {
                 target = null;
@@ -924,12 +1043,13 @@ export function renderLayout(container) {
 
     const toolbar = h('div', {class: 'layout-toolbar'},
         h('div', {class: 'toolbar-group'},
-            h('a', {
-                class: 'toolbar-value',
-                href: '#appearance',
-                title: 'Set the popup width under Appearance > Maximum columns; the popup is never wider than this.',
-                text: `Up to ${grid.columns} col${grid.columns === 1 ? '' : 's'} · change in Appearance`,
-            })),
+            button('', {className: 'button ghost icon-only', iconName: 'minus',
+                title: 'Narrow popup by one column', disabled: layout.columns <= 1,
+                onClick: () => resizePopup(layout.columns - 1)}),
+            widthLabel,
+            button('', {className: 'button ghost icon-only', iconName: 'plus',
+                title: 'Widen popup by one column', disabled: layout.columns >= MAX_LAYOUT_COLUMNS,
+                onClick: () => resizePopup(layout.columns + 1)})),
         h('div', {class: 'toolbar-group'},
             segmentedControl([
                 {value: 'fit', label: 'Fit', title: 'Scale the popup to the available width'},
@@ -963,8 +1083,8 @@ export function renderLayout(container) {
     }
 
     const legend = h('div', {class: 'layout-tips'},
-        h('span', {}, uiIcon('move'), 'Drag card to move'),
-        h('span', {}, uiIcon('resize'), 'Drag a card’s right edge to make it wider'),
+        h('span', {}, uiIcon('move'), 'Drag cards to move or extend the grid'),
+        h('span', {}, uiIcon('resize'), 'Drag the right edge of the grid or a card to resize it'),
         h('span', {}, uiIcon('close'), 'Hover a gauge and click × to hide it'));
 
     const canvasColumn = h('div', {class: 'layout-canvas-col'}, workspace);
@@ -993,7 +1113,9 @@ export function renderLayout(container) {
         if (!canvas.isConnected)
             return;
         const narrow = canvasColumn.clientWidth < 520;
-        const availableWidth = Math.max(240, canvasColumn.clientWidth - (narrow ? 32 : 44));
+        const style = getComputedStyle(workspace);
+        const availableWidth = workspace.clientWidth - parseFloat(style.paddingLeft)
+            - parseFloat(style.paddingRight) - parseFloat(getComputedStyle(stage).marginRight);
         const minScale = narrow ? 0.7 : 0.85;
         const scale = zoomMode === 'full'
             ? 1

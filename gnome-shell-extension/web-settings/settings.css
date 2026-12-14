@@ -781,21 +781,44 @@ select { min-width: 160px; cursor: pointer; }
 }
 .toolbar-group { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .toolbar-label { font-size: 13px; font-weight: 500; color: var(--muted); }
-.toolbar-value {
-  display: inline-flex;
-  align-items: center;
-  min-height: 34px;
-  padding: 0 12px 0 0;
-  border: 0;
-  border-radius: 0;
-  background: none;
+.popup-width-value {
+  min-width: 9em;
+  text-align: center;
   font-size: 12px;
-  font-weight: 500;
-  color: var(--muted);
-  cursor: pointer;
-  text-decoration: none;
+  font-variant-numeric: tabular-nums;
 }
-.toolbar-value:hover { text-decoration: underline; }
+.popup-width-grip {
+  position: absolute;
+  /* Leave room for the card handle, which extends up to 11px. */
+  left: calc(100% + 12px);
+  top: 0;
+  height: 100%;
+  width: 14px;
+  cursor: ew-resize;
+  touch-action: none;
+  display: grid;
+  place-items: center;
+  z-index: 3;
+}
+.popup-width-grip::before {
+  content: '';
+  height: 42px;
+  width: 4px;
+  border-radius: 2px;
+  background: var(--muted);
+}
+.popup-width-grip:hover::before, .popup-width-grip.active::before {
+  background: var(--accent);
+}
+.popup-width-grip[hidden], .layout-stage:has(.layout-card.dragging) .popup-width-grip {
+  display: none;
+}
+.popup-width-grip.active {
+  position: fixed;
+  pointer-events: none;
+  z-index: 1000;
+  border-left: 2px dashed var(--canvas-accent);
+}
 .layout-toolbar .spacer { flex: 1; }
 .layout-actions { display: inline-flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .layout-secondary { display: inline-flex; gap: 6px; align-items: center; }
@@ -860,6 +883,7 @@ select { min-width: 160px; cursor: pointer; }
   justify-content: safe center;
 }
 .layout-stage {
+  margin-right: 26px;
   position: relative;
   flex: 0 0 auto;
 }
