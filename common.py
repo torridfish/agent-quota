@@ -148,12 +148,32 @@ def redact_known_secret(text: str, *secrets: str | None) -> str:
     """Remove exact credential values a provider knows it sent.
 
     Pattern matching cannot recognise every key format, so a provider that
-    formats server-provided data into an error removes the token it holds.
+    formats server-provided data into an error or a label removes the token it
+    holds.
     """
     for secret in secrets:
         if secret and len(secret) >= 4:
             text = text.replace(secret, "[redacted]")
     return text
+
+
+def redact_known_secret_json(value: object, *secrets: str | None) -> object:
+    """Recursively remove exact credential values from a provider payload.
+
+    Provider metadata (plan names, window type labels) can embed the configured
+    credential in any nested string. Scrubbing the whole payload before it is
+    cached, formatted, or rendered keeps that value out of every later field.
+    """
+    if isinstance(value, str):
+        return redact_known_secret(value, *secrets)
+    if isinstance(value, list):
+        return [redact_known_secret_json(item, *secrets) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: redact_known_secret_json(item, *secrets)
+            for key, item in value.items()
+        }
+    return value
 
 
 def http_error_message(code: int, service: str = "") -> str:
