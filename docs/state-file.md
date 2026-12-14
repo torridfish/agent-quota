@@ -153,11 +153,15 @@ Field notes:
   redacted; unknown provider fields never reach the payload.
 - `state`: `ok`, `auth_err`, or `net_err` for the card as a whole;
   `error` carries a short reason. Provider errors never remove the card.
-  Error text is redacted before it is stored: bearer tokens, `key=value`
-  forms for keys/tokens/secrets/cookies/sessions, and well-known credential
+  Providers do not copy HTTP response bodies into errors: an HTTP failure is
+  reported as its status and standard reason (`HTTP 401 Unauthorized
+  (OpenRouter)`), and a provider that formats server-supplied data into a
+  message removes the credential it holds. Error text then passes through
+  `redact_secrets` as a second line of defense: bearer tokens, quoted JSON
+  values, query parameters (`?key=`, `?token=`), whole Cookie headers with
+  several assignments, short labelled values, and well-known credential
   shapes (`sk-...`, GitHub tokens, Google API keys, JWTs) become
-  `[redacted]`, so a provider that echoes a rejected credential cannot write
-  it to the file.
+  `[redacted]`, so a rejected credential cannot reach the file.
 - `freshness`: the cache file the fetch actually used, reported as `file`,
   `updated_at` (ISO 8601 mtime) and `age_seconds`, with `stale` true once
   `age_seconds` reaches `ttl_seconds`. `ttl_seconds` is the effective TTL that
@@ -176,8 +180,14 @@ Field notes:
   spend already inverted, so a panel can compare and sort directly. `null`
   for a metric without a percentage (for example a currency balance);
   such a metric carries the amount in `value`.
+- `metrics[].label`, `value`, and `reset`: metric text is provider-supplied
+  too, so it is redacted like every other string. Numeric fields are
+  validated: a balance that is not a number renders as `0`, and a malformed
+  percentage becomes `null` instead of escaping into the payload.
 - `metrics[].reset`: a short human countdown (`4h19′`) as the CLI renders it.
 - No credentials: cookies, API keys, and tokens never appear in the payload.
+  Every string in the payload, including metric text and nested identity
+  values, receives a final redaction pass.
 
 ## Example consumer
 
