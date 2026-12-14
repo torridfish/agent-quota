@@ -751,6 +751,34 @@ class ZaiMetadataCredentialTests(unittest.TestCase):
         plan = result["statuses"][0]["plan"].lower()
         self.assertIn("[redacted]", plan)
 
+    def test_lowercase_password_in_provider_error_is_scrubbed(self) -> None:
+        # The actual Z.ai error path: the provider redacts its own message,
+        # then fetch_one stores and serializes what is left.
+        from providers import zai
+
+        response = {
+            "success": False,
+            "msg": (
+                "invalid token configured-key-123 other=1 "
+                "password summerhouse sessionKey=abc123"
+            ),
+        }
+
+        def fetch(browsers):
+            with mock.patch(
+                "urllib.request.urlopen", return_value=self.response(response)
+            ):
+                return zai.get_zai_quota(self.OPAQUE)
+
+        provider = _Provider(
+            name="Z.ai", mode="usage", fetch=fetch,
+            adapt=agent_quota._adapt_zai, plan=agent_quota._plan_zai,
+        )
+        (status,) = agent_quota.fetch_one("zai", provider, None)
+        self.assertNotIn("summerhouse", status.error)
+        self.assertNotIn("abc123", status.error)
+        self.assert_output_clean([status], "summerhouse", "abc123")
+
 
 class DeepSeekBalancePrecisionTests(unittest.TestCase):
     """Round 3, finding 3: valid balances keep their precision."""
@@ -879,6 +907,41 @@ class ProseRedactionTests(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assertEqual(agent_quota.redact_secrets(text), text)
+
+    def test_lowercase_password_values_are_redacted(self) -> None:
+        # A password label names its value explicitly: no length, case or
+        # digit heuristic may leave a plain lowercase word readable.
+        cases = (
+            ("other=1 password secret sessionKey=abc123", "secret"),
+            ("other=1 password summerhouse sessionKey=abc123", "summerhouse"),
+            ("Password huntergreen", "huntergreen"),
+            ("passwd vowelhouse", "vowelhouse"),
+        )
+        for fragment, secret in cases:
+            with self.subTest(fragment=fragment):
+                redacted = agent_quota.redact_secrets("API error: " + fragment)
+                self.assertNotIn(secret, redacted)
+                self.assertIn("[redacted]", redacted)
+                if "other=1" in fragment:
+                    self.assertIn("other=1", redacted)
+
+    def test_lowercase_password_does_not_reach_json_or_state_file(self) -> None:
+        status = ProviderStatus(
+            key="zai", name="Z.ai", mode="usage", state="auth_err",
+            error=(
+                "API error: invalid token sk-abcdefgh "
+                "other=1 password summerhouse sessionKey=abc123"
+            ),
+        )
+        payload = agent_quota._status_json([status])
+        text = json.dumps(payload)
+        self.assertNotIn("summerhouse", text)
+        self.assertIn("other=1", text)
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            agent_quota.write_state_file(target, payload)
+            written = target.read_text(encoding="utf-8")
+        self.assertNotIn("summerhouse", written)
 
 
 class DecimalBoundTests(unittest.TestCase):

@@ -46,6 +46,11 @@ _DATE_LIKE_RE = re.compile(
     r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
 )
 
+# A password label names its value explicitly, so no length/case/digit
+# heuristic may leave it readable ("password secret" is a credential even
+# though both words are plain lowercase letters).
+_ALWAYS_SECRET_LABELS = frozenset({"password", "passwd"})
+
 # Credential-bearing headers are redacted whole: one header can carry several
 # assignments or a scheme and a value, and redacting only the first part would
 # leave the rest behind.
@@ -127,7 +132,8 @@ def _redact_quoted(match: re.Match[str]) -> str:
 
 def _redact_context(match: re.Match[str]) -> str:
     label, value, rest = match.groups()
-    if not _looks_secret(value):
+    normalized = label.lower().replace("_", "").replace("-", "")
+    if normalized not in _ALWAYS_SECRET_LABELS and not _looks_secret(value):
         return match.group(0)
     # Drop unlabelled trailing tokens, but keep a recognizable following
     # assignment (`other=1`); the assignment pass redacts it if it is itself a
