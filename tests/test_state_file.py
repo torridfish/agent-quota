@@ -808,6 +808,33 @@ class ZaiMetadataCredentialTests(unittest.TestCase):
         self.assertNotIn("abc123", status.error)
         self.assert_output_clean([status], "summerhouse", "abc123")
 
+    def test_password_with_equals_in_provider_error_is_scrubbed(self) -> None:
+        from providers import zai
+
+        response = {
+            "success": False,
+            "msg": (
+                "token expired other=1 password sunset=1234 "
+                "sessionKey=abc123"
+            ),
+        }
+
+        def fetch(browsers):
+            with mock.patch(
+                "urllib.request.urlopen", return_value=self.response(response)
+            ):
+                return zai.get_zai_quota(self.OPAQUE)
+
+        provider = _Provider(
+            name="Z.ai", mode="usage", fetch=fetch,
+            adapt=agent_quota._adapt_zai, plan=agent_quota._plan_zai,
+        )
+        (status,) = agent_quota.fetch_one("zai", provider, None)
+        self.assertNotIn("sunset=1234", status.error)
+        self.assertIn("other=1", status.error)
+        self.assertIn("sessionKey=[redacted]", status.error)
+        self.assert_output_clean([status], "sunset=1234")
+
 
 class DeepSeekBalancePrecisionTests(unittest.TestCase):
     """Round 3, finding 3: valid balances keep their precision."""
@@ -919,14 +946,24 @@ class ContextScannerTests(unittest.TestCase):
         redacted = agent_quota.redact_secrets("token expired " * 500)
         self.assertEqual(len(redacted), 7000)
 
-    def test_long_repeated_prose_scans_in_linear_time(self) -> None:
-        import time as _time
+    def test_scan_work_scales_linearly(self) -> None:
+        # Deterministic instrumentation of the context scanner: doubling the
+        # input must at most double the scanned characters (the round-10
+        # pre-fix scanner re-matched the whole suffix, which was quadratic).
+        common.reset_scan_count()
+        common.redact_secrets("token expired " * 1000)
+        one = common.scan_char_count()
+        self.assertGreater(one, 0)
+        common.reset_scan_count()
+        common.redact_secrets("token expired " * 2000)
+        two = common.scan_char_count()
+        self.assertGreater(two, one)
+        self.assertLess(two, one * 2.5)
 
-        start = _time.monotonic()
-        redacted = agent_quota.redact_secrets("token expired " * 4000)
-        elapsed = _time.monotonic() - start
-        self.assertEqual(len(redacted), 56000)
-        self.assertLess(elapsed, 5.0)
+    def test_context_match_is_bounded_by_label_and_value(self) -> None:
+        text = "token expired " * 2000
+        match = common._CONTEXT_SECRET_RE.search(text, 0)
+        self.assertLess(len(match.group(0)), 30)
 
     def test_adjacent_labels_redact_the_real_value(self) -> None:
         for text in (
@@ -1038,6 +1075,38 @@ class ProseRedactionTests(unittest.TestCase):
             agent_quota.write_state_file(target, payload)
             written = target.read_text(encoding="utf-8")
         self.assertNotIn("summerhouse", written)
+
+    def test_password_values_with_equals_are_redacted(self) -> None:
+        # An explicitly labeled password may contain an equals sign; only a
+        # following `name=` assignment is not part of the value.
+        for value in ("summerhouse==", "sunset=1234"):
+            with self.subTest(value=value):
+                redacted = agent_quota.redact_secrets(
+                    "API error: token expired other=1 password "
+                    f"{value} sessionKey=abc123"
+                )
+                self.assertNotIn(value, redacted)
+                self.assertIn("other=1", redacted)
+                self.assertIn("sessionKey=[redacted]", redacted)
+
+    def test_password_with_equals_does_not_reach_json_or_state_file(self) -> None:
+        status = ProviderStatus(
+            key="zai", name="Z.ai", mode="usage", state="auth_err",
+            error=(
+                "API error: token expired other=1 "
+                "password sunset=1234 sessionKey=abc123"
+            ),
+        )
+        payload = agent_quota._status_json([status])
+        text = json.dumps(payload)
+        self.assertNotIn("sunset=1234", text)
+        self.assertIn("other=1", payload["statuses"][0]["error"])
+        self.assertIn("sessionKey=[redacted]", text)
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            agent_quota.write_state_file(target, payload)
+            written = target.read_text(encoding="utf-8")
+        self.assertNotIn("sunset=1234", written)
 
     def test_date_prefix_does_not_hide_a_later_password(self) -> None:
         redacted = agent_quota.redact_secrets(

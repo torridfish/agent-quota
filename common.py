@@ -81,21 +81,26 @@ _ASSIGNED_SECRET_RE = re.compile(
 # A labelled credential in prose (`invalid token ABC123`). Its value may be
 # quoted. One or more further credential labels may sit between the first one
 # and the real value (`token password summerhouse`); the chain is redacted as
-# one credential. The value is only redacted when it looks like a credential,
-# so ordinary words ("token expired") stay readable; a recognizable
-# subsequent assignment is kept and redacted by its own pass.
+# one credential. The match deliberately stops at the value: capturing the
+# remainder of the clause made the scanner re-match the whole suffix on every
+# step, which was quadratic on long prose. A following assignment is searched
+# for only when the value is redacted.
 _QUOTED_VALUE_RE = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
 _LABEL_CHAIN_RE = rf"(?:{_SECRET_LABEL})(?:[ \t]+(?:{_SECRET_LABEL}))*"
 _CONTEXT_SECRET_RE = re.compile(
     rf"(?i)\b({_LABEL_CHAIN_RE})\b[ \t]+"
-    r"(\"[^\"\\]*(?:\\.[^\"\\]*)*\"|'[^'\\]*(?:\\.[^'\\]*)*'"
-    r"|[^=\s,;\"'&#]+(?![\w=:]))((?:[ \t]+[^\s,;\"'&#]+)*)"
+    rf"({_QUOTED_VALUE_RE}|[^=\s,;\"'&#]+(?![\w=:]))"
 )
 _ASSIGNMENT_START_RE = re.compile(r"\s+[A-Za-z_][\w.-]*\s*=")
+_CLAUSE_END_RE = re.compile(r"[,;\"'&#\n]")
 
-# Only a display-name label followed by a date stays readable; a date after a
-# real credential label (`access_token 2026-04-14`) is a value.
-_DATE_DISPLAY_LABELS = frozenset({"session"})
+# Explicit password labels are handled independently of the general heuristic:
+# their value may contain `=` (which the general value pattern excludes so
+# assignments stay intact) and is redacted regardless of its shape.
+_PASSWORD_LABEL_RE = re.compile(r"(?i)\b(?:password|passwd)\b[ \t]+")
+_TOKEN_RE = re.compile(rf"{_QUOTED_VALUE_RE}|[^\s,;\"'&#]+")
+_BARE_LABEL_RE = re.compile(rf"(?i)^(?:{_SECRET_LABEL})$")
+_ASSIGNMENT_TOKEN_RE = re.compile(r"^[A-Za-z_][\w.-]*\s*[:=]")
 
 # Well-known credential shapes, labelled or not.
 _SECRET_SHAPE_RES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -134,6 +139,23 @@ def _redact_assigned(match: re.Match[str]) -> str:
     return f"{match.group(1)}=[redacted]"
 
 
+# Characters examined by the context scanner (deterministic work metric for
+# the scaling regression; not thread-safe, tests only).
+_SCAN_CHARS = 0
+
+
+def _strip_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+        return token[1:-1]
+    return token
+
+
+def _skip_blanks(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos] in " \t":
+        pos += 1
+    return pos
+
+
 def _redact_quoted(match: re.Match[str]) -> str:
     return f"{match.group(1)}=[redacted]"
 
@@ -145,49 +167,101 @@ def _normalized_labels(chain: str) -> list[str]:
     ]
 
 
-def _redact_context_pass(text: str) -> str:
-    """One iterative scan for prose credentials.
+def _redact_password_pass(text: str) -> str:
+    """Redact the value of an explicit password/passwd label.
 
-    Walks the text left to right, never recursing: a match whose value is kept
-    (ordinary prose, or a display-name date) resumes the scan inside the
-    remainder, and a redacted match resumes after its kept assignment. This
-    replaces the round-7 mutual recursion, which hit the Python stack at a
-    few kilobytes of repeated non-secret prose.
+    Runs before the general prose scan: a password value may contain `=`, which
+    the general value pattern excludes so that assignments stay intact. The
+    value is the next whitespace-delimited token (or quoted); a bare credential
+    label between the password label and the value is skipped, and an
+    immediately following `name=` assignment means the previous token was the
+    value, not the label.
     """
+    pieces: list[str] = []
+    pos = 0
+    for label in _PASSWORD_LABEL_RE.finditer(text):
+        if label.start() < pos:
+            continue
+        token = _TOKEN_RE.match(text, label.end())
+        if token is None:
+            continue
+        while True:
+            bare = _BARE_LABEL_RE.fullmatch(_strip_quotes(token.group(0)))
+            following = _TOKEN_RE.match(text, _skip_blanks(text, token.end()))
+            if (
+                bare
+                and following is not None
+                and not _ASSIGNMENT_TOKEN_RE.match(_strip_quotes(following.group(0)))
+            ):
+                token = following
+                continue
+            break
+        pieces.append(text[pos : token.start()])
+        pieces.append("[redacted]")
+        pos = token.end()
+    pieces.append(text[pos:])
+    return "".join(pieces)
+
+
+def _redact_context_pass(text: str) -> str:
+    """One linear scan for prose credentials.
+
+    Walks the text left to right, never recursing and never re-matching text
+    it has already passed: a kept match (ordinary prose, or a display-name
+    date) resumes after its value, and a redacted value resumes after its kept
+    assignment. Only a redacted value pays for the clause scan that finds the
+    following assignment.
+    """
+    global _SCAN_CHARS
     pieces: list[str] = []
     pos = 0
     while True:
         match = _CONTEXT_SECRET_RE.search(text, pos)
         if not match:
+            _SCAN_CHARS += len(text) - pos
             pieces.append(text[pos:])
             return "".join(pieces)
+        _SCAN_CHARS += match.end() - pos
         pieces.append(text[pos : match.start()])
         chain = match.group(1)
         value = match.group(2)
-        rest = match.group(3) or ""
         labels = _normalized_labels(chain)
         if (
             labels == ["session"]
             and value[0] not in "\"'"
             and _DATE_LIKE_RE.fullmatch(value)
         ):
-            # A display name followed by a date is not a credential; keep it
-            # and continue scanning inside the remainder.
-            pieces.append(text[match.start() : match.end(2)])
-            pos = match.end(2)
+            # A display name followed by a date is not a credential; keep it.
+            pieces.append(text[match.start() : match.end()])
+            pos = match.end()
             continue
         if any(label in _ALWAYS_SECRET_LABELS for label in labels) or _looks_secret(
             value
         ):
             pieces.append(text[match.start() : match.end(1)] + " [redacted]")
-            # Keep a recognizable following assignment (`other=1`) for the
-            # assignment pass; drop unlabelled trailing tokens.
-            later = _ASSIGNMENT_START_RE.search(rest)
-            pos = match.start(3) + later.start() if later else match.end()
+            # A redacted value only: scan its clause for a recognizable
+            # following assignment (`other=1`) to keep, and drop the other
+            # unlabelled trailing tokens.
+            end_match = _CLAUSE_END_RE.search(text, match.end())
+            clause_end = end_match.start() if end_match else len(text)
+            _SCAN_CHARS += clause_end - match.end()
+            later = _ASSIGNMENT_START_RE.search(text, match.end(), clause_end)
+            pos = later.start() if later else clause_end
             continue
-        # Ordinary prose: keep the match and resume inside the remainder.
-        pieces.append(text[match.start() : match.end(2)])
-        pos = match.end(2)
+        # Ordinary prose: keep the match.
+        pieces.append(text[match.start() : match.end()])
+        pos = match.end()
+
+
+def reset_scan_count() -> None:
+    """Reset the scanner's scanned-character counter (tests)."""
+    global _SCAN_CHARS
+    _SCAN_CHARS = 0
+
+
+def scan_char_count() -> int:
+    """Total characters examined by the context scanner since the last reset."""
+    return _SCAN_CHARS
 
 
 def redact_secrets(text: str) -> str:
@@ -200,6 +274,7 @@ def redact_secrets(text: str) -> str:
     text = _AUTH_HEADER_RE.sub(r"\1=[redacted]", text)
     text = _COOKIE_HEADER_RE.sub(r"\1=[redacted]", text)
     text = _QUOTED_SECRET_RE.sub(_redact_quoted, text)
+    text = _redact_password_pass(text)
     text = _redact_context_pass(text)
     text = _ASSIGNED_SECRET_RE.sub(_redact_assigned, text)
     for pattern, replacement in _SECRET_SHAPE_RES:
