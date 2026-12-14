@@ -376,6 +376,23 @@ class GeminiLabelStoreTests(unittest.TestCase):
             directory,
         )
 
+    def test_labels_come_from_one_read_of_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gemini.conf"
+            path.write_text("GEMINI_PLAN=Pro\nGEMINI_USER=me@example.com\n")
+            store = self.store(Path(tmp))
+            real_open = open
+            opened: list[str] = []
+
+            def counting_open(file, *args, **kwargs):
+                opened.append(str(file))
+                return real_open(file, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=counting_open):
+                labels = store.gemini_labels()
+        self.assertEqual(labels, {"plan": "Pro", "user": "me@example.com"})
+        self.assertEqual(opened, [str(path)])
+
     def test_labels_roundtrip_and_other_lines_are_kept(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp) / "config"

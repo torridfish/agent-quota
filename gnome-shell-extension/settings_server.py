@@ -57,6 +57,7 @@ from toml_edit import (  # noqa: E402
     check_label_value,
     check_secret_value,
     file_lock,
+    find_secret_value,
     join_lines,
     load_secret_value,
     logical_entries,
@@ -530,9 +531,15 @@ class SecretStore:
         """
         if "gemini" not in self.by_id:
             return {"plan": "", "user": ""}
-        path = self._gemini_path()
+        # One read for both keys, so a save between two reads cannot pair
+        # the old plan with the new user.
+        try:
+            with open(self._gemini_path(), encoding="utf-8", newline="") as handle:
+                text = handle.read()
+        except (OSError, UnicodeDecodeError):
+            text = ""
         return {
-            field: load_secret_value(path, key) or ""
+            field: find_secret_value(text, key) or ""
             for field, key in GEMINI_LABEL_KEYS.items()
         }
 

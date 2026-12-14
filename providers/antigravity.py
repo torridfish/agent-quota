@@ -150,12 +150,14 @@ class _AgyTimeout(Exception):
 
 
 def _stop(proc: subprocess.Popen) -> None:
-    """Stop agy and any child that it started, if agy still runs.
+    """Stop agy and any child that it started, unless agy was reaped.
 
-    The check prevents a signal to a process group whose leader was already
-    reaped, because its id can be in use by another process.
+    Until Popen reaps agy, its process id cannot be used again, so the signal
+    reaches only this process group, also when agy itself has already exited
+    and its children still run. This function must not reap agy (as
+    ``proc.poll()`` would) before it sends the signal.
     """
-    if proc.poll() is not None:
+    if proc.returncode is not None:
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -172,8 +174,11 @@ def _run(binary: str, args: tuple[str, ...], timeout: float) -> tuple[int, str, 
     agy runs in its own process group. It is stopped with all of its
     children when the timeout ends, when it asks for a login on stderr, and
     when the caller is interrupted (for example by Ctrl+C). Raises
-    ``_AgyTimeout`` when the timeout ends.
+    ``_AgyTimeout`` when the timeout ends, and before agy starts if no time
+    is left.
     """
+    if timeout <= 0:
+        raise _AgyTimeout()
     proc = subprocess.Popen(
         [binary, *args],
         stdin=subprocess.DEVNULL,
@@ -210,7 +215,9 @@ def _watch(proc: subprocess.Popen, deadline: float) -> tuple[int, str, str, bool
     def result(signed_out: bool) -> tuple[int, str, str, bool]:
         for fd, decoder in decoders.items():
             parts[fd].append(decoder.decode(b"", final=True))
-        code = proc.poll()
+        # Set only when the loop saw agy exit. No poll here: after the login
+        # prompt, _run must still signal the process group of a running agy.
+        code = proc.returncode
         return (
             -1 if code is None else code,
             "".join(parts[stdout_fd]),
@@ -314,9 +321,10 @@ def _run_agy_usage() -> dict:
         detail = ""
         if isinstance(result, dict):
             detail = str(result.get("error") or result.get("response") or "")
-        detail = _short(detail or stderr or stdout)
-        if _signed_out_text(detail):
+        # Check all of the text before it is shortened for the popup.
+        if _signed_out_text(f"{detail}\n{stderr}"):
             raise RuntimeError(_SIGNED_OUT_MESSAGE)
+        detail = _short(detail or stderr or stdout)
         raise RuntimeError(
             f"`agy -p /usage` failed with exit code {code}"
             + (f": {detail}" if detail else "")
@@ -340,9 +348,10 @@ def _usage_data(result: dict) -> dict:
     """
     status = result.get("status")
     if status != "SUCCESS":
-        detail = _short(result.get("error") or result.get("response") or "")
+        detail = str(result.get("error") or result.get("response") or "")
         if _signed_out_text(detail):
             raise RuntimeError(_SIGNED_OUT_MESSAGE)
+        detail = _short(detail)
         raise RuntimeError(
             f"`agy -p /usage` failed with status {status!r}"
             + (f": {detail}" if detail else "")

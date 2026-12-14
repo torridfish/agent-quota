@@ -415,6 +415,12 @@ class UsageDataTests(unittest.TestCase):
     def test_returns_command_data(self) -> None:
         self.assertIs(_usage_data(_cli_result()), _cli_result()["command"]["data"])
 
+    def test_long_error_before_not_signed_in_still_says_signed_out(self) -> None:
+        # The check runs before the text is shortened for the popup.
+        result = _cli_result(status="ERROR", error="X" * 350 + " Error: not signed in")
+        with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+            _usage_data(result)
+
     def test_failed_status_is_reported(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
             _usage_data(_cli_result(status="ERROR", response="not signed in"))
@@ -454,6 +460,13 @@ class UsageDataTests(unittest.TestCase):
     def test_missing_data_is_rejected(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "no quota data"):
             _usage_data(_cli_result(command={"name": "usage"}))
+
+
+def _kill_quietly(pid: int) -> None:
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
 
 
 class ClassifyTests(unittest.TestCase):
@@ -659,6 +672,37 @@ class RunAgyTests(unittest.TestCase):
                 antigravity._run(antigravity._agy_binary(), antigravity.USAGE_COMMAND, 25)
         self.assertLess(time.monotonic() - started, 5)
         child = int(pid_file.read_text())
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def test_no_time_left_does_not_start_agy(self) -> None:
+        with mock.patch.object(antigravity.subprocess, "Popen") as popen:
+            for timeout in (0, -1):
+                with self.subTest(timeout=timeout):
+                    with self.assertRaises(antigravity._AgyTimeout):
+                        antigravity._run("agy", antigravity.USAGE_COMMAND, timeout)
+        popen.assert_not_called()
+
+    def test_long_stderr_before_not_signed_in_still_says_signed_out(self) -> None:
+        body = "printf '%0350d' 0 >&2\necho ' Error: not signed in' >&2\nexit 1\n"
+        with self.fake_agy(body):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+
+    def test_login_prompt_stop_reaches_children_after_agy_exits(self) -> None:
+        # agy prints the prompt and exits at once; its child in the same
+        # process group must still be stopped.
+        pid_file = self.dir / "group-child.pid"
+        body = (
+            f'sleep 30 &\necho $! > "{pid_file}"\n'
+            'echo "Authentication required." >&2\nexit 1\n'
+        )
+        with self.fake_agy(body):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        child = int(pid_file.read_text())
+        self.addCleanup(lambda: _kill_quietly(child))
         time.sleep(0.2)
         with self.assertRaises(ProcessLookupError):
             os.kill(child, 0)
