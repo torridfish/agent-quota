@@ -108,7 +108,7 @@ export function layoutCardKeys() {
         ? card.id : `${card.id}\n${card.workspaceId}`));
 }
 
-function snapshot() {
+export function snapshot() {
     return structuredClone({
         layout: state.layout,
         // Whether a layout has been saved: '' means the popup auto-fits the
@@ -117,6 +117,7 @@ function snapshot() {
         // Not restored; it only makes the history stale when the cards change.
         cards: layoutCardKeys(),
         settings: {
+            'layout-columns': state.layout.columns,
             providers: [...(state.settings.providers ?? [])],
             'provider-order': [...(state.settings['provider-order'] ?? [])],
             'override-providers': Boolean(state.settings['override-providers']),
@@ -201,14 +202,15 @@ function isInsideRect(clientX, clientY, rect, margin = 0) {
         && clientY <= rect.bottom + margin;
 }
 
-/**
- * Whether a dragged card should be removed instead of moved: over the tray
- * (with a small margin) or far enough outside the workspace. The tray's
- * margin takes precedence where it overlaps the workspace margin.
- */
-export function removalDropTarget(clientX, clientY, trayRect, workspaceRect, removeMargin = 36) {
+// On desktop the tray sits beside the grid. Reserve one scaled column
+// for expansion before treating a horizontal drag as a removal.
+export function removalDropTarget(clientX, clientY, trayRect, workspaceRect, expansionPitch = 0) {
+    if (trayRect.left >= workspaceRect.right && clientX >= workspaceRect.right
+        && clientX <= workspaceRect.right + expansionPitch
+        && clientY >= workspaceRect.top && clientY <= workspaceRect.bottom)
+        return false;
     return isInsideRect(clientX, clientY, trayRect, 8)
-        || !isInsideRect(clientX, clientY, workspaceRect, removeMargin);
+        || !isInsideRect(clientX, clientY, workspaceRect, 36);
 }
 
 function makeGauge(provider, gauge, content, handlers) {
@@ -486,16 +488,24 @@ export function renderLayout(container) {
         event.preventDefault();
         const scale = Number(canvas.dataset.scale) || 1;
         let columns = layout.columns;
-        // Keep the centered stage fixed so that the left edge stays put.
-        grip.classList.add('active');
+        // Draw outside the scroll container so the preview stays visible.
+        const rect = grip.getBoundingClientRect();
+        const guide = grip.cloneNode(false);
+        guide.classList.add('active');
+        guide.style.top = `${rect.top}px`;
+        guide.style.height = `${rect.height}px`;
+        guide.style.left = `${rect.left}px`;
+        document.body.append(guide);
+        grip.hidden = true;
         trackDrag(event, move => {
             const delta = Math.round((move.clientX - event.clientX) / (pitch * scale));
             columns = clamp(layout.columns + delta, 1, MAX_LAYOUT_COLUMNS);
-            grip.style.left = `${(grid.width + (columns - layout.columns) * pitch) * scale}px`;
+            const left = rect.left + (columns - layout.columns) * pitch * scale;
+            guide.style.left = `${Math.min(left, window.innerWidth - rect.width)}px`;
             showWidth(columns);
         }, cancelled => {
-            grip.classList.remove('active');
-            grip.style.left = '';
+            guide.remove();
+            grip.hidden = false;
             showWidth(layout.columns);
             if (!cancelled)
                 resizePopup(columns);
@@ -547,7 +557,9 @@ export function renderLayout(container) {
             card.classList.add('dragging');
             const trayRect = tray.getBoundingClientRect();
             const workspaceRect = workspace.getBoundingClientRect();
-            overTray = removalDropTarget(moveEvent.clientX, moveEvent.clientY, trayRect, workspaceRect);
+            const drop = cardDropColumns(layout.columns, gridProvider.col, spanAt, dx, pitch);
+            overTray = removalDropTarget(moveEvent.clientX, moveEvent.clientY, trayRect, workspaceRect,
+                drop.columns > layout.columns ? pitch * scale : 0);
             tray.classList.toggle('drop-remove', overTray);
             card.classList.toggle('will-remove', overTray);
             if (overTray) {
@@ -555,7 +567,6 @@ export function renderLayout(container) {
                 hideDropPreview();
                 target = null;
             } else {
-                const drop = cardDropColumns(layout.columns, gridProvider.col, spanAt, dx, pitch);
                 target = {
                     ...gridDropTarget(drop.col, moveEvent.clientY, canvas, grid, options, spanAt(drop.columns)),
                     columns: drop.columns,
@@ -1094,7 +1105,9 @@ export function renderLayout(container) {
         if (!canvas.isConnected)
             return;
         const narrow = canvasColumn.clientWidth < 520;
-        const availableWidth = Math.max(240, canvasColumn.clientWidth - (narrow ? 32 : 44));
+        const style = getComputedStyle(workspace);
+        const availableWidth = workspace.clientWidth - parseFloat(style.paddingLeft)
+            - parseFloat(style.paddingRight) - parseFloat(getComputedStyle(stage).marginRight);
         const minScale = narrow ? 0.7 : 0.85;
         const scale = zoomMode === 'full'
             ? 1
