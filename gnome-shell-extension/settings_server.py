@@ -96,7 +96,7 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # /api/go-accounts endpoint, and the goAccounts workspaceId plus the
 # hidden-accounts setting, the geminiLabels state plus /api/gemini-labels,
 # and the per-card custom title in popup-layout.
-SERVER_VERSION = 11
+SERVER_VERSION = 13
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -130,8 +130,10 @@ EXTENSION_OWNED_KEYS = frozenset({
     "metric-options",
     "topbar-metric-options",
     "codex-workspace-options",
+    "pool-options",
     "codex-workspaces",
     "hidden-accounts",
+    "hidden-pools",
 })
 # [gnome] keys that earlier versions of the schema defined and the current one
 # does not.  A config.toml that still carries them is not an error: they are
@@ -158,7 +160,7 @@ RETIRED_KEYS = frozenset({
 })
 # Owned keys the page may still write (the user picks them); the rest are
 # written by the extension or through /api/layout only.
-USER_WRITABLE_OWNED_KEYS = frozenset({"codex-workspaces", "hidden-accounts"})
+USER_WRITABLE_OWNED_KEYS = frozenset({"codex-workspaces", "hidden-accounts", "hidden-pools"})
 MAX_HIDDEN_METRICS = 256
 MAX_HIDDEN_METRIC_LENGTH = 200
 # Shared display severity thresholds. They are not GSettings keys: the
@@ -181,7 +183,9 @@ LAYOUT_PROVIDER_SETTINGS = frozenset({"provider-order", "providers", "override-p
 PROVIDER_ID_LIST_SETTINGS = ("provider-order", "providers")
 # String-array keys the page saves together with the layout so that layout,
 # hidden gauges and selected workspaces are one all-or-nothing write.
-LAYOUT_STRING_LIST_SETTINGS = frozenset({"hidden-metrics", "codex-workspaces", "hidden-accounts"})
+LAYOUT_STRING_LIST_SETTINGS = frozenset(
+    {"hidden-metrics", "codex-workspaces", "hidden-accounts", "hidden-pools"}
+)
 TOKEN_HEADER = "X-Agent-Quota-Token"
 TOKEN_QUERY = "token"
 # `token=<value>` anywhere in a log line (query string, quoted request line).
@@ -1511,7 +1515,7 @@ class App:
         if "hidden-metrics" in settings:
             check_hidden_metrics(settings["hidden-metrics"])  # same check as set_setting
             updates["hidden-metrics"] = settings["hidden-metrics"]
-        for key in ("codex-workspaces", "hidden-accounts"):
+        for key in ("codex-workspaces", "hidden-accounts", "hidden-pools"):
             if key not in settings:
                 continue
             value = settings[key]

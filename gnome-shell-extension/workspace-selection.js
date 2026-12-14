@@ -175,3 +175,151 @@ export function hiddenAccountsAfterToggle(key, accountIds, configuredEntries, wo
         return null;
     return hiddenAccountsWithShown(key, accountIds, configuredEntries, [...shown]);
 }
+
+// Quota pool visibility (`hidden-pools`).  Entries are JSON objects `{key,
+// pool}` rather than `<key>:<pool>` strings because a backend pool name may
+// itself contain ':'.  Pool cards of one provider are otherwise independent:
+// hiding one never hides or renumbers another (the ids come from
+// poolSuffixes/poolCardIds over the full remembered list).
+
+/**
+ * The `hidden-pools` entry that hides one pool of provider `key`.
+ * `workspace` scopes it to one account of the provider; without it the pool is
+ * hidden for every account (the legacy/provider-wide form).
+ */
+export function hiddenPoolEntry(key, pool, workspace = '') {
+    const entry = {key: String(key), pool: String(pool)};
+    if (workspace)
+        entry.workspace = String(workspace);
+    return JSON.stringify(entry);
+}
+
+/** Parsed `hidden-pools` entries as `{key, pool, workspace?}` objects
+ * (invalid ones skipped). */
+export function parseHiddenPoolEntries(entries) {
+    const result = [];
+    for (const entry of entries ?? []) {
+        let option = null;
+        try {
+            option = JSON.parse(entry);
+        } catch (_error) {
+            continue;
+        }
+        if (!option || typeof option !== 'object')
+            continue;
+        if (typeof option.key !== 'string' || !option.key
+            || typeof option.pool !== 'string' || !option.pool)
+            continue;
+        const workspace = typeof option.workspace === 'string' ? option.workspace : '';
+        result.push(workspace
+            ? {key: option.key, pool: option.pool, workspace}
+            : {key: option.key, pool: option.pool});
+    }
+    return result;
+}
+
+/**
+ * Set of `${key}\n${pool}` tokens of every hidden pool, ignoring the account
+ * scope (a scoped entry still names its pool).  Use isPoolHidden when the
+ * account matters.
+ */
+export function hiddenPoolTokens(entries) {
+    return new Set(parseHiddenPoolEntries(entries).map(entry => `${entry.key}\n${entry.pool}`));
+}
+
+/**
+ * Whether one pool card of `key` is hidden for `workspaceId`: a
+ * provider-wide entry (no workspace) hides every account, and a scoped entry
+ * hides only its own account.
+ */
+export function isPoolHidden(key, pool, entries, workspaceId = '') {
+    const workspace = String(workspaceId ?? '');
+    for (const entry of parseHiddenPoolEntries(entries)) {
+        if (entry.key !== String(key) || entry.pool !== String(pool))
+            continue;
+        if (!entry.workspace || entry.workspace === workspace)
+            return true;
+    }
+    return false;
+}
+
+/**
+ * `hidden-pools` with the entry of one pool of `key` added (hidden) or
+ * removed (shown), scoped to `workspace` when given.  The other entries are
+ * kept as they are, and adding an entry twice writes it once.
+ */
+export function hiddenPoolsWith(key, pool, configuredEntries, hidden, workspace = '') {
+    const exact = hiddenPoolEntry(key, pool, workspace);
+    const kept = (configuredEntries ?? []).filter(entry => String(entry) !== exact);
+    return hidden ? [...kept, exact] : kept;
+}
+
+/**
+ * `hidden-pools` without invalid entries and without entries of pools that
+ * are no longer remembered, so the list does not grow when a backend drops a
+ * pool.  `remembered` is a `{key: [pool, ...]}` map of every remembered pool
+ * of a provider.
+ *
+ * A SCOPED entry (`workspace`) is also checked against `scoped`
+ * (`{key: {workspace: [pool, ...]}}`): an account that stopped reporting the
+ * pool loses its entry, even when another account still reports the same
+ * pool.  A provider or account the maps do not list is kept (nothing is known
+ * about it); without `scoped` the older provider-wide rule applies.  Returns
+ * the input array itself when nothing changes, so a caller can skip the
+ * write.
+ */
+export function prunedHiddenPools(configuredEntries, remembered, scoped = null) {
+    const configured = [...(configuredEntries ?? [])];
+    const known = remembered && typeof remembered === 'object' ? remembered : {};
+    const accounts = scoped && typeof scoped === 'object' ? scoped : null;
+    const kept = configured.filter(entry => {
+        const parsed = parseHiddenPoolEntries([entry])[0];
+        if (!parsed)
+            return false;
+        const pools = Array.isArray(known[parsed.key]) ? known[parsed.key].map(String) : null;
+        if (pools !== null && !pools.includes(parsed.pool))
+            return false;
+        if (!parsed.workspace || !accounts || !(parsed.key in accounts))
+            return true;
+        const accountPools = accounts[parsed.key]?.[parsed.workspace];
+        return Array.isArray(accountPools) && accountPools.map(String).includes(parsed.pool);
+    });
+    return kept.length === configured.length ? configured : kept;
+}
+
+/**
+ * `statuses` with the metrics of hidden pool cards removed, so a consumer
+ * that judges the provider as a whole (the unpinned top-bar icon) sees only
+ * the gauges the popup shows.  A status whose provider has no hidden pool is
+ * returned as it is; a metric without a pool belongs to the merged card and
+ * is kept.
+ *
+ * `splitKeys`, when given, limits the filtering to the providers that are
+ * split at render time: a provider that returned to its merged card displays
+ * every pool's gauges, so a stale hidden entry must not hide them from the
+ * consumer.
+ */
+export function filterHiddenPoolMetrics(statuses, entries, splitKeys = null) {
+    const list = statuses ?? [];
+    const limited = splitKeys instanceof Set ? splitKeys : null;
+    const parsed = parseHiddenPoolEntries(entries)
+        .filter(entry => !limited || limited.has(entry.key));
+    if (!parsed.length)
+        return list;
+    return list.map(status => {
+        const key = String(status?.key ?? '');
+        if (!parsed.some(entry => entry.key === key))
+            return status;
+        const workspace = status?.workspace_id === undefined || status?.workspace_id === null
+            ? '' : String(status.workspace_id);
+        const metrics = status.metrics ?? [];
+        const kept = metrics.filter(metric => {
+            const pool = typeof metric?.pool === 'string' ? metric.pool : '';
+            return !parsed.some(entry => entry.key === key && entry.pool === pool
+                && (!entry.workspace || entry.workspace === workspace));
+        });
+        if (kept.length === metrics.length)
+            return status;
+        return {...status, metrics: kept};
+    });
+}

@@ -932,6 +932,7 @@ class FakeBackend:
         "popup-width", "meter-style", "popup-layout", "hidden-metrics",
         "metric-options", "codex-workspace-options", "codex-workspaces", "layout-gap", "layout-columns",
         "provider-order", "providers", "override-providers", "hidden-accounts",
+        "pool-options", "hidden-pools",
     }
     ranges = {"popup-width": (50, 720), "layout-gap": (0, 32), "layout-columns": (1, 5)}
     choices = {"meter-style": {"circle", "bar"}}
@@ -942,7 +943,7 @@ class FakeBackend:
             "hidden-metrics": ["claude:5h"], "metric-options": ["claude:5h"],
             "codex-workspace-options": [], "codex-workspaces": [], "layout-gap": 12, "layout-columns": 3,
             "provider-order": [], "providers": ["claude"], "override-providers": False,
-            "hidden-accounts": [],
+            "hidden-accounts": [], "pool-options": [], "hidden-pools": [],
         }
         self.ranges = dict(type(self).ranges)
         self.writes: list[str] = []
@@ -1389,6 +1390,22 @@ class SetLayoutTests(unittest.TestCase):
         return app
 
     layout = {"columns": 3, "providers": [{"id": "claude", "gaugeColumns": 1, "order": []}]}
+
+    def test_hidden_pools_are_owned_but_still_settable_and_never_mirrored(self) -> None:
+        self.assertIn("hidden-pools", server.EXTENSION_OWNED_KEYS)
+        self.assertIn("hidden-pools", server.USER_WRITABLE_OWNED_KEYS)
+        self.assertIn("hidden-pools", server.LAYOUT_STRING_LIST_SETTINGS)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n')
+            app = self.app(path)
+            app.set_layout({"layout": self.layout, "settings": {
+                "hidden-pools": ['{"key":"gemini","pool":"C/C"}']}})
+            self.assertEqual(app.backend.values["hidden-pools"], ['{"key":"gemini","pool":"C/C"}'])
+            self.assertNotIn("hidden-pools", tomllib.loads(path.read_text()).get("gnome", {}))
+            with self.assertRaises(ValueError):
+                app.set_layout({"layout": self.layout, "settings": {"hidden-pools": ["a", 1]}})
+            self.assertEqual(app.backend.values["hidden-pools"], ['{"key":"gemini","pool":"C/C"}'])
 
     def test_rejected_key_leaves_nothing_applied(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -3391,7 +3408,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 11)
+        self.assertEqual(server.SERVER_VERSION, 13)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)
