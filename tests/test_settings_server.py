@@ -34,6 +34,7 @@ spec.loader.exec_module(server)
 # which is also what makes it importable from a checkout.
 toml_edit = importlib.import_module("toml_edit")
 go_accounts = importlib.import_module("go_accounts")
+claude_accounts = importlib.import_module("claude_accounts")
 
 _HOME = tempfile.TemporaryDirectory()
 # The lock directory comes from the home directory (XDG_CACHE_HOME is ignored),
@@ -412,6 +413,115 @@ class GoAccountStoreTests(unittest.TestCase):
             self.assertEqual(store.go_accounts(), [])
             with self.assertRaisesRegex(ValueError, "not a known provider"):
                 store.set_go_accounts([])
+
+
+class ClaudeAccountStoreTests(unittest.TestCase):
+    def store(self, directory: Path, providers=None) -> "server.SecretStore":
+        return server.SecretStore(
+            providers or [{"id": "claude", "title": "Claude"}], directory
+        )
+
+    def test_add_rename_remove_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = self.store(directory)
+            self.assertEqual(store.claude_accounts(), [])
+            self.assertEqual(
+                store.set_claude_accounts([{"key": "k1", "title": "Personal"}], []),
+                [
+                    {
+                        "index": 1,
+                        "title": "Personal",
+                        "workspaceId": claude_accounts.key_fingerprint("k1"),
+                    }
+                ],
+            )
+            self.assertEqual(
+                store.set_claude_accounts(
+                    [{"index": 1, "title": "Work"}, {"key": "k2"}],
+                    [{"index": 1, "title": "Personal"}],
+                ),
+                [
+                    {
+                        "index": 1,
+                        "title": "Work",
+                        "workspaceId": claude_accounts.key_fingerprint("k1"),
+                    },
+                    {
+                        "index": 2,
+                        "title": "Claude",
+                        "workspaceId": claude_accounts.key_fingerprint("k2"),
+                    },
+                ],
+            )
+            text = (directory / "claude.conf").read_text(encoding="utf-8")
+            self.assertIn("CLAUDE_SESSION_KEY_1=k1", text)
+            self.assertIn("CLAUDE_SESSION_KEY_2=k2", text)
+            for account in store.claude_accounts():
+                self.assertNotIn("key", account)
+            # An empty list reverts the provider to the signed-in browser.
+            self.assertEqual(
+                store.set_claude_accounts(
+                    [],
+                    [{"index": 1, "title": "Work"}, {"index": 2, "title": "Claude"}],
+                ),
+                [],
+            )
+            text = (directory / "claude.conf").read_text(encoding="utf-8")
+            self.assertNotIn("CLAUDE_SESSION_KEY_1", text)
+            self.assertNotIn("k1", text)
+
+    def test_unknown_index_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "unknown account index"):
+                store.set_claude_accounts([{"index": 4, "title": "Work"}], [])
+
+    def test_stale_expected_list_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            store.set_claude_accounts([{"key": "k1", "title": "A"}], [])
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                store.set_claude_accounts([], [{"index": 1, "title": "B"}])
+
+    def test_new_account_needs_a_session_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "needs a session key"):
+                store.set_claude_accounts([{"title": "Work"}], [])
+
+    def test_titles_must_be_unique_and_printable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "must be unique"):
+                store.set_claude_accounts(
+                    [{"key": "k1", "title": "Work"}, {"key": "k2", "title": "Work"}],
+                    [],
+                )
+            with self.assertRaisesRegex(ValueError, r"new account: .*printable"):
+                store.set_claude_accounts([{"key": "k", "title": "a\nb"}], [])
+
+    def test_a_rejected_title_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = self.store(directory)
+            store.set_claude_accounts([{"key": "k1", "title": "ok"}], [])
+            before = (directory / "claude.conf").read_text(encoding="utf-8")
+            with self.assertRaises(ValueError):
+                store.set_claude_accounts(
+                    [{"index": 1, "title": "ok"}, {"key": "k2", "title": "a\u2028b"}],
+                    [{"index": 1, "title": "ok"}],
+                )
+            self.assertEqual(
+                (directory / "claude.conf").read_text(encoding="utf-8"), before
+            )
+
+    def test_provider_without_claude_has_no_accounts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp), providers=[{"id": "zai"}])
+            self.assertEqual(store.claude_accounts(), [])
+            with self.assertRaisesRegex(ValueError, "not a known provider"):
+                store.set_claude_accounts([])
 
 
 class GeminiLabelStoreTests(unittest.TestCase):
@@ -3391,7 +3501,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 11)
+        self.assertEqual(server.SERVER_VERSION, 12)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)

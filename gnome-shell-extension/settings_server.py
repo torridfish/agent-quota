@@ -68,6 +68,11 @@ from toml_edit import (  # noqa: E402
     toml_string,
     toml_value,
 )
+from claude_accounts import (  # noqa: E402
+    layout_accounts as layout_claude_accounts,
+    load_saved_accounts as load_saved_claude_accounts,
+    update_claude_accounts,
+)
 from go_accounts import (  # noqa: E402
     layout_accounts,
     load_saved_accounts,
@@ -95,8 +100,9 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # shared /reset-display.js preview asset, the goAccounts state plus
 # /api/go-accounts endpoint, and the goAccounts workspaceId plus the
 # hidden-accounts setting, the geminiLabels state plus /api/gemini-labels,
-# and the per-card custom title in popup-layout.
-SERVER_VERSION = 11
+# the claudeAccounts state plus /api/claude-accounts endpoint, and the
+# per-card custom title in popup-layout.
+SERVER_VERSION = 12
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -523,6 +529,44 @@ class SecretStore:
             except SecretFileUnreadable as error:
                 raise CredentialFileError(str(error)) from error
 
+    def _claude_path(self) -> Path:
+        return self._file("claude")
+
+    def claude_accounts(self) -> list[dict]:
+        """Saved Claude session-key accounts, titles and layout workspace ids
+        resolved, keys never included."""
+        if "claude" not in self.by_id:
+            return []
+        try:
+            accounts = load_saved_claude_accounts(self._claude_path())
+        except (OSError, UnicodeDecodeError) as error:
+            raise CredentialFileError(
+                f"{self._claude_path()} could not be read: {error}"
+            ) from error
+        return layout_claude_accounts(accounts)
+
+    def set_claude_accounts(self, entries: object, expected: object = None) -> list[dict]:
+        """Replace the saved Claude session-key account list.
+
+        Each entry keeps an existing account by ``index`` (with a new title),
+        or adds one with a new ``key``.  Accounts not listed are removed, and
+        their lines are deleted from claude.conf.  An empty list reverts the
+        provider to the signed-in browser session.  Keys are never returned.
+
+        ``expected`` is the account list the page rendered (index and title).
+        When it no longer matches the file, the request is refused instead of
+        applying an index-based edit to a different account.  The merge runs
+        inside the credential-file lock, so a concurrent CLI write cannot be
+        overwritten by a stale read.
+        """
+        if "claude" not in self.by_id:
+            raise ValueError("claude is not a known provider")
+        with WRITE_LOCK:
+            ensure_private_dir(self.directory)
+            try:
+                return update_claude_accounts(entries, expected, self._claude_path())
+            except SecretFileUnreadable as error:
+                raise CredentialFileError(str(error)) from error
 
     def _gemini_path(self) -> Path:
         return self._file("gemini")
@@ -1386,6 +1430,13 @@ class App:
         except CredentialFileError as error:
             go_accounts = []
             go_accounts_error = str(error)
+        try:
+            with WRITE_LOCK:
+                claude_accounts = self.secrets.claude_accounts()
+            claude_accounts_error = None
+        except CredentialFileError as error:
+            claude_accounts = []
+            claude_accounts_error = str(error)
         return {
             "version": SERVER_VERSION,
             "settings": values,
@@ -1399,6 +1450,8 @@ class App:
             },
             "goAccounts": go_accounts,
             "goAccountsError": go_accounts_error,
+            "claudeAccounts": claude_accounts,
+            "claudeAccountsError": claude_accounts_error,
             "geminiLabels": self.secrets.gemini_labels(),
             "metricOptions": metric_options(values.get("metric-options", [])),
             "topbarMetricOptions": topbar_metric_options(values.get("topbar-metric-options", [])),
@@ -1765,6 +1818,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if route == "/api/go-accounts":
                 accounts = self.app.secrets.set_go_accounts(
+                    payload.get("accounts"), payload.get("expected")
+                )
+                self._json(HTTPStatus.OK, {"accounts": accounts})
+                return
+            if route == "/api/claude-accounts":
+                accounts = self.app.secrets.set_claude_accounts(
                     payload.get("accounts"), payload.get("expected")
                 )
                 self._json(HTTPStatus.OK, {"accounts": accounts})

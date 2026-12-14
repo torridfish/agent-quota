@@ -265,20 +265,32 @@ function workspaceCard(option, data) {
  * whose cards the `hidden-accounts` key hides.  Codex is not here: its cards
  * come from the remembered workspaces and `codex-workspaces` selects them.
  */
-export const ACCOUNT_PROVIDER_IDS = ['go'];
+export const ACCOUNT_PROVIDER_IDS = ['go', 'claude'];
+
+/**
+ * The server-snapshot fields that carry each account provider's saved
+ * accounts (`{index, title, workspaceId}`, keys never included) and the error
+ * shown when its credential file cannot be read.
+ */
+const ACCOUNT_STATE_FIELDS = {
+    go: {accounts: 'goAccounts', error: 'goAccountsError'},
+    claude: {accounts: 'claudeAccounts', error: 'claudeAccountsError'},
+};
 
 /**
  * Saved accounts of `providerId` as `{id, label}`: `id` is the raw
  * `workspace_id` the backend reports for the account (the server's
  * `workspaceId`), `label` its title.  Empty when the provider has no saved
- * account (OpenCode Go then uses the single auth.json key, the bare card).
+ * account (OpenCode Go then uses the single auth.json key, Claude the
+ * signed-in browser).  Those providers keep the bare card id.
  */
 export function accountOptions(providerId, data = state.data) {
-    if (providerId !== 'go' || !data?.providers?.some(provider => provider.id === 'go'))
+    const fields = ACCOUNT_STATE_FIELDS[providerId];
+    if (!fields || !data?.providers?.some(provider => provider.id === providerId))
         return [];
     const seen = new Set();
     const options = [];
-    for (const account of data?.goAccounts ?? []) {
+    for (const account of data?.[fields.accounts] ?? []) {
         const id = account?.workspaceId;
         if (typeof id !== 'string' || !id || seen.has(id))
             continue;
@@ -379,10 +391,11 @@ export function legacyCardIds(data = state.data) {
  */
 export function cardWorkspaceIds(data = state.data) {
     const result = {codex: workspaceOptions(data).map(option => option.id)};
-    // The account list is null (unknown) while the account file cannot be
-    // read; an empty list is a known one and prunes every account entry.
     for (const providerId of ACCOUNT_PROVIDER_IDS) {
-        result[providerId] = data?.goAccountsError
+        const fields = ACCOUNT_STATE_FIELDS[providerId];
+        // The account list is null (unknown) while the account file cannot be
+        // read; an empty list is a known one and prunes every account entry.
+        result[providerId] = data?.[fields.error]
             ? null
             : accountOptions(providerId, data).map(option => option.id);
     }
@@ -1198,6 +1211,9 @@ function persistedLayout(layout, previousRaw) {
     return mergeDisabledProviders(
         layout, previousRaw, state.data?.providers.map(provider => provider.id),
         legacyCardIds(), cardWorkspaceIds(), {
+            // Only Go had title-based account ids before #45, so only Go needs
+            // the ambiguous-id guard.  Claude ids are fingerprints from day
+            // one and every account id is covered by cardWorkspaceIds.
             go: ambiguousLegacyAccountLayoutIds('go', state.data?.goAccounts ?? []),
         });
 }
@@ -1358,35 +1374,39 @@ export async function saveSecret(provider, key, value) {
 }
 
 /**
- * Replace the saved OpenCode Go account list (keys are never returned).
+ * Replace the saved account list of `providerId` (keys are never returned).
  * Queued with the settings writes for the same reason as saveSecret: a
  * /api/state read that started before this save may carry the old list, and
  * it must not hydrate over the saved one (issue #49).
  */
-export async function saveGoAccounts(accounts, expected = null) {
+async function saveAccounts(providerId, apiCall, accounts, expected = null) {
     setSaving(1);
     let succeeded = false;
     try {
         return await enqueue(async () => {
-            const response = await api.goAccounts(accounts, expected);
-            // The accounts before the save, or null when go.conf was unreadable.
-            const previousIds = state.data.goAccountsError ? null
-                : (state.data.goAccounts ?? []).map(account => account.workspaceId).filter(Boolean);
-            state.data.goAccounts = response.accounts;
-            state.data.goAccountsError = null;
-            // The account list decides which OpenCode Go cards exist.
+            const response = await apiCall(accounts, expected);
+            const fields = ACCOUNT_STATE_FIELDS[providerId];
+            const wasUnreadable = Boolean(state.data?.[fields.error]);
+            // The accounts before the save, or null when the account file was
+            // unreadable.
+            const previousIds = wasUnreadable ? null
+                : (state.data?.[fields.accounts] ?? [])
+                    .map(account => account.workspaceId).filter(Boolean);
+            state.data[fields.accounts] = response.accounts;
+            state.data[fields.error] = null;
+            // The account list decides which of the provider's cards exist.
             state.layout = buildLayout();
             // Forget hidden entries of accounts that are gone (see
             // prunedHiddenAccounts).  The entries are first pruned against the
             // accounts before the save: entries that already showed every
-            // account (go.conf changed outside this page, or a failed write)
+            // account (the file changed outside this page, or a failed write)
             // must not hide an account that was shown when one is added or
             // renamed.  saveSetting reports its own failure.
             const configured = state.settings['hidden-accounts'] ?? [];
-            const current = previousIds === null ? configured
-                : prunedHiddenAccounts('go', previousIds, configured);
+            const current = wasUnreadable ? configured
+                : prunedHiddenAccounts(providerId, previousIds, configured);
             const pruned = prunedHiddenAccounts(
-                'go', (response.accounts ?? []).map(account => account.workspaceId).filter(Boolean),
+                providerId, (response.accounts ?? []).map(account => account.workspaceId).filter(Boolean),
                 current);
             if (!sameValue(pruned, configured))
                 saveSetting('hidden-accounts', pruned).catch(() => {});
@@ -1399,6 +1419,16 @@ export async function saveGoAccounts(accounts, expected = null) {
     } finally {
         setSaving(-1, succeeded);
     }
+}
+
+/** Replace the saved OpenCode Go account list (see saveAccounts). */
+export async function saveGoAccounts(accounts, expected = null) {
+    return saveAccounts('go', api.goAccounts, accounts, expected);
+}
+
+/** Replace the saved Claude session-key account list (see saveAccounts). */
+export async function saveClaudeAccounts(accounts, expected = null) {
+    return saveAccounts('claude', api.claudeAccounts, accounts, expected);
 }
 
 /** Save the Gemini plan and user labels (agy does not report them). */

@@ -978,21 +978,26 @@ test('the popup hides account cards and migrates the bare go entry to the first 
     const remember = render.indexOf('this._rememberMetricOptions(statuses)');
     assert.ok(codex >= 0 && hidden > codex && remember > hidden);
     const body = extensionSource.slice(extensionSource.indexOf('    _migrateWorkspaceLayoutIds(statuses = []) {'));
-    assert.match(body.slice(0, 1600), /status\.key === 'go' && status\.workspace_id/);
-    assert.match(body.slice(0, 1600), /migrateBareAccountLayoutJson\(/);
-    assert.match(body.slice(0, 1600), /'go', goAccounts\)/);
+    assert.match(body.slice(0, 2400), /status\.key === 'go' && status\.workspace_id/);
+    assert.match(body.slice(0, 2400), /migrateBareAccountLayoutJson\(/);
+    assert.match(body.slice(0, 2400), /'go', goAccounts\)/);
     // Title-based entries rename before the bare `go` entry moves: otherwise
     // a saved bare `go` entry claims the first account's fingerprint id and
     // the newer go:<title> entry is dropped as a duplicate.
-    assert.match(body.slice(0, 1600),
+    assert.match(body.slice(0, 2400),
         /titleMigrated = migrateAccountTitleLayoutJson\(/);
-    assert.match(body.slice(0, 1600),
+    assert.match(body.slice(0, 2400),
         /migrateBareAccountLayoutJson\(titleMigrated, 'go', goAccountIds\)/);
+    // Claude saved accounts move the bare `claude` entry to their first
+    // account card with the same rule (their ids were never title-based).
+    assert.match(body.slice(0, 2400), /status\.key === 'claude' && status\.workspace_id/);
+    assert.match(body.slice(0, 2400), /'claude', claudeAccountIds\)/);
+    assert.doesNotMatch(body.slice(0, 2400), /migrateAccountTitleLayoutJson\([^)]*'claude'/);
     // Top-bar pins follow the same migration in the same pass.
-    assert.match(body.slice(0, 2400), /migrateAccountTitleTopbarPins\('go', goAccounts, pins\)/);
-    assert.match(body.slice(0, 2400), /set_strv\('topbar-metrics', migratedPins\)/);
+    assert.match(body.slice(0, 3000), /migrateAccountTitleTopbarPins\('go', goAccounts, pins\)/);
+    assert.match(body.slice(0, 3000), /set_strv\('topbar-metrics', migratedPins\)/);
     // Account ids are fixed over every account before the hidden ones go.
-    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go'])");
+    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude'])");
     assert.ok(ids >= 0 && ids < hidden);
     assert.match(extensionSource,
         /withAccountLayoutIds\(\s*statuses, assignLayoutIds\(statuses\), this\._accountLayoutIds\)/);

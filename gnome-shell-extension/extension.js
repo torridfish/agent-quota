@@ -362,10 +362,10 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                 .map(option => option.id),
             this._settings.get_strv('codex-workspaces'),
         );
-        // Account cards of other providers (OpenCode Go) that the user hid.
-        // Their layout ids are fixed first, over every account, so hiding one
-        // account never changes the id of another (see accountLayoutIdMap).
-        this._accountLayoutIds = accountLayoutIdMap(statuses, ['go']);
+        // Account cards of other providers (OpenCode Go, Claude) that the user
+        // hid.  Their layout ids are fixed first, over every account, so hiding
+        // one account never changes the id of another (see accountLayoutIdMap).
+        this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude']);
         statuses = filterHiddenAccounts(statuses, this._settings.get_strv('hidden-accounts'));
         this._rememberMetricOptions(statuses);
         this._rememberTopbarMetricOptions(statuses);
@@ -818,7 +818,8 @@ class AgentQuotaIndicator extends PanelMenu.Button {
      * so the account list is the Go statuses of this payload, which the
      * backend returns in saved-account order (a failed account still reports
      * its workspace id).  The settings page hands the entry to the first
-     * account of its `goAccounts` list, the same account.
+     * account of its `goAccounts` list, the same account.  Claude's saved
+     * session-key accounts use the same rule with `claudeAccounts`.
      *
      * Account cards also used to be keyed by title.  Their current ids are key
      * fingerprints, so saved title-based layout entries, hidden entries and
@@ -841,12 +842,21 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                     workspaceId: String(status.workspace_id),
                 }));
             const goAccountIds = goAccounts.map(account => account.workspaceId);
+            // Claude saved accounts have the same stable fingerprint ids, but
+            // their ids were never title-based (multi-account support starts
+            // with fingerprints), so only the bare `claude` entry of the old
+            // single-browser layout moves to the first account's card.
+            const claudeAccountIds = statuses
+                .filter(status => status.key === 'claude' && status.workspace_id)
+                .map(status => String(status.workspace_id));
             // Title-based entries rename before the bare `go` entry moves, so
             // the newer title entry keeps its account when both exist.
             const titleMigrated = migrateAccountTitleLayoutJson(
                 migrateBareProviderLayoutJson(current, 'codex', remembered),
                 'go', goAccounts);
-            const migrated = migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds);
+            const migrated = migrateBareAccountLayoutJson(
+                migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds),
+                'claude', claudeAccountIds);
             if (migrated !== current)
                 this._settings.set_string('popup-layout', migrated);
             const hidden = this._settings.get_strv('hidden-accounts');
