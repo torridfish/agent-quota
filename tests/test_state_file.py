@@ -452,6 +452,219 @@ class MetricRedactionTests(unittest.TestCase):
         self.assertNotIn(SECRET_RAW_TOKEN, json.dumps(payload))
 
 
+class QuotedRedactionTests(unittest.TestCase):
+    """Round 3, finding 2: quoted values and prose tails."""
+
+    def redacted(self, body: str) -> str:
+        out = agent_quota.redact_secrets(body)
+        self.assertNotIn("synthetic-key", out, f"leaked from {body!r}")
+        return out
+
+    def test_quoted_value_with_spaces_and_safe_field(self) -> None:
+        out = self.redacted('{"api_key":"alpha synthetic-key", "safe":1}')
+        self.assertIn('"safe":1', out)
+
+    def test_quoted_value_with_hash(self) -> None:
+        self.redacted('{"api_key":"abc#synthetic-key"}')
+
+    def test_escaped_quote_inside_quoted_value(self) -> None:
+        self.redacted('{"api_key":"abc\\" synthetic-key"}')
+
+    def test_prose_redaction_keeps_a_following_assignment(self) -> None:
+        out = self.redacted("invalid token sk-abcdefgh synthetic-key other=1")
+        self.assertIn("other=1", out)
+
+    def test_complete_recursive_serialization_is_clean(self) -> None:
+        status = ProviderStatus(
+            key="openrouter", name="OpenRouter", mode="payg", state="net_err",
+            error=(
+                '{"api_key":"alpha synthetic-key", "safe":1} '
+                "invalid token sk-abcdefgh synthetic-key other=1"
+            ),
+        )
+        payload = agent_quota._status_json([status])
+        text = json.dumps(payload)
+        self.assertNotIn("synthetic-key", text)
+        self.assertNotIn("sk-abcdefgh", text)
+        self.assertIn('other=1', text)
+
+
+class MalformedSuccessResponseTests(unittest.TestCase):
+    """Round 3, finding 1: a successful response can still carry a credential."""
+
+    SECRET = "synthetic-key"
+
+    def response(self, payload: dict | list):
+        body = json.dumps(payload).encode()
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return body
+
+        return Response()
+
+    def assert_controlled(self, call, field: str) -> None:
+        with self.assertRaises(Exception) as ctx:
+            call()
+        message = str(ctx.exception)
+        self.assertNotIn(self.SECRET, message)
+        self.assertIn(field, message)
+
+    def test_openrouter_total_credits(self) -> None:
+        from providers import openrouter
+
+        payload = {"data": {"total_credits": self.SECRET, "total_usage": 1}}
+        with mock.patch("urllib.request.urlopen", return_value=self.response(payload)):
+            self.assert_controlled(
+                lambda: openrouter._fetch_openrouter_balance_uncached("token"),
+                "total_credits",
+            )
+
+    def test_moonshot_available_balance(self) -> None:
+        from providers import moonshot
+
+        payload = {
+            "status": True,
+            "code": 0,
+            "data": {
+                "available_balance": self.SECRET,
+                "voucher_balance": 0,
+                "cash_balance": 0,
+            },
+        }
+        with mock.patch("urllib.request.urlopen", return_value=self.response(payload)):
+            self.assert_controlled(
+                lambda: moonshot._fetch_moonshot_balance_uncached("token", None),
+                "available_balance",
+            )
+
+    def test_zai_percentage_reaches_no_output(self) -> None:
+        raw = {
+            "limits": [
+                {"type": "TOKENS_LIMIT", "unit": 3, "percentage": self.SECRET}
+            ]
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            agent_quota._adapt_zai(raw)
+        self.assertNotIn(self.SECRET, str(ctx.exception))
+        self.assertIn("percentage", str(ctx.exception))
+
+        provider = _Provider(
+            name="Z.ai", mode="usage",
+            fetch=lambda browsers: raw, adapt=agent_quota._adapt_zai,
+        )
+        (status,) = agent_quota.fetch_one("zai", provider, None)
+        payload = agent_quota._status_json([status])
+        self.assertNotIn(self.SECRET, json.dumps(payload))
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            agent_quota.write_state_file(target, payload)
+            self.assertNotIn(self.SECRET, target.read_text(encoding="utf-8"))
+
+    def test_deepseek_currency(self) -> None:
+        raw = {
+            "balances": [
+                {
+                    "currency": self.SECRET,
+                    "total_balance": "1.5",
+                    "granted_balance": "0",
+                    "topped_up_balance": "1.5",
+                }
+            ]
+        }
+        metrics = agent_quota._adapt_deepseek(raw)
+        status = ProviderStatus(
+            key="deepseek", name="DeepSeek", mode="payg", metrics=metrics
+        )
+        payload = agent_quota._status_json([status])
+        self.assertNotIn(self.SECRET, json.dumps(payload))
+        self.assertEqual(payload["statuses"][0]["metrics"][0]["label"], "?")
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            agent_quota.write_state_file(target, payload)
+            self.assertNotIn(self.SECRET, target.read_text(encoding="utf-8"))
+
+
+class DeepSeekBalancePrecisionTests(unittest.TestCase):
+    """Round 3, finding 3: valid balances keep their precision."""
+
+    def test_valid_decimals_are_not_rounded(self) -> None:
+        cases = (
+            ("12345.67", "12345.67"),
+            ("999999.99", "999999.99"),
+            ("0.12345678", "0.12345678"),
+            (12345.67, "12345.67"),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(agent_quota._balance_text(value), expected)
+
+    def test_non_finite_balances_render_as_zero(self) -> None:
+        for value in ("NaN", "Infinity", "-Infinity", float("nan"), float("inf")):
+            with self.subTest(value=value):
+                self.assertEqual(agent_quota._balance_text(value), "0")
+
+    def test_adapter_keeps_precision_in_metric_text(self) -> None:
+        metrics = agent_quota._adapt_deepseek(
+            {
+                "balances": [
+                    {
+                        "currency": "USD",
+                        "total_balance": "12345.67",
+                        "granted_balance": "0.12345678",
+                        "topped_up_balance": "999999.99",
+                    }
+                ]
+            }
+        )
+        self.assertEqual(metrics[0].label, "USD")
+        self.assertIn("12345.67 total", metrics[0].value)
+        self.assertIn("0.12345678 granted", metrics[0].value)
+        self.assertIn("999999.99 topped up", metrics[0].value)
+
+
+class NonFinitePercentageTests(unittest.TestCase):
+    """Round 3, finding 4: non-finite percentages become JSON null."""
+
+    def status_with_pct(self, pct: object) -> ProviderStatus:
+        class BadMetric:
+            label = "USD"
+            value = "1.0"
+            reset = "—"
+            is_remaining = True
+            muted = False
+            insufficient = False
+
+        metric = BadMetric()
+        metric.pct = pct
+        return ProviderStatus(
+            key="deepseek", name="DeepSeek", mode="payg", metrics=[metric]
+        )
+
+    def test_non_finite_percentages_serialize_as_null(self) -> None:
+        for pct in ("NaN", "Infinity", "-Infinity", "1e999", float("nan")):
+            with self.subTest(pct=pct):
+                payload = agent_quota._status_json([self.status_with_pct(pct)])
+                metric = payload["statuses"][0]["metrics"][0]
+                self.assertIsNone(metric["pct"])
+                self.assertIsNone(metric["remaining"])
+                # Strict JSON: the payload never contains NaN/Infinity.
+                json.dumps(payload, allow_nan=False)
+
+    def test_written_state_file_rejects_non_finite_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            with self.assertRaises(ValueError):
+                agent_quota.write_state_file(target, {"pct": float("nan")})
+            self.assertFalse(target.exists())
+
+
 class FreshnessTests(unittest.TestCase):
     """Finding 4: freshness comes from the cache the fetch actually used."""
 

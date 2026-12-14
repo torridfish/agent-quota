@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import signal
 import sys
@@ -356,11 +357,18 @@ def _remaining_value(limit: dict, pct: float) -> str:
     total = limit.get("usage")
     remaining = limit.get("remaining")
     if remaining is None and current is not None and total is not None:
-        remaining = max(0.0, float(total) - float(current))
+        remaining = max(
+            0.0,
+            common.finite_number(total, "usage")
+            - common.finite_number(current, "currentValue"),
+        )
     if remaining is not None and total is not None:
-        return f"{float(remaining):g} / {float(total):g}"
+        return (
+            f"{common.finite_number(remaining, 'remaining'):g} / "
+            f"{common.finite_number(total, 'usage'):g}"
+        )
     if remaining is not None:
-        return f"{float(remaining):g} left"
+        return f"{common.finite_number(remaining, 'remaining'):g} left"
     return f"{pct:.0f}%"
 
 
@@ -398,7 +406,9 @@ def _adapt_zai(raw: dict) -> list[Metric]:
     # must not blank the provider.
     labels_seen: dict[str, int] = {}
     for limit in sorted((item for item in limits if isinstance(item, dict)), key=order):
-        used_pct = float(limit.get("percentage", 0))
+        used_pct = common.finite_number(
+            limit.get("percentage", 0), "percentage"
+        )
         pct = max(0.0, min(100.0, 100.0 - used_pct))
         limit_type = limit.get("type")
         unit = limit.get("unit")
@@ -648,8 +658,8 @@ def _adapt_deepseek(raw: dict) -> list[Metric]:
     balances = raw.get("balances") or []
     metrics: list[Metric] = []
     for item in balances:
-        currency = str(item.get("currency") or "?")
-        # Balances are numbers. Anything else (a malformed response, or a
+        currency = _currency_text(item.get("currency"))
+        # Balances are decimals. Anything else (a malformed response, or a
         # credential echoed into the field) renders as 0, so it never reaches
         # the table or the state file.
         total = _balance_text(item.get("total_balance"))
@@ -666,12 +676,18 @@ def _adapt_deepseek(raw: dict) -> list[Metric]:
     return metrics
 
 
+def _currency_text(value: object) -> str:
+    """A currency code, or "?" for anything that is not a short code."""
+    text = value.strip() if isinstance(value, str) else ""
+    if text.isalpha() and text.isupper() and 2 <= len(text) <= 5:
+        return text
+    return "?"
+
+
 def _balance_text(value: object) -> str:
-    """A balance field as a plain number, or "0" when it is not numeric."""
-    try:
-        return f"{float(value):g}"  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return "0"
+    """A balance field as a decimal string, or "0" when it is not finite."""
+    text = common.decimal_text(value)
+    return "0" if text is None else text
 
 
 # ===== Fetchers (lazy import so a missing optional dep doesn't kill the whole tool) =====
@@ -2206,13 +2222,15 @@ def _text(value: object) -> str:
 
 
 def _metric_pct(value: object) -> float | None:
-    """A provider-supplied percentage as float, or None when not numeric."""
+    """A provider-supplied percentage as a finite float, or None."""
     if value is None:
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
         return None
+    # float() accepts "NaN", "Infinity" and "1e999"; none is a JSON number.
+    return number if math.isfinite(number) else None
 
 
 def _redact_json(value: object) -> object:
@@ -2295,7 +2313,7 @@ def write_state_file(path: str | os.PathLike, payload: dict) -> None:
             dir=directory, prefix=f".{target.name}.", suffix=".tmp"
         )
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False)
+            json.dump(payload, handle, ensure_ascii=False, allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -2531,7 +2549,11 @@ def main() -> int:
     if args.watch is None and not args.write_state:
         statuses = fetch_all(providers, browsers, provider_browsers)
         if args.json:
-            print(json.dumps(_status_json(statuses), ensure_ascii=False))
+            print(
+                json.dumps(
+                    _status_json(statuses), ensure_ascii=False, allow_nan=False
+                )
+            )
             return 0 if all(s.state == "ok" for s in statuses) else 1
         console.print(render_tables(statuses, show_user=show_user))
         return 0 if all(s.state == "ok" for s in statuses) else 1
