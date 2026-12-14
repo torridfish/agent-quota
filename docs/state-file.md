@@ -171,7 +171,10 @@ Field notes:
   numeric content, including values that contain `=` (a following
   `name=value` assignment is not part of the value); adjacent credential
   labels (`token password summerhouse`) are redacted as one credential, and
-  quoted values are covered. An ordinary prose prefix in the same clause (a
+  quoted values are covered. A bare prose value may also contain `=` (a
+  Base64 token ending in `=` or `==` is redacted), while a following
+  `name=value` assignment is handled by the assignment pass. An ordinary
+  prose prefix in the same clause (a
   date, or `token expired`) does not stop the scan, so a later password is
   still redacted. The date exemption applies only to a display name
   (`Session 2026-04-14` is prose, not a credential); `access_token
