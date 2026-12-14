@@ -12,6 +12,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from http.client import responses as _HTTP_STATUS_REASONS
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, TypeVar, cast
@@ -47,6 +48,15 @@ _COOKIE_HEADER_RE = re.compile(
     r"(?i)\b(set-cookie|cookie)\b\s*[:=]\s*[^\s][^\n]*"
 )
 
+# A quoted credential value (`"api_key":"alpha beta"`). Quotes are handled
+# before the unquoted assignment pattern so a space, `#` or other delimiter
+# inside the quotes cannot end the match early; escaped characters are
+# covered by `\\.`.
+_QUOTED_SECRET_RE = re.compile(
+    rf"(?i)\b({_SECRET_LABEL})\b[\"']?\s*[=:]\s*"
+    r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')"
+)
+
 # A labelled credential in assignment form (`key=value`, `token: value`,
 # `"api_key":"value"`). Any non-empty value is redacted, regardless of
 # length. A following clause is left alone so a second labelled assignment is
@@ -58,10 +68,12 @@ _ASSIGNED_SECRET_RE = re.compile(
 # A labelled credential in prose (`invalid token ABC123`). Its value is only
 # redacted when it looks like a credential, so ordinary words ("token
 # expired") stay readable. `rest` covers further words in the same clause, so
-# a second token after the first is not left behind either.
+# a second token after the first is not left behind either; a recognizable
+# subsequent assignment is kept and redacted by its own pass.
 _CONTEXT_SECRET_RE = re.compile(
     rf"(?i)\b({_SECRET_LABEL})\b[ \t]+([^\s,;\"'&#]+)((?:[ \t]+[^\s,;\"'&#]+)*)"
 )
+_ASSIGNMENT_START_RE = re.compile(r"\s+[A-Za-z_][\w.-]*\s*=")
 
 # Well-known credential shapes, labelled or not.
 _SECRET_SHAPE_RES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -99,23 +111,32 @@ def _redact_assigned(match: re.Match[str]) -> str:
     return f"{match.group(1)}=[redacted]"
 
 
+def _redact_quoted(match: re.Match[str]) -> str:
+    return f"{match.group(1)}=[redacted]"
+
+
 def _redact_context(match: re.Match[str]) -> str:
     label, value, rest = match.groups()
     if not _looks_secret(value):
         return match.group(0)
-    # Drop `rest` too: a clause after a credential can hold another one.
-    return f"{label} [redacted]"
+    # Drop unlabelled trailing tokens, but keep a recognizable following
+    # assignment (`other=1`); the assignment pass redacts it if it is itself a
+    # credential.
+    later = _ASSIGNMENT_START_RE.search(rest)
+    tail = rest[later.start() :] if later else ""
+    return f"{label} [redacted]{tail}"
 
 
 def redact_secrets(text: str) -> str:
     """Remove credentials from text before storing or exporting it."""
     if not text:
         return ""
-    # Headers first (one header can hold several values), then prose context
-    # (it may drop a trailing token), then labelled assignments, then bare
-    # credential shapes.
+    # Headers first (one header can hold several values), then quoted values,
+    # then prose context (it may drop a trailing token), then labelled
+    # assignments, then bare credential shapes.
     text = _AUTH_HEADER_RE.sub(r"\1=[redacted]", text)
     text = _COOKIE_HEADER_RE.sub(r"\1=[redacted]", text)
+    text = _QUOTED_SECRET_RE.sub(_redact_quoted, text)
     text = _CONTEXT_SECRET_RE.sub(_redact_context, text)
     text = _ASSIGNED_SECRET_RE.sub(_redact_assigned, text)
     for pattern, replacement in _SECRET_SHAPE_RES:
@@ -525,6 +546,37 @@ def finite_float(value: object) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+
+def finite_number(value: object, field: str) -> float:
+    """A required finite provider number; the error names the field only.
+
+    Provider responses can echo a credential inside a numeric field, so the
+    raw value never appears in the conversion error.
+    """
+    number = finite_float(value)
+    if number is None:
+        raise RuntimeError(f"API error: {field} is not a finite number")
+    return number
+
+
+def decimal_text(value: object) -> str | None:
+    """A provider decimal with its precision preserved, or None.
+
+    Monetary balances must not be rounded through float() (`12345.67` would
+    become `12345.7` with `:g`), and NaN/Infinity must not reach the output.
+    Non-numeric or non-finite input returns None so the caller can render a
+    safe placeholder.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not number.is_finite():
+        return None
+    return format(number, "f")
 
 
 def parse_window_percent(raw: Mapping[str, object] | None, key: str = "utilization") -> WindowUsage:

@@ -8,7 +8,13 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from common import get_cached_or_fetch, http_error_message, redact_known_secret, redact_secrets
+from common import (
+    finite_number,
+    get_cached_or_fetch,
+    http_error_message,
+    redact_known_secret,
+    redact_secrets,
+)
 from toml_edit import read_secret_lines
 
 
@@ -76,12 +82,9 @@ def _api_get(url: str, token: str) -> dict:
 
 
 def _as_float(value, field: str) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        raise RuntimeError(
-            redact_secrets(f"API error: non-numeric {field} ({value!r})")
-        ) from None
+    # The raw value never enters the message: a malformed success response can
+    # carry a credential in a numeric field.
+    return finite_number(value, field)
 
 
 def _fetch_moonshot_balance_uncached(token: str, base_url: str | None) -> dict:

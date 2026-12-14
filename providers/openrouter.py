@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from common import get_cached_or_fetch, http_error_message
+from common import finite_number, get_cached_or_fetch, http_error_message
 from toml_edit import read_secret_lines
 
 
@@ -61,8 +61,8 @@ def _fetch_openrouter_balance_uncached(token: str) -> dict:
     if not isinstance(payload, dict):
         raise RuntimeError("API error: missing data payload")
 
-    total_credits = float(payload.get("total_credits", 0.0))
-    total_usage = float(payload.get("total_usage", 0.0))
+    total_credits = finite_number(payload.get("total_credits", 0.0), "total_credits")
+    total_usage = finite_number(payload.get("total_usage", 0.0), "total_usage")
     return {
         "total_credits": total_credits,
         "total_usage": total_usage,
