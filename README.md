@@ -240,6 +240,8 @@ Sharing a refresh token with an active Codex CLI installation or another tool is
 
 Each saved account becomes its own card. `agent-quota setup`, or **Providers → Codex** in the GNOME settings page, writes this file for you and asks for a token and a title with every account. The editors add up to 10 accounts; more entries in the file are still shown. Stale spellings such as `CODEX_ACCESS_TOKEN_0` are ignored and removed on the next save.
 
+Accounts are fetched independently and with a bounded deadline, so one slow or rejected account gets its own error card while the healthy accounts stay visible.
+
 With saved accounts, the browser sign-in is not fetched and the **Displayed workspaces** selection does not apply; remove the saved accounts to bring the workspaces back. A layout saved for a browser workspace is kept while accounts are active, so removing the accounts restores that workspace card with its position, gauges and label. In the GNOME extension, each saved account has its own card on the **Layout** page, so you can set its position and gauges separately. With two or more accounts, the **Show** switch on each account row (**Providers → Codex**) hides or shows that card in the popup; you can also drag a card to the tray on the Layout page. At least one account stays visible while Codex is on.
 
 A card's layout follows `CODEX_ID_<n>`, so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing both tokens keeps the same card because the id is separate from the credentials.
