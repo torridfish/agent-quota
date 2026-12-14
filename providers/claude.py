@@ -450,7 +450,7 @@ def _fetch_session_account_usage(
                 # and exit 0.  The browser path keeps its historical leniency.
                 if not isinstance(usage_data, dict) or not usage_data:
                     raise RuntimeError("Claude usage returned an invalid response")
-                if not isinstance(account_data, dict):
+                if not isinstance(account_data, dict) or not account_data:
                     raise RuntimeError("Claude account returned an invalid response")
                 return {
                     "organizations": organizations_data
@@ -717,10 +717,13 @@ def _get_session_usages(accounts: list[dict]) -> list[dict]:
     # a healthy account still has time to answer.
     deadline_seconds = _account_deadline()
     deadline_at = time.monotonic() + deadline_seconds
+    # One absolute cap for every marker wait in this refresh.  A second cache
+    # read (identity mismatch -> forced refresh) must not get a fresh half
+    # budget, or the two waits together consume the whole deadline.
+    wait_until = time.monotonic() + deadline_seconds / 2
 
     def wait_budget() -> float:
-        remaining = max(0.0, deadline_at - time.monotonic())
-        return min(deadline_seconds / 2, remaining)
+        return max(0.0, wait_until - time.monotonic())
 
     def fetch():
         return _fetch_session_usages_uncached(

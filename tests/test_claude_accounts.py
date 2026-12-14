@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import agent_quota
 import claude_accounts
 import common
 import providers.claude as claude
@@ -777,6 +778,67 @@ class ClaudeConcurrencyTests(unittest.TestCase):
             ],
         )
 
+    def test_a_stale_mismatched_cache_and_held_marker_keep_the_healthy_card(self) -> None:
+        import agent_quota
+
+        accounts = self._accounts("stale-")
+        release = threading.Event()
+
+        def fetch(key: str, _deadline_at=None) -> dict:
+            if key == "stale-2":
+                release.wait(10)
+            return self._usage()
+
+        provider = _Provider(
+            name="Claude",
+            mode="usage",
+            fetch=agent_quota._fetch_claude,
+            adapt=lambda item: [Metric("5h", "90%", 90, is_remaining=True)],
+            plan=lambda item: item["identity"]["plan"],
+            user=lambda item: "Unknown",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache = cache_dir / "claude-accounts.json"
+            cache.write_text(
+                json.dumps([
+                    {
+                        "identity": {
+                            "plan": "Other",
+                            "workspace_id": "other",
+                            "key_fingerprint": "other",
+                        }
+                    }
+                ]),
+                encoding="utf-8",
+            )
+            old = time.time() - 121
+            os.utime(cache, (old, old))
+            (cache_dir / "claude-accounts.updating").write_text("", encoding="utf-8")
+            try:
+                with mock.patch.object(common, "CACHE_DIR", cache_dir), \
+                        mock.patch.object(
+                            claude, "load_claude_accounts", return_value=accounts
+                        ), mock.patch.object(
+                            claude, "_fetch_session_account_usage", side_effect=fetch
+                        ):
+                    statuses = agent_quota.fetch_all(
+                        {"claude": provider}, None, timeout=0.05
+                    )
+                    release.set()
+                    if len(statuses) == 1 and not statuses[0].workspace_id:
+                        # Pre-fix the provider is still waiting on the marker.
+                        time.sleep(3.5)
+            finally:
+                release.set()
+        self.assertEqual(
+            [(status.workspace_id, status.state) for status in statuses],
+            [
+                (claude.key_fingerprint("stale-1"), "ok"),
+                (claude.key_fingerprint("stale-2"), "net_err"),
+            ],
+        )
+
     def test_the_original_50ms_deadline_keeps_the_healthy_card(self) -> None:
         import agent_quota
 
@@ -907,7 +969,11 @@ class ClaudeConcurrencyTests(unittest.TestCase):
 
 
 class ClaudeMalformedResponseTests(unittest.TestCase):
-    def _session(self, usage_body: object) -> SimpleNamespace:
+    def _session(
+        self, usage_body: object, account_body: object = None
+    ) -> SimpleNamespace:
+        if account_body is None:
+            account_body = {"full_name": "Ada"}
         class Response:
             status_code = 200
 
@@ -929,7 +995,7 @@ class ClaudeMalformedResponseTests(unittest.TestCase):
                 if url == claude.ORGANIZATIONS_URL:
                     return Response([{"uuid": "org-1"}])
                 if url == claude.ACCOUNT_URL:
-                    return Response({"full_name": "Ada"})
+                    return Response(account_body)
                 if url.endswith("/usage"):
                     return Response(usage_body)
                 return Response({})
@@ -946,6 +1012,36 @@ class ClaudeMalformedResponseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(claude, "requests", self._session(None)), \
                 mock.patch.object(
+                    claude, "load_claude_accounts", return_value=accounts
+                ), mock.patch.object(common, "CACHE_DIR", Path(tmp)), \
+                mock.patch.object(sys, "argv", ["claude"]), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                claude.main()
+        self.assertNotEqual(raised.exception.code, 0)
+
+    def test_an_empty_account_body_is_an_error(self) -> None:
+        usage = {"limits": [{"kind": "session", "percent": 1}]}
+        with mock.patch.object(
+            claude, "requests", self._session(usage, account_body={})
+        ):
+            with self.assertRaisesRegex(RuntimeError, "invalid response"):
+                claude._fetch_session_account_usage("k1")
+
+    def test_an_empty_usage_body_is_an_error(self) -> None:
+        with mock.patch.object(
+            claude, "requests", self._session({}, account_body={"full_name": "Ada"})
+        ):
+            with self.assertRaisesRegex(RuntimeError, "invalid response"):
+                claude._fetch_session_account_usage("k1")
+
+    def test_an_empty_account_body_exits_non_zero(self) -> None:
+        accounts = [{"key": "empty-account", "title": "Bad", "index": 1}]
+        usage = {"limits": [{"kind": "session", "percent": 1}]}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(
+                    claude, "requests", self._session(usage, account_body={})
+                ), mock.patch.object(
                     claude, "load_claude_accounts", return_value=accounts
                 ), mock.patch.object(common, "CACHE_DIR", Path(tmp)), \
                 mock.patch.object(sys, "argv", ["claude"]), \
@@ -977,6 +1073,44 @@ class ClaudeCachePermissionTests(unittest.TestCase):
                 )
             mode = cache.stat().st_mode
         self.assertEqual(mode & 0o777, 0o600)
+
+
+class ClaudeCacheWriteTests(unittest.TestCase):
+    def test_a_serialization_failure_does_not_close_the_descriptor_twice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache = cache_dir / "claude-accounts.json"
+            events: list[tuple[str, int]] = []
+            real_open = os.open
+            real_close = os.close
+
+            def track_open(path, flags, mode=0o777):
+                descriptor = real_open(path, flags, mode)
+                if Path(path) == cache:
+                    events.append(("open", descriptor))
+                return descriptor
+
+            def track_close(descriptor: int) -> None:
+                events.append(("close", descriptor))
+                real_close(descriptor)
+
+            with mock.patch.object(common, "CACHE_DIR", cache_dir), \
+                    mock.patch.object(
+                        common.json, "dump", side_effect=OSError("disk full")
+                    ), mock.patch.object(common.os, "open", side_effect=track_open), \
+                    mock.patch.object(common.os, "close", side_effect=track_close):
+                data = common.get_cached_or_fetch(
+                    "claude-accounts", lambda: ["x"], ttl=0
+                )
+        self.assertEqual(data, ["x"])
+        opens = [index for index, (kind, _fd) in enumerate(events) if kind == "open"]
+        self.assertTrue(opens)
+        # The marker's touch may close a descriptor (possibly reusing the
+        # number) before the cache is opened.  A close after the cache open is
+        # the double close fdopen already performed.
+        self.assertFalse(
+            any(kind == "close" for kind, _fd in events[opens[0] + 1:])
+        )
 
 
 class ClaudeWorkerStartupTests(unittest.TestCase):
@@ -1063,16 +1197,79 @@ class ClaudeCliTests(unittest.TestCase):
 
 
 class ClaudeSetupPromptTests(unittest.TestCase):
-    def _run(self, answers: list[str]) -> mock.Mock:
+    def _run(
+        self, answers: list[str], saved: list[dict] | None = None, console=None
+    ) -> mock.Mock:
         from agent_quota import _maybe_prompt_for_claude_accounts
 
         with mock.patch.object(
-            claude_accounts, "load_saved_accounts", return_value=[]
+            claude_accounts, "load_saved_accounts", return_value=saved or []
         ), mock.patch.object(claude_accounts, "save_claude_accounts") as save, \
                 mock.patch("agent_quota.Confirm.ask", return_value=True), \
                 mock.patch("agent_quota.Prompt.ask", side_effect=answers):
-            _maybe_prompt_for_claude_accounts(mock.Mock())
+            _maybe_prompt_for_claude_accounts(console or mock.Mock())
         return save
+
+    def test_prompt_saves_with_the_snapshot_it_displayed(self) -> None:
+        saved = [{"key": "k1", "title": "Work", "index": 1}]
+        save = self._run([""], saved=saved)
+        save.assert_called_once_with(
+            [], expected=claude_accounts.layout_accounts(saved)
+        )
+
+    def test_a_credential_replaced_during_the_prompts_is_not_deleted(self) -> None:
+        from agent_quota import _maybe_prompt_for_claude_accounts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "claude.conf"
+            claude_accounts.save_claude_accounts(
+                [{"key": "old", "title": "Work"}], path
+            )
+            output = io.StringIO()
+
+            def answer(_prompt, *_args, **_kwargs):
+                # Another session rotates the credential while setup prompts.
+                path.write_text(
+                    "CLAUDE_SESSION_KEY_1=new\nCLAUDE_TITLE_1=Work\n",
+                    encoding="utf-8",
+                )
+                return ""
+
+            with mock.patch.object(
+                claude_accounts, "CLAUDE_CONFIG_PATH", path
+            ), mock.patch.object(
+                agent_quota.Confirm, "ask", return_value=True
+            ), mock.patch.object(agent_quota.Prompt, "ask", side_effect=answer):
+                _maybe_prompt_for_claude_accounts(
+                    agent_quota.Console(file=output, width=300)
+                )
+            text = path.read_text(encoding="utf-8")
+        self.assertIn("new", text)
+        self.assertIn("changed since", output.getvalue())
+
+    def test_a_bracketed_saved_title_does_not_crash_the_summary(self) -> None:
+        saved = [{"key": "k1", "title": "Work [/invalid]", "index": 1}]
+        output = io.StringIO()
+        console = agent_quota.Console(file=output, width=300)
+        save = self._run([""], saved=saved, console=console)
+        self.assertIn("Work [/invalid]", output.getvalue())
+        save.assert_called_once()
+
+    def test_an_unmatched_tag_in_a_duplicate_title_is_escaped(self) -> None:
+        output = io.StringIO()
+        console = agent_quota.Console(file=output, width=300)
+        save = self._run(
+            ["k1", "Work [/invalid]", "k2", "Work [/invalid]", "Other", ""],
+            console=console,
+        )
+        save.assert_called_once_with(
+            [
+                {"key": "k1", "title": "Work [/invalid]"},
+                {"key": "k2", "title": "Other"},
+            ],
+            expected=[],
+        )
+        self.assertIn("title already used", output.getvalue())
 
     def test_prompt_collects_named_accounts(self) -> None:
         save = self._run(["k1", "", "k2", "Work", ""])
@@ -1080,7 +1277,8 @@ class ClaudeSetupPromptTests(unittest.TestCase):
             [
                 {"key": "k1", "title": "Claude"},
                 {"key": "k2", "title": "Work"},
-            ]
+            ],
+            expected=[],
         )
 
     def test_duplicate_title_is_asked_again(self) -> None:
@@ -1089,7 +1287,8 @@ class ClaudeSetupPromptTests(unittest.TestCase):
             [
                 {"key": "k1", "title": "Work"},
                 {"key": "k2", "title": "Personal"},
-            ]
+            ],
+            expected=[],
         )
 
     def test_duplicate_key_is_asked_again(self) -> None:
@@ -1098,7 +1297,8 @@ class ClaudeSetupPromptTests(unittest.TestCase):
             [
                 {"key": "k1", "title": "Claude"},
                 {"key": "k2", "title": "Claude 2"},
-            ]
+            ],
+            expected=[],
         )
 
 

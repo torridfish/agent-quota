@@ -158,20 +158,20 @@ def get_cached_or_fetch(
         # cannot be pinned, write nothing rather than expose the payload.
         try:
             descriptor = os.open(cache_file, os.O_WRONLY | os.O_CREAT, 0o600)
+            # Manual cleanup covers only the window before fdopen takes
+            # ownership.  Once it does, its context manager closes the
+            # descriptor exactly once, including when serialization fails.
             try:
                 try:
                     os.fchmod(descriptor, 0o600)
                 except AttributeError:  # pragma: no cover - non-Unix
                     os.chmod(cache_file, 0o600)
                 os.ftruncate(descriptor, 0)
-                with os.fdopen(descriptor, 'w') as f:
-                    json.dump(data, f)
             except BaseException:
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
+                os.close(descriptor)
                 raise
+            with os.fdopen(descriptor, 'w') as f:
+                json.dump(data, f)
         except Exception:
             # Failed to save cache, but we have the data
             pass

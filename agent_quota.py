@@ -1298,11 +1298,14 @@ def _maybe_prompt_for_go_accounts(console: Console) -> None:
 
 def _maybe_prompt_for_claude_accounts(console: Console) -> None:
     """Prompt for one or more Claude session keys, each with a card title."""
+    from rich.markup import escape
+
     from claude_accounts import (
         CLAUDE_CONFIG_PATH,
         MAX_ACCOUNTS,
         account_titles,
         check_title,
+        layout_accounts,
         load_saved_accounts,
         save_claude_accounts,
     )
@@ -1312,10 +1315,12 @@ def _maybe_prompt_for_claude_accounts(console: Console) -> None:
     except (OSError, UnicodeDecodeError) as exc:
         console.print(f"  [red]✗[/] could not read claude.conf: {exc}")
         return
+    # The snapshot this prompt displayed.  Saving with it refuses the write if
+    # another session replaced the credential while the user was answering.
+    expected = layout_accounts(saved)
     if saved:
-        console.print(
-            f"  [dim]Saved Claude accounts: {', '.join(account_titles(saved))}[/]"
-        )
+        titles = ", ".join(escape(title) for title in account_titles(saved))
+        console.print(f"  [dim]Saved Claude accounts: {titles}[/]")
 
     if not Confirm.ask(
         "  Replace all saved Claude session keys? "
@@ -1363,7 +1368,7 @@ def _maybe_prompt_for_claude_accounts(console: Console) -> None:
                     Prompt.ask(f"  Title {number}", default=default_title)
                 ) or default_title
                 if title in used:
-                    raise ValueError(f"title already used: {title}")
+                    raise ValueError(f"title already used: {escape(title)}")
                 break
             except ValueError as exc:
                 console.print(f"  [red]✗[/] {exc}")
@@ -1379,7 +1384,7 @@ def _maybe_prompt_for_claude_accounts(console: Console) -> None:
         return
 
     try:
-        save_claude_accounts(accounts)
+        save_claude_accounts(accounts, expected=expected)
     except (ConfigError, OSError, ValueError) as exc:
         console.print(f"  [red]✗[/] {exc}")
         return
