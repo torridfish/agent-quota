@@ -168,9 +168,12 @@ Field notes:
   (`sk-...`, GitHub tokens, Google API keys, JWTs) become `[redacted]`, so a
   rejected credential cannot reach the file. A `password` or `passwd` label
   always redacts the value that follows, regardless of case, length, or
-  numeric content; an ordinary prose prefix in the same clause (a date, or
-  `token expired`) does not stop the scan, so a later password is still
-  redacted. `Session 2026-04-14` is recognised as a date, not a credential.
+  numeric content; adjacent credential labels (`token password summerhouse`)
+  are redacted as one credential, and quoted values are covered. An ordinary
+  prose prefix in the same clause (a date, or `token expired`) does not stop
+  the scan, so a later password is still redacted. The date exemption applies
+  only to a display name (`Session 2026-04-14` is prose, not a credential);
+  `access_token 2026-04-14` is a credential and is redacted.
 - `freshness`: the cache file the fetch actually used, reported as `file`,
   `updated_at` (ISO 8601 mtime) and `age_seconds`, with `stale` true once
   `age_seconds` reaches `ttl_seconds`. `ttl_seconds` is the effective TTL that
