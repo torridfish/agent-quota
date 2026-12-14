@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from common import get_cached_or_fetch
+from common import get_cached_or_fetch, http_error_message
 from toml_edit import read_secret_lines
 
 
@@ -48,8 +48,9 @@ def _api_get(url: str, token: str) -> dict:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        body = e.read().decode()
-        raise RuntimeError(f"HTTP {e.code}: {body}") from e
+        # The body may echo the rejected credential: report status and reason
+        # only (agent_quota also redacts as a second line of defense).
+        raise RuntimeError(http_error_message(e.code, "OpenRouter")) from e
     except urllib.error.URLError as e:
         raise RuntimeError(f"Network error: {e.reason}") from e
 

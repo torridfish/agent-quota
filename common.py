@@ -6,11 +6,13 @@ import glob
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.client import responses as _HTTP_STATUS_REASONS
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, TypeVar, cast
 
@@ -18,6 +20,131 @@ import browser_cookie3
 
 
 DEFAULT_BROWSERS = ("chrome", "chromium", "brave", "edge", "firefox", "helium")
+
+
+# ===== Credential handling =====
+#
+# Errors can quote an HTTP response body, and some gateways echo the rejected
+# key or token back. Providers therefore never copy response bodies into error
+# messages (see http_error_message), and any text that leaves the backend also
+# passes through redact_secrets as a second line of defense.
+
+# Labels that introduce a credential value.
+_SECRET_LABEL = (
+    r"(?:api|access|secret|private|master)[_-]?key|key|"
+    r"access[_-]?token|refresh[_-]?token|"
+    r"auth(?:orization)?(?:[_-]?(?:token|key))?|"
+    r"token|secret|password|passwd|cookie|set-cookie|session(?:[_-]?id)?"
+)
+
+# Credential-bearing headers are redacted whole: one header can carry several
+# assignments or a scheme and a value, and redacting only the first part would
+# leave the rest behind.
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(proxy-authorization|authorization)\b\s*[:=]\s*[^\n]*"
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)\b(set-cookie|cookie)\b\s*[:=]\s*[^\s][^\n]*"
+)
+
+# A labelled credential in assignment form (`key=value`, `token: value`,
+# `"api_key":"value"`). Any non-empty value is redacted, regardless of
+# length. A following clause is left alone so a second labelled assignment is
+# not swallowed; it is redacted by its own match.
+_ASSIGNED_SECRET_RE = re.compile(
+    rf"(?i)\b({_SECRET_LABEL})\b[\"']?\s*[=:]\s*[\"']?([^\s,;\"'&#]+)"
+)
+
+# A labelled credential in prose (`invalid token ABC123`). Its value is only
+# redacted when it looks like a credential, so ordinary words ("token
+# expired") stay readable. `rest` covers further words in the same clause, so
+# a second token after the first is not left behind either.
+_CONTEXT_SECRET_RE = re.compile(
+    rf"(?i)\b({_SECRET_LABEL})\b[ \t]+([^\s,;\"'&#]+)((?:[ \t]+[^\s,;\"'&#]+)*)"
+)
+
+# Well-known credential shapes, labelled or not.
+_SECRET_SHAPE_RES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+"), "Bearer [redacted]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "[redacted]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"), "[redacted]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "[redacted]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"), "[redacted]"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), "[redacted]"),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+        "[redacted]",
+    ),
+)
+
+
+def _looks_secret(value: str) -> bool:
+    """Heuristic for an unlabelled-but-labelled-context value.
+
+    Digit or symbol, all-caps, or long mixed case: the shapes a key or token
+    takes. A plain word ("expired", "available") stays readable.
+    """
+    if len(value) < 6:
+        return False
+    if any(char.isdigit() or char in "_-./+=~:" for char in value):
+        return True
+    if value.isupper():
+        return True
+    return len(value) >= 10 and any(c.isupper() for c in value) and any(
+        c.islower() for c in value
+    )
+
+
+def _redact_assigned(match: re.Match[str]) -> str:
+    return f"{match.group(1)}=[redacted]"
+
+
+def _redact_context(match: re.Match[str]) -> str:
+    label, value, rest = match.groups()
+    if not _looks_secret(value):
+        return match.group(0)
+    # Drop `rest` too: a clause after a credential can hold another one.
+    return f"{label} [redacted]"
+
+
+def redact_secrets(text: str) -> str:
+    """Remove credentials from text before storing or exporting it."""
+    if not text:
+        return ""
+    # Headers first (one header can hold several values), then prose context
+    # (it may drop a trailing token), then labelled assignments, then bare
+    # credential shapes.
+    text = _AUTH_HEADER_RE.sub(r"\1=[redacted]", text)
+    text = _COOKIE_HEADER_RE.sub(r"\1=[redacted]", text)
+    text = _CONTEXT_SECRET_RE.sub(_redact_context, text)
+    text = _ASSIGNED_SECRET_RE.sub(_redact_assigned, text)
+    for pattern, replacement in _SECRET_SHAPE_RES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def redact_known_secret(text: str, *secrets: str | None) -> str:
+    """Remove exact credential values a provider knows it sent.
+
+    Pattern matching cannot recognise every key format, so a provider that
+    formats server-provided data into an error removes the token it holds.
+    """
+    for secret in secrets:
+        if secret and len(secret) >= 4:
+            text = text.replace(secret, "[redacted]")
+    return text
+
+
+def http_error_message(code: int, service: str = "") -> str:
+    """A controlled HTTP error description: status and standard reason only.
+
+    Response bodies are deliberately not included. A gateway may echo the
+    rejected credential in the body, and that message ends up in terminal
+    output and the state file.
+    """
+    reason = _HTTP_STATUS_REASONS.get(code, "request failed")
+    suffix = f" ({service})" if service else ""
+    return f"HTTP {code} {reason}{suffix}"
 
 
 # Cache configuration
