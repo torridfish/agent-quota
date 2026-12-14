@@ -290,7 +290,7 @@ Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache 
 - API keys live only in `~/.config/agent-quota/*.conf` with restrictive permissions.
 - The GNOME settings page is served only on `127.0.0.1`, requires a per-launch token, and never exposes saved secret values.
 - `agent-quota` reads a small set of known credential, cache, and config locations. It does not crawl the filesystem or scan shell history.
-- `--json` and `--write-state` expose quota data only; neither includes credentials.
+- `--json` and `--write-state` expose quota data only; neither includes credentials. Provider error text is redacted (bearer tokens, key/token/cookie assignments, well-known key shapes), and the exported identity block is whitelisted to account fields.
 
 ## Development
 

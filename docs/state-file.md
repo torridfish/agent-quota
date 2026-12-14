@@ -33,6 +33,12 @@ Behavior both modes share:
   and is renamed over the target, so a reader always sees either the previous
   file or the new one in full, never a partial write. No locking is needed on
   the reader side.
+- One writer per state file. The writer holds an exclusive `flock` on
+  `<path>.lock` for its whole lifetime; a second `--write-state` instance
+  refuses to start with exit code `2` and a message naming the lock, so an
+  older snapshot cannot overwrite a newer one. The lock file stays on disk
+  (`0600`) after the writer exits: removing it would let two later processes
+  lock different inodes and both believe they are alone.
 - The file is created with mode `0600` because the payload carries account
   identities (plan, user email, key fingerprints).
 - A provider problem (expired cookie, network failure) is data, not a
@@ -44,8 +50,13 @@ Behavior both modes share:
   intact.
 - `--interval SECS` takes a minimum of 1. It requires `--write-state`, and
   `--write-state` cannot be combined with `--json`, `--watch`, or a
-  subcommand. The loop follows retuned `[display]` thresholds between rounds,
-  reports a failed write once on stderr, and retries on the next tick.
+  subcommand. Rounds are scheduled against a monotonic deadline: `SECS` is the
+  start-to-start spacing, not a sleep after the work, so a 10-second fetch with
+  `--interval 60` still starts the next round 60 seconds after the previous
+  one. A round that overruns one or more deadlines skips the missed slots
+  instead of bursting to catch up. The loop follows retuned `[display]`
+  thresholds between rounds, reports a failed write once on stderr, and retries
+  on the next round.
 - `SIGINT` and `SIGTERM` end the loop cleanly with exit code `0`.
 
 A systemd user unit is one way to run the writer:
@@ -136,13 +147,31 @@ Field notes:
   `workspace_id` is the API key fingerprint and `identity.key_fingerprint`
   repeats it, so a widget can match cards across restarts even after an
   account is renamed. `account_id` and `key_fingerprint` are lifted to the
-  card for convenience; both are `""` when the provider has no such id.
+  card for convenience; both are `""` when the provider has no such id. The
+  identity block is whitelisted to a fixed set of account fields (plan, team,
+  organization, user, account and workspace ids, source) and every value is
+  redacted; unknown provider fields never reach the payload.
 - `state`: `ok`, `auth_err`, or `net_err` for the card as a whole;
   `error` carries a short reason. Provider errors never remove the card.
-- `freshness`: the newest `~/.cache/agent-quota/<key>*.json` file's mtime, as
-  `updated_at` (ISO 8601) and `age_seconds`; `ttl_seconds` is the shared
-  cache TTL and `stale` is true once `age_seconds` reaches it. `null` when the
-  provider wrote no cache file (a failed fetch, or a provider that never ran).
+  Error text is redacted before it is stored: bearer tokens, `key=value`
+  forms for keys/tokens/secrets/cookies/sessions, and well-known credential
+  shapes (`sk-...`, GitHub tokens, Google API keys, JWTs) become
+  `[redacted]`, so a provider that echoes a rejected credential cannot write
+  it to the file.
+- `freshness`: the cache file the fetch actually used, reported as `file`,
+  `updated_at` (ISO 8601 mtime) and `age_seconds`, with `stale` true once
+  `age_seconds` reaches `ttl_seconds`. `ttl_seconds` is the effective TTL that
+  fetch applied, not a global default: 60 seconds for most providers, 120 for
+  Gemini, OpenCode Go and OpenCode Zen, and 15 for an OpenCode Go entry that
+  carries errors. A browser-scoped cache (`claude:firefox.json`) is reported
+  by its own name, and auxiliary caches such as `copilot_user.json` (username
+  metadata, one-hour lifetime) are never used as a card's freshness source.
+  `null` when the fetch used no cache at all (it failed before reading or
+  writing one).
+- `age_seconds` is measured when the payload is written. A reader must add the
+  time since `generated_at` to get the data age at read time; the waybar
+  example shows how. A stopped writer otherwise leaves a frozen, fresh-looking
+  `age_seconds` forever.
 - `metrics[].remaining`: percent of quota still available, with pay-as-you-go
   spend already inverted, so a panel can compare and sort directly. `null`
   for a metric without a percentage (for example a currency balance);
@@ -153,10 +182,12 @@ Field notes:
 ## Example consumer
 
 `examples/waybar/` contains a waybar custom-module script plus a config
-snippet. It reads the state file, picks the worst metric, and maps
-`schema_version` 1 cards onto waybar's `{text}`, `{tooltip}`, and class
-output. Any panel language (Python, JavaScript, shell) can do the same from
-the fields above.
+snippet. It emits exactly one compact JSON line (waybar parses each output
+line on its own), reads the state file, picks the worst metric, computes the
+writer age at read time from `generated_at`, flags stale provider data using
+`freshness.ttl_seconds`, and maps the result onto waybar's `{text}`,
+`{tooltip}`, and class output. Any panel language (Python, JavaScript, shell)
+can do the same from the fields above.
 
 ## `--json` vs the state file
 
