@@ -1072,6 +1072,19 @@ test('title-based hidden account entries migrate to the key fingerprints', async
     assert.equal(migrateAccountTitleHiddenEntries('go', [], entries), entries);
 });
 
+test('hidden migration prunes stale entries when every title is ambiguous', async () => {
+    const {migrateAccountTitleHiddenEntries} = await layoutModule;
+    const ambiguous = {title: 'deadbeefcafe', workspaceId: '015f7e6bc5ae'};
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', [ambiguous],
+            ['go:deadbeefcafe', 'go:Removed']),
+        ['go:deadbeefcafe']);
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', [ambiguous, {title: 'Work', workspaceId: '6ab9f1eb8f7d'}],
+            ['go:deadbeefcafe', 'go:Removed']),
+        ['go:deadbeefcafe']);
+});
+
 test('fingerprint-shaped titles stay intact across layout, hidden and pin migration', async () => {
     const {
         migrateAccountTitleHiddenEntries,

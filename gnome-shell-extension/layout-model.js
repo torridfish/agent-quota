@@ -110,6 +110,19 @@ function isAmbiguousLegacyWorkspaceId(id) {
 }
 
 /**
+ * Layout IDs that belong to configured accounts with ambiguous legacy IDs.
+ * Keep the full account list when assigning IDs so legacy collision suffixes
+ * stay identical to the IDs that the old popup and settings page produced.
+ */
+export function ambiguousLegacyAccountLayoutIds(key, accounts) {
+    const list = accountIdAccounts(accounts);
+    const legacyIds = legacyAccountWorkspaceIds(list);
+    const layoutIds = accountLayoutIds(key, legacyIds);
+    return layoutIds.filter((_id, index) =>
+        isAmbiguousLegacyWorkspaceId(legacyIds[index]));
+}
+
+/**
  * Map from each account card's legacy title-based id to its current
  * key-fingerprint id.  `accounts` is `{title, workspaceId}` in saved order.
  * The old ids are rebuilt with the old rule and then run through
@@ -207,8 +220,6 @@ export function migrateAccountTitleHiddenEntries(key, accounts, entries) {
             return;
         mapping.set(`${key}:${oldId}`, `${key}:${newId}`);
     });
-    if (!mapping.size)
-        return configured;
     const migrated = [];
     let changed = false;
     for (const entry of configured) {
