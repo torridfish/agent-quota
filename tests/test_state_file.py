@@ -5,9 +5,13 @@ consume the same data as the GNOME extension. This module pins
 
 - the `--json` contract fields a panel needs (schema version, generation and
   cache freshness timestamps, account identities including key fingerprints),
+- credential redaction in every serialized field,
 - the atomic `--write-state` file writer (temp file + rename, so a concurrent
-  reader never sees partial content),
-- and the `--interval` loop mode, with argument validation and exit codes.
+  reader never sees partial content) and its single-writer lock,
+- the `--interval` loop (fixed-cadence scheduling, retry, argument validation,
+  exit codes),
+- and the waybar example end to end (one-line JSON output, read-time
+  staleness).
 
 See docs/state-file.md for the documented contract.
 """
@@ -35,6 +39,22 @@ import common
 from agent_quota import Metric, ProviderStatus, StateWriteError, _Provider
 
 
+# Distinct synthetic credentials. None of these substrings may survive into a
+# serialized payload, whatever field the provider put them in.
+SECRET_API_KEY = "sk-or-v1-0123456789abcdef0123456789abcdef"
+SECRET_BEARER = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N"
+SECRET_COOKIE = "session=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjb29raWUifQ.abcdefghijklmnopqrstuvwxyz"
+SECRET_GOOGLE = "AIzaSyD-0123456789abcdefghijklmnopqrstu"
+SECRET_RAW_TOKEN = "tok_live_0123456789abcdef"
+ALL_SECRETS = (
+    SECRET_API_KEY,
+    SECRET_BEARER,
+    SECRET_COOKIE,
+    SECRET_GOOGLE,
+    SECRET_RAW_TOKEN,
+)
+
+
 def fake_providers() -> dict[str, _Provider]:
     """Two providers: one usage card with identities, one error card."""
 
@@ -46,12 +66,17 @@ def fake_providers() -> dict[str, _Provider]:
                 "account_id": "acc-123",
                 "workspace_id": "ws-1",
                 "key_fingerprint": "fp:abcd",
+                # Not whitelisted: must never reach the payload.
+                "api_key": SECRET_API_KEY,
             },
             "source": "browser",
         }
 
     def fetch_codex(browsers):
-        raise RuntimeError("401 unauthorized")
+        raise RuntimeError(
+            f"HTTP 401: invalid token {SECRET_RAW_TOKEN}; "
+            f"Authorization: {SECRET_BEARER}; {SECRET_COOKIE}"
+        )
 
     def adapt_claude(raw):
         return [Metric("5h", "72%", 72.0, "4h19m", is_remaining=True)]
@@ -68,7 +93,7 @@ def fake_providers() -> dict[str, _Provider]:
 def run_main(argv: list[str]) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     # Point the cache away from the developer's ~/.cache so freshness fields
-    # are deterministic (no cache files -> freshness is None) unless a test
+    # are deterministic (no cache events -> freshness is None) unless a test
     # patches common.CACHE_DIR itself.
     empty_cache = tempfile.TemporaryDirectory()
     with mock.patch.object(agent_quota, "_build_providers", lambda: fake_providers()), \
@@ -83,6 +108,11 @@ def run_main(argv: list[str]) -> tuple[int, str, str]:
             code = exc.code
     empty_cache.cleanup()
     return code, out.getvalue(), err.getvalue()
+
+
+def cache_provider(key: str, name: str, fetch) -> _Provider:
+    """A provider whose fetch goes through common.get_cached_or_fetch."""
+    return _Provider(name=name, mode="usage", fetch=fetch, adapt=lambda raw: [])
 
 
 class JsonContractTests(unittest.TestCase):
@@ -132,40 +162,154 @@ class JsonContractTests(unittest.TestCase):
         self.assertEqual(failed["state"], "auth_err")
         self.assertTrue(failed["error"])
 
-    def test_freshness_reports_cache_file_age(self) -> None:
-        with tempfile.TemporaryDirectory() as cache_dir:
-            cache_file = Path(cache_dir) / "claude.json"
-            cache_file.write_text("{}")
-            with mock.patch.object(common, "CACHE_DIR", Path(cache_dir)), \
-                    mock.patch.object(time, "time", lambda: cache_file.stat().st_mtime + 7.5):
-                freshness = agent_quota._cache_freshness("claude")
-            self.assertEqual(freshness["file"], "claude.json")
-            self.assertAlmostEqual(freshness["age_seconds"], 7.5, places=2)
-            self.assertEqual(freshness["ttl_seconds"], common.CACHE_TTL)
-            self.assertFalse(freshness["stale"])
-            updated = datetime.fromisoformat(freshness["updated_at"])
-            self.assertEqual(updated.tzinfo, timezone.utc)
-
-    def test_freshness_flags_stale_cache(self) -> None:
-        with tempfile.TemporaryDirectory() as cache_dir:
-            (Path(cache_dir) / "claude.json").write_text("{}")
-            old = time.time() - common.CACHE_TTL - 1
-            os.utime(Path(cache_dir) / "claude.json", (old, old))
-            with mock.patch.object(common, "CACHE_DIR", Path(cache_dir)):
-                freshness = agent_quota._cache_freshness("claude")
-            self.assertTrue(freshness["stale"])
-
-    def test_freshness_is_none_without_cache_file(self) -> None:
-        with tempfile.TemporaryDirectory() as cache_dir:
-            with mock.patch.object(common, "CACHE_DIR", Path(cache_dir)):
-                self.assertIsNone(agent_quota._cache_freshness("claude"))
-
-    def test_payload_freshness_field_is_none_without_cache(self) -> None:
-        with tempfile.TemporaryDirectory() as cache_dir:
-            with mock.patch.object(common, "CACHE_DIR", Path(cache_dir)):
-                payload = self.payload()
+    def test_freshness_is_none_without_a_cache_event(self) -> None:
+        payload = self.payload()
         for card in payload["statuses"]:
             self.assertIsNone(card["freshness"])
+
+
+class CredentialRedactionTests(unittest.TestCase):
+    """Finding 1: no provider text may leak a credential into the payload."""
+
+    def assert_no_secrets(self, text: str) -> None:
+        # The cookie string contains its own "session=" prefix; check the value
+        # part separately as well.
+        cookie_value = SECRET_COOKIE.split("=", 1)[1]
+        for secret in ALL_SECRETS + (cookie_value,):
+            self.assertNotIn(secret, text, f"credential leaked: {secret}")
+
+    def test_redact_secrets_covers_labelled_and_bare_shapes(self) -> None:
+        message = (
+            f"HTTP 401: invalid token {SECRET_RAW_TOKEN}; "
+            f"Authorization: {SECRET_BEARER}; {SECRET_COOKIE}; "
+            f"api_key={SECRET_GOOGLE}; key {SECRET_API_KEY}"
+        )
+        redacted = agent_quota.redact_secrets(message)
+        self.assert_no_secrets(redacted)
+        self.assertIn("[redacted]", redacted)
+
+    def test_redact_secrets_keeps_ordinary_errors_readable(self) -> None:
+        for message in (
+            "401 unauthorized",
+            "no cookie file found (searched: chrome)",
+            "Network error: timed out",
+        ):
+            self.assertEqual(agent_quota.redact_secrets(message), message)
+
+    def test_json_payload_contains_no_credentials(self) -> None:
+        code, out, _ = run_main(["--json"])
+        self.assertEqual(code, 1)
+        self.assert_no_secrets(out)
+        payload = json.loads(out)
+        # The identity block is whitelisted: it keeps the ids, drops unknown
+        # fields such as "api_key", and repeats the safe ids at the top level.
+        self.assertEqual(
+            set(payload["statuses"][0]["identity"]),
+            {"plan", "user_name", "account_id", "workspace_id", "key_fingerprint"},
+        )
+        self.assertEqual(payload["statuses"][0]["account_id"], "acc-123")
+
+    def test_state_file_contains_no_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            code, _, _ = run_main(["--write-state", str(target)])
+            self.assertEqual(code, 0)
+            raw = target.read_text(encoding="utf-8")
+        self.assert_no_secrets(raw)
+
+    def test_identity_values_are_redacted_too(self) -> None:
+        status = ProviderStatus(
+            key="claude", name="Claude", mode="usage", plan="Pro", user="Ada",
+            identity={"plan": "Pro", "account_name": f"token {SECRET_RAW_TOKEN}"},
+        )
+        payload = agent_quota._status_json([status])
+        self.assert_no_secrets(json.dumps(payload))
+
+
+class FreshnessTests(unittest.TestCase):
+    """Finding 4: freshness comes from the cache the fetch actually used."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.cache_dir = Path(self._tmp.name)
+        self._patch = mock.patch.object(common, "CACHE_DIR", self.cache_dir)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        self.addCleanup(common.take_cache_events)
+
+    def write_cache(self, name: str, age: float) -> Path:
+        path = self.cache_dir / f"{name}.json"
+        path.write_text(json.dumps({"data": name}))
+        stamp = time.time() - age
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def fetch_with_cache(self, key: str, cache_name: str, ttl: int,
+                         ttl_for=None, policy_ttl=None) -> ProviderStatus:
+        def fetch(browsers):
+            return common.get_cached_or_fetch(
+                cache_name, lambda: {"data": cache_name}, ttl=ttl,
+                ttl_for=ttl_for, policy_ttl=policy_ttl,
+            )
+
+        providers = {key: cache_provider(key, key.title(), fetch)}
+        (status,) = agent_quota.fetch_one(key, providers[key], None)
+        return status
+
+    def test_records_the_actual_file_and_effective_ttl(self) -> None:
+        self.write_cache("gemini", age=75)
+        status = self.fetch_with_cache("gemini", "gemini", ttl=120)
+        self.assertEqual(status.cache.path.name, "gemini.json")
+        self.assertEqual(status.cache.ttl, 120)
+        # 75 s old is valid under the real 120 s policy, even though the old
+        # glob-based code assumed the shared 60 s TTL and called it stale.
+        freshness = agent_quota._freshness_json(status.cache, now=status.cache.mtime + 75)
+        self.assertEqual(freshness["ttl_seconds"], 120)
+        self.assertFalse(freshness["stale"])
+        stale = agent_quota._freshness_json(status.cache, now=status.cache.mtime + 130)
+        self.assertTrue(stale["stale"])
+
+    def test_go_error_ttl_is_fifteen_seconds(self) -> None:
+        self.write_cache("go", age=5)
+        status = self.fetch_with_cache("go", "go", ttl=120, ttl_for=lambda data: 15)
+        self.assertEqual(status.cache.ttl, 15)
+
+    def test_forced_refresh_keeps_the_policy_ttl(self) -> None:
+        self.write_cache("zen-balance", age=1)
+        status = self.fetch_with_cache(
+            "zen", "zen-balance", ttl=0, policy_ttl=120
+        )
+        self.assertEqual(status.cache.ttl, 120)
+        self.assertEqual(status.cache.path.name, "zen-balance.json")
+
+    def test_browser_scoped_cache_is_not_confused_with_another_browser(self) -> None:
+        self.write_cache("claude:chrome", age=1)
+        self.write_cache("claude:firefox", age=90)
+        status = self.fetch_with_cache("claude", "claude:firefox", ttl=60)
+        # The old glob picked the newest file of any browser; the fetch event
+        # pins the file this run actually read.
+        self.assertEqual(status.cache.path.name, "claude:firefox.json")
+        freshness = agent_quota._freshness_json(status.cache, now=status.cache.mtime + 90)
+        self.assertTrue(freshness["stale"])
+
+    def test_auxiliary_user_cache_is_ignored(self) -> None:
+        self.write_cache("copilot_user", age=1)
+        self.write_cache("copilot", age=120)
+
+        def fetch(browsers):
+            common.get_cached_or_fetch(
+                "copilot_user", lambda: {"login": "ada"}, ttl=3600
+            )
+            return common.get_cached_or_fetch(
+                "copilot", lambda: {"used": 1}, ttl=60
+            )
+
+        provider = cache_provider("copilot", "Copilot", fetch)
+        (status,) = agent_quota.fetch_one("copilot", provider, None)
+        self.assertEqual(status.cache.name, "copilot")
+        self.assertEqual(status.cache.path.name, "copilot.json")
+        self.assertEqual(status.cache.ttl, 60)
 
 
 class WriteStateFileTests(unittest.TestCase):
@@ -236,45 +380,113 @@ class WriteStateFileTests(unittest.TestCase):
 
     def test_concurrent_readers_never_see_partial_content(self) -> None:
         target = self.path()
-        payloads = [
-            {"statuses": [{"key": f"p{i}", "metrics": [{"label": "5h"}]}]} for i in range(2)
-        ]
-        agent_quota.write_state_file(target, payloads[0])
+        snapshot_a = {
+            "writer": "a",
+            "statuses": [
+                {"key": f"a{i}", "metrics": [{"label": f"l{i}", "remaining": i * 1.5}]}
+                for i in range(50)
+            ],
+        }
+        snapshot_b = {
+            "writer": "b",
+            "statuses": [
+                {"key": f"b{i}", "metrics": [{"label": f"m{i}", "remaining": i * 2.5}]}
+                for i in range(50)
+            ],
+        }
+        agent_quota.write_state_file(target, snapshot_a)
 
         stop = threading.Event()
-        seen: dict[str, int] = {"reads": 0, "bad": 0}
-        read_errors: list[Exception] = []
+        writer_errors: list[BaseException] = []
+        writer_counts = {"a": 0, "b": 0}
+        seen = {"a": 0, "b": 0, "unknown": 0}
+        read_errors: list[BaseException] = []
+        expected = (snapshot_a, snapshot_b)
 
-        def writer(index: int) -> None:
-            payload = payloads[index]
-            while not stop.is_set():
-                agent_quota.write_state_file(target, payload)
+        def writer(marker: str, payload: dict) -> None:
+            try:
+                for _ in range(200):
+                    agent_quota.write_state_file(target, payload)
+                    writer_counts[marker] += 1
+            except BaseException as exc:  # surface any writer failure
+                writer_errors.append(exc)
 
         def reader() -> None:
             while not stop.is_set():
                 try:
-                    raw = target.read_text(encoding="utf-8")
-                    payload = json.loads(raw)
-                    key = payload["statuses"][0]["key"]
-                    if key not in ("p0", "p1"):
-                        seen["bad"] += 1
+                    payload = json.loads(target.read_text(encoding="utf-8"))
+                    if payload == snapshot_a:
+                        seen["a"] += 1
+                    elif payload == snapshot_b:
+                        seen["b"] += 1
                     else:
-                        seen["reads"] += 1
+                        seen["unknown"] += 1
                 except Exception as exc:  # a torn or missing read
                     read_errors.append(exc)
 
-        writers = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+        writers = [
+            threading.Thread(target=writer, args=("a", snapshot_a)),
+            threading.Thread(target=writer, args=("b", snapshot_b)),
+        ]
         readers = [threading.Thread(target=reader) for _ in range(4)]
         for thread in writers + readers:
             thread.start()
-        time.sleep(0.4)
+        for thread in writers:
+            thread.join()
         stop.set()
-        for thread in writers + readers:
+        for thread in readers:
             thread.join()
 
+        self.assertEqual(writer_errors, [])
+        self.assertEqual(writer_counts, {"a": 200, "b": 200})
+        self.assertGreater(seen["a"], 0, "readers never saw writer a's snapshot")
+        self.assertGreater(seen["b"], 0, "readers never saw writer b's snapshot")
+        self.assertEqual(seen["unknown"], 0, "a reader saw a payload never written")
         self.assertEqual(read_errors, [], "a reader saw partial content")
-        self.assertEqual(seen["bad"], 0, "a reader saw a file that never existed")
-        self.assertGreater(seen["reads"], 0, "readers never got a valid sample")
+        # The final file is one of the complete snapshots, not a mixture.
+        self.assertIn(json.loads(target.read_text()), expected)
+
+
+class WriterLockTests(unittest.TestCase):
+    """Finding 5: a second writer must not race the first."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.directory = Path(self._tmp.name)
+        self.target = self.directory / "state.json"
+
+    def test_lock_is_exclusive_within_a_process(self) -> None:
+        with agent_quota.state_writer_lock(self.target):
+            with self.assertRaises(StateWriteError) as ctx:
+                with agent_quota.state_writer_lock(self.target):
+                    pass
+        self.assertIn("another agent-quota writer", str(ctx.exception))
+        lock = self.directory / "state.json.lock"
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+
+    def test_lock_is_released_after_use(self) -> None:
+        with agent_quota.state_writer_lock(self.target):
+            pass
+        # Same process, fresh open: must succeed once the first fd is closed.
+        with agent_quota.state_writer_lock(self.target):
+            pass
+
+    def test_one_shot_refuses_when_locked(self) -> None:
+        with agent_quota.state_writer_lock(self.target):
+            code, _, err = run_main(["--write-state", str(self.target)])
+        self.assertEqual(code, 2)
+        self.assertIn("another agent-quota writer", err)
+        self.assertFalse(self.target.exists())
+
+    def test_loop_refuses_when_locked(self) -> None:
+        providers = agent_quota._build_providers()
+        with agent_quota.state_writer_lock(self.target):
+            with self.assertRaises(StateWriteError):
+                agent_quota.run_state_loop(
+                    str(self.target), providers, None, None, 1,
+                    stop=lambda: True,
+                )
 
 
 class WriteStateCliTests(unittest.TestCase):
@@ -311,7 +523,7 @@ class WriteStateCliTests(unittest.TestCase):
 
     def test_state_file_matches_the_json_payload(self) -> None:
         target = self.directory / "state.json"
-        code, out, _ = run_main(["--write-state", str(target)])
+        code, _, _ = run_main(["--write-state", str(target)])
         self.assertEqual(code, 0)
         _, json_out, _ = run_main(["--json"])
         written = json.loads(target.read_text())
@@ -321,47 +533,6 @@ class WriteStateCliTests(unittest.TestCase):
         del written["generated_at"], written["updated_at"]
         del printed["generated_at"], printed["updated_at"]
         self.assertEqual(written, printed)
-
-    def test_interval_loop_rewrites_and_stops(self) -> None:
-        target = self.directory / "state.json"
-        rounds = {"n": 0}
-
-        def stop() -> bool:
-            rounds["n"] += 1
-            return rounds["n"] > 2
-
-        providers = agent_quota._build_providers()
-        providers = {k: p for k, p in providers.items() if k == "claude"}
-        with mock.patch.object(agent_quota, "fetch_all", lambda *a, **kw: [
-            ProviderStatus(key="claude", name="Claude", mode="usage", state="ok")
-        ]):
-            code = agent_quota.run_state_loop(
-                str(target), providers, None, None, 1, stop=stop
-            )
-        self.assertEqual(code, 0)
-        payload = json.loads(target.read_text())
-        self.assertEqual([s["key"] for s in payload["statuses"]], ["claude"])
-
-    def test_interval_loop_survives_failed_writes(self) -> None:
-        target = self.directory / "readonly-dir" / "state.json"
-        target.parent.mkdir()
-        target.parent.chmod(0o500)
-        self.addCleanup(target.parent.chmod, 0o700)
-        rounds = {"n": 0}
-
-        def stop() -> bool:
-            rounds["n"] += 1
-            return rounds["n"] > 2
-
-        providers = agent_quota._build_providers()
-        err = io.StringIO()
-        with mock.patch.object(agent_quota, "fetch_all", lambda *a, **kw: []), \
-                contextlib.redirect_stderr(err):
-            code = agent_quota.run_state_loop(
-                str(target), providers, None, None, 1, stop=stop
-            )
-        self.assertEqual(code, 0)
-        self.assertIn("cannot write state file", err.getvalue())
 
     def test_argument_combinations_are_rejected(self) -> None:
         cases = [
@@ -379,8 +550,118 @@ class WriteStateCliTests(unittest.TestCase):
                 self.assertEqual(out, "")
 
 
+class FakeClock:
+    """Monotonic clock plus a sleeper, advanced only by recorded work."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += max(0.0, seconds)
+
+
+class StateLoopTests(unittest.TestCase):
+    """Finding 5 and 6: fixed cadence, retry, and real write attempts."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.target = Path(self._tmp.name) / "state.json"
+        self.clock = FakeClock()
+
+    def run_loop(self, *, fetch_cost: float = 0.0, interval: int = 60,
+                 write_failures: int = 0, rounds: int = 2):
+        """Run the loop for `rounds` write attempts with a fake clock.
+
+        Returns (code, write_attempts, stderr, sleeps).
+        """
+        attempts: list[dict] = []
+        failures = {"left": write_failures}
+        real_write = agent_quota.write_state_file
+
+        def fetch(*args, **kwargs):
+            self.clock.now += fetch_cost
+            return [ProviderStatus(key="claude", name="Claude", mode="usage")]
+
+        def write_state_file(path, payload):
+            self.clock.now += 1.0  # writing costs time too
+            attempts.append(payload)
+            if failures["left"] > 0:
+                failures["left"] -= 1
+                raise StateWriteError(f"{path}: injected failure")
+            real_write(path, payload)
+
+        providers = agent_quota._build_providers()
+        err = io.StringIO()
+
+        def stop() -> bool:
+            return len(attempts) >= rounds
+
+        with mock.patch.object(agent_quota, "fetch_all", fetch), \
+                mock.patch.object(agent_quota, "write_state_file", write_state_file), \
+                contextlib.redirect_stderr(err):
+            code = agent_quota.run_state_loop(
+                str(self.target), providers, None, None, interval,
+                stop=stop, clock=self.clock.clock, sleeper=self.clock.sleep,
+            )
+        return code, len(attempts), err.getvalue(), self.clock.sleeps
+
+    def test_loop_writes_every_round(self) -> None:
+        code, attempts, _, _ = self.run_loop(rounds=3)
+        self.assertEqual(code, 0)
+        self.assertEqual(attempts, 3)  # not one write, as the old tests allowed
+        self.assertTrue(self.target.exists())
+
+    def test_loop_schedules_from_a_fixed_deadline(self) -> None:
+        # Fetch takes 10 s and writing 1 s. With --interval 60 the start of
+        # each round stays 60 s apart: sleep 49, not the full 60 plus work.
+        code, attempts, _, sleeps = self.run_loop(
+            fetch_cost=10.0, interval=60, rounds=3
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(attempts, 3)
+        self.assertEqual(sleeps, [49.0, 49.0])
+
+    def test_loop_skips_missed_deadlines(self) -> None:
+        # A 70 s fetch overruns the first 60 s deadline. The loop skips the
+        # missed slot and waits for the next one instead of bursting.
+        code, attempts, _, sleeps = self.run_loop(
+            fetch_cost=70.0, interval=60, rounds=2
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(sleeps, [49.0])
+
+    def test_failed_write_is_reported_once_and_retried(self) -> None:
+        # Three rounds: two failures then success. The warning appears once,
+        # every attempt is made, and the final file exists.
+        code, attempts, err, _ = self.run_loop(
+            rounds=3, write_failures=2
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(attempts, 3)
+        self.assertEqual(err.count("cannot write state file"), 1)
+        self.assertTrue(self.target.exists())
+
+    def test_failed_write_is_retried_until_success(self) -> None:
+        code, attempts, err, _ = self.run_loop(
+            rounds=2, write_failures=1
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(err.count("cannot write state file"), 1)
+        self.assertEqual(
+            json.loads(self.target.read_text())["statuses"][0]["key"], "claude"
+        )
+
+
 class ExampleConsumerTests(unittest.TestCase):
-    """The waybar example consumes the state contract end to end."""
+    """Findings 2 and 3: the waybar example emits one line and read-time age."""
 
     SCRIPT = Path(__file__).resolve().parent.parent / "examples" / "waybar" / "agent-quota-waybar.sh"
 
@@ -391,60 +672,79 @@ class ExampleConsumerTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.state = Path(self._tmp.name) / "state.json"
 
-    def run_script(self) -> subprocess.CompletedProcess:
-        env = dict(os.environ, AGENT_QUOTA_STATE=str(self.state))
+    def run_script(self, **env_extra: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ, AGENT_QUOTA_STATE=str(self.state), **env_extra)
         return subprocess.run(
             ["/bin/sh", str(self.SCRIPT)],
             capture_output=True, text=True, env=env, timeout=10,
         )
 
-    def write_sample(self) -> None:
+    def one_line_payload(self, result: subprocess.CompletedProcess) -> dict:
+        # Waybar parses each output line on its own: exactly one line, and it
+        # must be valid JSON by itself.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 1, f"not one line: {result.stdout!r}")
+        self.assertTrue(lines[0].strip(), "empty module payload")
+        return json.loads(lines[0])
+
+    def write_sample(self, generated_at: str | None = None,
+                     age: float = 5.0, ttl: int = 60,
+                     worst_state: str = "critical") -> None:
         agent_quota.write_state_file(self.state, {
             "schema_version": 1,
+            "generated_at": generated_at or datetime.now(timezone.utc).isoformat(),
             "statuses": [
                 {
                     "key": "claude", "name": "Claude", "state": "ok",
-                    "freshness": {"age_seconds": 5.0},
+                    "freshness": {"age_seconds": age, "ttl_seconds": ttl},
                     "metrics": [
                         {"label": "5h", "remaining": 72.0, "state": "ok"},
-                        {"label": "7d", "remaining": 8.0, "state": "critical"},
+                        {"label": "7d", "remaining": 8.0, "state": worst_state},
                     ],
                 },
                 {
                     "key": "zen", "name": "OpenCode Zen", "state": "ok",
-                    "freshness": {"age_seconds": 5.0},
+                    "freshness": {"age_seconds": age, "ttl_seconds": ttl},
                     "metrics": [{"label": "Balance", "remaining": None, "state": "ok"}],
                 },
             ],
         })
 
-    def test_reports_worst_metric_and_class(self) -> None:
+    def test_reports_worst_metric_and_class_on_one_line(self) -> None:
         self.write_sample()
-        result = self.run_script()
-        self.assertEqual(result.returncode, 0)
-        payload = json.loads(result.stdout)
+        payload = self.one_line_payload(self.run_script())
         self.assertEqual(payload["text"], "Claude 7d 8%")
         self.assertEqual(payload["class"], "critical")
         self.assertIn("Claude 5h: 72% (ok)", payload["tooltip"])
 
-    def test_reports_stale_state_when_no_refresh(self) -> None:
-        self.write_sample()
-        result = subprocess.run(
-            ["/bin/sh", str(self.SCRIPT)],
-            capture_output=True, text=True,
-            env=dict(os.environ, AGENT_QUOTA_STATE=str(self.state), AGENT_QUOTA_MAX_AGE="0"),
-            timeout=10,
-        )
-        payload = json.loads(result.stdout)
+    def test_stopped_writer_is_detected_despite_fresh_cache_ages(self) -> None:
+        # The recorded cache age is small (fresh snapshot), but generated_at is
+        # old: the writer stopped, so the module must go stale. The old script
+        # read only the frozen age and stayed green forever.
+        self.write_sample(generated_at="2020-01-01T00:00:00+00:00", age=1.0)
+        payload = self.one_line_payload(self.run_script())
         self.assertEqual(payload["class"], "warning")
         self.assertIn("stale", payload["text"])
 
-    def test_missing_state_file_is_reported_not_raised(self) -> None:
-        result = self.run_script()
-        self.assertEqual(result.returncode, 0)
-        payload = json.loads(result.stdout)
+    def test_stale_provider_data_is_warning(self) -> None:
+        self.write_sample(age=120.0, ttl=60, worst_state="ok")
+        payload = self.one_line_payload(self.run_script())
+        self.assertEqual(payload["class"], "warning")
+        self.assertIn("stale provider data", payload["tooltip"])
+
+    def test_missing_state_file_is_valid_json_for_odd_paths(self) -> None:
+        odd = Path(self._tmp.name) / 'weird"name\\state.json'
+        result = subprocess.run(
+            ["/bin/sh", str(self.SCRIPT)],
+            capture_output=True, text=True,
+            env=dict(os.environ, AGENT_QUOTA_STATE=str(odd)),
+            timeout=10,
+        )
+        payload = self.one_line_payload(result)
         self.assertEqual(payload["class"], "critical")
-        self.assertIn(str(self.state), payload["tooltip"])
+        self.assertIn(str(odd), payload["tooltip"])
+
 
 if __name__ == "__main__":
     unittest.main()
