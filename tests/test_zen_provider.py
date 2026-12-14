@@ -13,6 +13,7 @@ from rich.console import Console
 
 import agent_quota
 import common
+import toml_edit
 from providers import zen
 
 
@@ -23,6 +24,7 @@ class ZenProviderTests(unittest.TestCase):
         self.config = Path(tmp.name) / "zen.conf"
         self.cache = Path(tmp.name) / "cache"
         self.enterContext(patch.object(common, "CACHE_DIR", self.cache))
+        self.enterContext(patch.object(toml_edit, "lock_dir", return_value=Path(tmp.name) / "locks"))
         self.enterContext(patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", None))
         self.enterContext(patch.object(zen, "CONFIG_PATH", self.config))
         self.cookies = self.enterContext(patch.object(
@@ -129,6 +131,50 @@ class ZenProviderTests(unittest.TestCase):
         console = Console(record=True, width=100)
         console.print(agent_quota.render_tables([a, b, missing]))
         self.assertIn("lab [x] (EU)", console.export_text())
+
+    def test_cookie_read_failure_keeps_auth_error_and_reason(self):
+        self.cookies.side_effect = RuntimeError("no browser profile")
+        a, b = self.fetch()
+        self.assertEqual([a.state, b.state], ["auth_err", "auth_err"])
+        for card in (a, b):
+            self.assertIn("Failed to read cookies: no browser profile", card.error)
+            self.assertIsNone(card.cache)
+        self.assertEqual([a.workspace_id, b.workspace_id], ["wrk_a", "wrk_b"])
+
+    def test_request_failure_keeps_safe_reason_and_hides_session_cookie(self):
+        def get(url, **kwargs):
+            if kwargs["headers"].get("x-org-id") == "wrk_a":
+                raise RuntimeError(
+                    "HTTP 503 service temporarily unavailable private-cookie"
+                )
+            return self.get(url, **kwargs)
+        self.request.side_effect = get
+        a, b = self.fetch()
+        self.assertEqual((a.state, b.state), ("net_err", "ok"))
+        self.assertIn("HTTP 503 service temporarily unavailable", a.error)
+        self.assertNotIn("private-cookie", a.error)
+        self.assertEqual(b.metrics[0].value, "$4.56")
+
+    def test_failed_worker_start_keeps_healthy_card_and_does_not_stick(self):
+        attempts = 0
+        real_start = threading.Thread.start
+
+        def start(thread):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("cannot start worker")
+            return real_start(thread)
+
+        with patch.object(zen.threading.Thread, "start", start):
+            first = self.fetch()
+        self.assertEqual([s.workspace_id for s in first], ["wrk_a", "wrk_b"])
+        self.assertEqual(first[0].state, "net_err")
+        self.assertIn("cannot start worker", first[0].error)
+        self.assertEqual(first[1].metrics[0].value, "$4.56")
+        second = self.fetch()
+        self.assertEqual([s.state for s in second], ["ok", "ok"])
+        self.assertEqual(second[0].metrics[0].value, "$1.23")
 
     def test_slow_first_workspace_keeps_healthy_card_and_limits_request_timeout(self):
         release = threading.Event()

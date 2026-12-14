@@ -58,6 +58,7 @@ MICRO_CENTS_PER_DOLLAR = 100_000_000
 CONFIG_PATH = zen_workspaces.ZEN_CONFIG_PATH
 WORKSPACE_FETCH_DEADLINE = 20.0
 MAX_CONCURRENT_WORKSPACES = 4
+MAX_ERROR_LENGTH = 200
 # Limit requests across watch rounds, including workers still in a blocking call.
 _IN_FLIGHT: dict[str, Future] = {}
 _SLOTS = threading.Condition()
@@ -316,6 +317,14 @@ def _fetch_zen_balance_uncached(browsers: list[str] | None = None) -> dict:
     raise RuntimeError(f"Request failed: {last_error}")
 
 
+def _safe_error(exc: BaseException, secrets: tuple[str, ...] = ()) -> str:
+    """One redacted, bounded error line that names a useful failure reason."""
+    message = common.redact_known_secret(str(exc), *secrets)
+    message = common.redact_secrets(message)
+    message = " ".join(message.split())
+    return message[:MAX_ERROR_LENGTH] or "Zen workspace request failed"
+
+
 class _ConsoleSession:
     """Discover accessible workspaces once, on the first cache miss of a round."""
 
@@ -324,20 +333,30 @@ class _ConsoleSession:
         self.deadline = deadline
         self._lock = threading.Lock()
         self._session = Future()
+        self.secrets: tuple[str, ...] = ()
 
     def balance(self, workspace_id: str) -> float:
         with self._lock:
             if not self._session.done():
                 try:
                     _request_timeout(self.deadline)
-                    cookies, _ = load_cookies(ZEN_DOMAIN, self.browsers)
+                    try:
+                        cookies, _ = load_cookies(ZEN_DOMAIN, self.browsers)
+                    except Exception as exc:
+                        raise RuntimeError(f"Failed to read cookies: {exc}") from exc
                     orgs = _list_orgs(cookies, self.deadline)
+                    self.secrets = tuple(
+                        value for value in cookies.values() if isinstance(value, str)
+                    )
                     self._session.set_result((cookies, set(orgs)))
                 except Exception as exc:
                     self._session.set_exception(exc)
         cookies, orgs = self._session.result()
         if workspace_id not in orgs:
-            raise _FatalUsageError("Workspace unavailable for this browser sign-in")
+            raise _FatalUsageError(
+                f"Workspace {workspace_id} is not among the account's workspaces; "
+                "check zen.conf or the browser cookies."
+            )
         # The legacy redirect chooses the default workspace. It cannot be
         # used as a fallback for a numbered selector.
         return _fetch_balance_from_console(cookies, workspace_id, self.deadline)
@@ -366,7 +385,8 @@ def _run_workspace(
         result.set_exception(exc)
     finally:
         with _SLOTS:
-            del _IN_FLIGHT[name]
+            if _IN_FLIGHT.get(name) is result:
+                del _IN_FLIGHT[name]
             _SLOTS.notify_all()
 
 
@@ -392,10 +412,25 @@ def _workspace_balances(workspaces: list[dict], browsers: list[str] | None) -> l
             )
             future = _IN_FLIGHT.get(name)
             if future is None and time.monotonic() < deadline:
-                future = _IN_FLIGHT[name] = Future()
-                threading.Thread(
-                    target=_run_workspace, args=(session, name, identity, future), daemon=True
-                ).start()
+                candidate = Future()
+                _IN_FLIGHT[name] = candidate
+                try:
+                    threading.Thread(
+                        target=_run_workspace,
+                        args=(session, name, identity, candidate),
+                        daemon=True,
+                    ).start()
+                except Exception as exc:
+                    if _IN_FLIGHT.get(name) is candidate:
+                        del _IN_FLIGHT[name]
+                    candidate.set_exception(exc)
+                    future = candidate
+                except BaseException:
+                    if _IN_FLIGHT.get(name) is candidate:
+                        del _IN_FLIGHT[name]
+                    raise
+                else:
+                    future = candidate
         pending.append((identity, future))
 
     results = []
@@ -407,11 +442,8 @@ def _workspace_balances(workspaces: list[dict], browsers: list[str] | None) -> l
             continue
         except TimeoutError:
             message = f"Zen workspace timed out after {budget:g}s"
-        except _FatalUsageError:
-            message = "Workspace unavailable. Check the workspace ID and browser cookies."
-        except Exception:
-            # Never echo the request, session cookies or a response body.
-            message = "Could not fetch the Zen workspace balance."
+        except Exception as exc:
+            message = _safe_error(exc, session.secrets)
         results.append({"identity": identity, "_error": {"message": message}})
     return results
 
