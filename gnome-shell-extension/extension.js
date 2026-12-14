@@ -23,6 +23,7 @@ import {
     accountLayoutIdMap,
     assignLayoutIds,
     expandFailedWorkspaceStatuses,
+    expandPoolStatuses,
     layoutGrid,
     migrateAccountTitleHiddenEntries,
     migrateAccountTitleLayoutJson,
@@ -30,6 +31,7 @@ import {
     migrateBareAccountLayoutJson,
     migrateBareProviderLayoutJson,
     parseLayoutAtColumns,
+    poolSplitKeys,
     withAccountLayoutIds,
 } from './layout-model.js';
 import {
@@ -47,10 +49,13 @@ import {
     isRetiredMetricLabel,
     meterFillColor,
     mergeMetricOptions,
+    mergePoolOptions,
     mergeWorkspaceOptions,
+    parsePoolOptions,
     parseWorkspaceOptions,
     normalizeGaugePercentMode,
     orderProviderStatuses,
+    poolMetricLabels,
     stateFromRemaining,
     textMetricCellHeight,
     topbarIconState,
@@ -130,7 +135,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         };
         this._migratingLayout = false;
         this._settingsSignal = this._settings.connect('changed', (_settings, key) => {
-            if (key === 'codex-workspace-options' || key === 'metric-options' || key === 'topbar-metric-options')
+            if (key === 'codex-workspace-options' || key === 'metric-options' || key === 'topbar-metric-options' || key === 'pool-options')
                 return;
             // Our own layout-id migration writes: the render that triggered
             // them reads the migrated values itself, a nested render would
@@ -366,6 +371,15 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // Their layout ids are fixed first, over every account, so hiding one
         // account never changes the id of another (see accountLayoutIdMap).
         this._accountLayoutIds = accountLayoutIdMap(statuses, ['go']);
+        // Quota pools the backend reports, remembered for the layout editor's
+        // pool split (and for a failed split provider's placeholder cards).
+        this._rememberPoolOptions(statuses);
+        // Which providers the user split into per-pool cards: the saved layout
+        // holds their pool card ids, matched against the remembered pools.
+        this._poolSplit = poolSplitKeys(
+            this._settings.get_string('popup-layout'),
+            parsePoolOptions(this._settings.get_strv('pool-options')),
+        );
         statuses = filterHiddenAccounts(statuses, this._settings.get_strv('hidden-accounts'));
         this._rememberMetricOptions(statuses);
         this._rememberTopbarMetricOptions(statuses);
@@ -534,15 +548,23 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                 this._settings.get_strv('codex-workspaces'),
             ),
         );
+        // A provider the user split into pool cards renders one card per
+        // quota pool (see expandPoolStatuses); every other status passes
+        // through.  The merged card's ids, positions and shapes stay saved.
+        const poolStatuses = expandPoolStatuses(
+            statuses,
+            this._poolSplit ?? new Set(),
+            parsePoolOptions(this._settings.get_strv('pool-options')),
+        );
         // Codex reports one status per workspace, all with key 'codex'; the
         // layout needs a unique id per card.  Hidden-metric keys and the
         // remembered metric options stay per provider (status.key).
         const layoutIds = withAccountLayoutIds(
-            statuses, assignLayoutIds(statuses), this._accountLayoutIds);
+            poolStatuses, assignLayoutIds(poolStatuses), this._accountLayoutIds);
         const metricsByProvider = new Map();
         const hiddenMetrics = new Set(this._settings.get_strv('hidden-metrics'));
         const savedOrders = this._savedLayoutOrders();
-        statuses.forEach((status, index) => {
+        poolStatuses.forEach((status, index) => {
             const id = layoutIds[index];
             if (status.state === 'ok') {
                 metricsByProvider.set(
@@ -555,14 +577,17 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                 // the exact shape it had when the provider was healthy.
                 // A card with a workspace id is keyed by that workspace alone
                 // and must not borrow the bare provider entry (which belongs
-                // to a status without a workspace id).
+                // to a status without a workspace id).  A pool card borrows
+                // only the labels of its pool.
+                const pool = typeof status.pool === 'string' ? status.pool : '';
                 const saved = savedOrders.get(id)
-                    ?? (status.workspace_id ? null : savedOrders.get(status.key))
+                    ?? (status.workspace_id && !pool ? null : savedOrders.get(status.key))
                     ?? [];
                 metricsByProvider.set(
                     id,
-                    saved.filter(label => !isRetiredMetricLabel(status.key, label) &&
-                        !hiddenMetrics.has(`${status.key}:${label}`)),
+                    (pool ? poolMetricLabels(saved, pool) : saved)
+                        .filter(label => !isRetiredMetricLabel(status.key, label) &&
+                            !hiddenMetrics.has(`${status.key}:${label}`)),
                 );
             }
         });
@@ -581,14 +606,14 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         const cellWidth = Math.max(56, Math.ceil(2 * circleRadius + 24)) + 2 * padding;
         const headerHeight = 24 + 2 * padding;
         const cellHeight = this._widgetCellHeight(
-            statuses,
+            poolStatuses,
             spacing,
             circleRadius,
         ) + 2 * padding;
         // Metrics without a percentage (balances) render as wrapped text in
         // one gauge cell; their rows grow to fit the wrapped lines.
         const textMetrics = new Map();
-        statuses.forEach((status, index) => {
+        poolStatuses.forEach((status, index) => {
             if (status.state !== 'ok')
                 return;
             for (const metric of status.metrics ?? []) {
@@ -625,7 +650,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         item.add_child(container);
         this.menu.addMenuItem(item);
 
-        const statusById = new Map(statuses.map((status, index) => [layoutIds[index], status]));
+        const statusById = new Map(poolStatuses.map((status, index) => [layoutIds[index], status]));
         for (const provider of grid.providers) {
             const status = statusById.get(provider.id);
             if (!status)
@@ -712,6 +737,14 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         const current = this._settings.get_strv('topbar-metric-options');
         if (current.length !== unique.length || current.some((value, index) => value !== unique[index]))
             this._settings.set_strv('topbar-metric-options', unique);
+    }
+
+    _rememberPoolOptions(statuses) {
+        const options = mergePoolOptions(
+            this._settings.get_strv('pool-options'), statuses);
+        const current = this._settings.get_strv('pool-options');
+        if (current.length !== options.length || current.some((value, index) => value !== options[index]))
+            this._settings.set_strv('pool-options', options);
     }
 
     _rememberCodexWorkspaces(statuses) {

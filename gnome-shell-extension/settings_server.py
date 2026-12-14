@@ -96,7 +96,7 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # /api/go-accounts endpoint, and the goAccounts workspaceId plus the
 # hidden-accounts setting, the geminiLabels state plus /api/gemini-labels,
 # and the per-card custom title in popup-layout.
-SERVER_VERSION = 11
+SERVER_VERSION = 12
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -130,6 +130,7 @@ EXTENSION_OWNED_KEYS = frozenset({
     "metric-options",
     "topbar-metric-options",
     "codex-workspace-options",
+    "pool-options",
     "codex-workspaces",
     "hidden-accounts",
 })

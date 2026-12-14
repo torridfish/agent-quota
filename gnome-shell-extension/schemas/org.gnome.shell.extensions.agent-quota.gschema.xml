@@ -34,6 +34,13 @@
       <default>[]</default>
       <summary>Detected Codex workspaces available in preferences</summary>
     </key>
+    <key name="pool-options" type="as">
+      <default>[]</default>
+      <summary>Detected quota pools available in preferences</summary>
+      <description>JSON objects {"key": provider, "pool": name} the backend
+      reported, remembered so the layout editor can split a provider into
+      per-pool cards.</description>
+    </key>
     <key name="refresh-seconds" type="i">
       <default>60</default>
       <range min="10" max="3600"/>

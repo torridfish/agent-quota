@@ -994,6 +994,56 @@ test('the popup hides account cards and migrates the bare go entry to the first 
     // Account ids are fixed over every account before the hidden ones go.
     const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go'])");
     assert.ok(ids >= 0 && ids < hidden);
-    assert.match(extensionSource,
-        /withAccountLayoutIds\(\s*statuses, assignLayoutIds\(statuses\), this\._accountLayoutIds\)/);
+    // Pool-split statuses are expanded before ids are assigned, so a pool
+    // card gets its own id.
+    const expand = render.indexOf('expandPoolStatuses(');
+    const layoutIds = render.indexOf('withAccountLayoutIds(\n            poolStatuses, assignLayoutIds(poolStatuses), this._accountLayoutIds)');
+    assert.ok(expand >= 0 && layoutIds > expand);
+});
+
+// --- Issue #53: pool-split cards ---
+
+const REPO_DIR = new URL('..', import.meta.url).pathname;
+const SCHEMA_PATH = `${REPO_DIR}gnome-shell-extension/schemas/org.gnome.shell.extensions.agent-quota.gschema.xml`;
+
+test('a pool-split card derives its label from the pool name; the custom label still wins', () => {
+    const plan = {plan: 'Pro', name: 'Gemini', key: 'gemini'};
+    const options = {showCardTitle: true, showOrgName: true, showUserInfo: true};
+    assert.equal(providerHeaderLabels({...plan, pool: 'C/C'}, options).title, 'C/C');
+    assert.equal(providerHeaderLabels({...plan, pool: 'C/C', user: 'a@b.c'}, options).user, 'a@b.c');
+    // A user label from #58 overrides the pool name.
+    assert.equal(providerHeaderLabels({...plan, pool: 'C/C'}, {...options, customTitle: 'Mine'}).title, 'Mine');
+    // A merged card (no pool) keeps the plan label.
+    assert.equal(providerHeaderLabels({...plan}, options).title, 'Pro');
+});
+
+test('pool identities are remembered per provider in one extension-owned key', () => {
+    const schema = readFileSync(SCHEMA_PATH, 'utf8');
+    assert.match(schema, /<key name="pool-options" type="as">/);
+    const server = readFileSync(`${REPO_DIR}gnome-shell-extension/settings_server.py`, 'utf8');
+    assert.match(server, /"pool-options",\n/);
+    // The key belongs to the extension: never pushed from or mirrored into
+    // config.toml, like the other detected-state keys.
+    const owned = server.slice(server.indexOf('EXTENSION_OWNED_KEYS = frozenset({'),
+        server.indexOf('})', server.indexOf('EXTENSION_OWNED_KEYS = frozenset({')) + 2);
+    assert.match(owned, /"pool-options"/);
+    // The popup writes it and ignores its own write echo.
+    assert.match(extensionSource, /mergePoolOptions\(\s*this\._settings\.get_strv\('pool-options'\), statuses\)/);
+    assert.match(extensionSource, /key === 'pool-options'/);
+    // The split state is read from the saved layout against the remembered pools.
+    assert.match(extensionSource, /poolSplitKeys\(\s*this\._settings\.get_string\('popup-layout'\),/);
+});
+
+test('the layout editor offers split and merge for providers with pools', () => {
+    const editor = readFileSync(`${REPO_DIR}gnome-shell-extension/web-settings/layout-editor.js`, 'utf8');
+    assert.match(editor, /text: 'Quota pools'/);
+    assert.match(editor, /Split \$\{providerTitle\(provider\.id\)\} into pools/);
+    assert.match(editor, /Merge \$\{providerTitle\(provider\.id\)\} pools/);
+    assert.match(editor, /splitProviderIntoPools\(layout, providerId, data\)/);
+    assert.match(editor, /mergeProviderPools\(layout, providerId, data\)/);
+});
+
+test('the appearance preview labels a pool card with the pool name', () => {
+    const appearance = readFileSync(`${REPO_DIR}gnome-shell-extension/web-settings/appearance.js`, 'utf8');
+    assert.match(appearance, /info\.pool \?\? SAMPLE_PLANS\[providerId\] \?\? providerName/);
 });
