@@ -95,7 +95,7 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # shared /reset-display.js preview asset, the goAccounts state plus
 # /api/go-accounts endpoint, and the goAccounts workspaceId plus the
 # hidden-accounts setting, and the geminiLabels state plus /api/gemini-labels.
-SERVER_VERSION = 9
+SERVER_VERSION = 10
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.

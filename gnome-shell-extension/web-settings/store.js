@@ -933,11 +933,10 @@ async function persistAccountIdChanges(changes) {
                 }
                 errors.push(error);
                 needsReload = true;
-                emit('rollback', {});
             };
             const markApplied = keys => {
                 for (const key of keys)
-                    committed[key] = state.settings[key];
+                    committed[key] = structuredClone(applied[key]);
             };
             const write = async (keys, operation) => {
                 try {
@@ -981,6 +980,9 @@ async function persistAccountIdChanges(changes) {
                     showToast(error.message, true);
                     emit('save-error', {error});
                 }
+                // One event after state.layout is rebuilt, so a synchronous
+                // render sees the rolled-back settings (as saveChange does).
+                emit('rollback', {});
             } else {
                 succeeded = !unmirrored;
             }

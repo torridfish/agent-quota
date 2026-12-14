@@ -2617,6 +2617,97 @@ test('loadState keeps layout and pins when both migration writes only miss confi
         log.finished.map(entry => entry.path), ['/api/layout', '/api/settings']);
 });
 
+test('a failed migration rolls back once after state.layout is rebuilt', async () => {
+    const work = '6ab9f1eb8f7d';
+    const home = '015f7e6bc5ae';
+    const legacyIds = ['go:Work', 'go:Home_lab'];
+    const serverState = goData({
+        'hidden-accounts': ['go:Home lab'],
+        'topbar-metrics': ['go:Work:5h', 'go:Home lab:7d'],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: 'go:Home_lab', gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+            ],
+        }),
+    }, [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ]);
+    const log = installServer({serverState, fail: () => true});
+    const events = [];
+    const goProviders = () => JSON.parse(state.settings['popup-layout'])
+        .providers.filter(provider => provider.id.startsWith('go:'))
+        .map(provider => provider.id);
+    const offRollback = store.subscribe('rollback', () => events.push(['rollback', {
+        layout: state.layout ? state.layout.providers.map(provider => provider.id) : null,
+        providers: goProviders(),
+    }]));
+    const offError = store.subscribe('save-error', detail => events.push(['save-error', detail.error.message]));
+    await store.loadState();
+    offRollback();
+    offError();
+
+    assert.deepEqual(events.filter(([type]) => type === 'rollback').length, 1,
+        'emit rollback once no matter how many writes failed');
+    const rollbackEvent = events.find(([type]) => type === 'rollback');
+    assert.deepEqual(rollbackEvent[1].providers, legacyIds,
+        'settings are rolled back before the render event fires');
+    assert.ok(rollbackEvent[1].layout.includes('claude')
+        && rollbackEvent[1].layout.some(id => id.startsWith('go:')),
+        'state.layout is rebuilt from the rolled-back settings');
+    assert.equal(events.filter(([type]) => type === 'save-error').length, 2);
+});
+
+test('a migration write records its own sent value as committed', async () => {
+    const work = '6ab9f1eb8f7d';
+    const home = '015f7e6bc5ae';
+    const serverState = goData({
+        'topbar-metrics': ['go:Work:5h'],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [{id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2}],
+        }),
+    }, [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ]);
+    // A newer optimistic edit of the same key lands while the migration's
+    // layout write is still in flight. markApplied must record the value this
+    // request sent, so a later failure of the newer edit rolls back to the
+    // confirmed migration value instead of the unconfirmed optimistic edit.
+    let failPins = false;
+    let failStateReads = 0;
+    globalThis.fetch = async (path, {method = 'GET', body = null} = {}) => {
+        if (path === '/api/state') {
+            failStateReads += 1;
+            // Keep the re-read from overwriting state after the failed edit,
+            // so the value the rollback restored stays observable.
+            if (failStateReads > 1)
+                return {ok: false, status: 500, json: async () => ({error: 'down'})};
+            return {ok: true, json: async () => structuredClone(serverState)};
+        }
+        // Hold the layout write open while the optimistic edit lands.
+        await sleep(path === '/api/layout' ? 30 : 0);
+        if (failPins && path === '/api/settings')
+            return {ok: false, status: 400, json: async () => ({error: 'rejected'})};
+        const payload = body ? JSON.parse(body) : null;
+        return {ok: true, json: async () => ({ok: true, key: payload?.key, value: payload?.value ?? null})};
+    };
+    const loading = store.loadState();
+    await sleep(10);
+    state.settings['topbar-metrics'] = ['zen:x'];
+    await loading;
+    assert.deepEqual(state.settings['topbar-metrics'], ['zen:x'],
+        'the optimistic edit stays in state.settings');
+    failPins = true;
+    await store.saveSetting('topbar-metrics', ['zen:x']).catch(() => {});
+    await sleep(50);
+    assert.deepEqual(state.settings['topbar-metrics'], [`go:${work}:5h`],
+        'the failed edit rolls back to the value the migration confirmed');
+});
+
 test('loadState preserves an ambiguous fingerprint-shaped title in a mixed account list', async () => {
     const work = '6ab9f1eb8f7d';
     const fingerprintTitle = 'deadbeefcafe';

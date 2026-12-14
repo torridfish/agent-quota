@@ -981,6 +981,13 @@ test('the popup hides account cards and migrates the bare go entry to the first 
     assert.match(body.slice(0, 1600), /status\.key === 'go' && status\.workspace_id/);
     assert.match(body.slice(0, 1600), /migrateBareAccountLayoutJson\(/);
     assert.match(body.slice(0, 1600), /'go', goAccounts\)/);
+    // Title-based entries rename before the bare `go` entry moves: otherwise
+    // a saved bare `go` entry claims the first account's fingerprint id and
+    // the newer go:<title> entry is dropped as a duplicate.
+    assert.match(body.slice(0, 1600),
+        /titleMigrated = migrateAccountTitleLayoutJson\(/);
+    assert.match(body.slice(0, 1600),
+        /migrateBareAccountLayoutJson\(titleMigrated, 'go', goAccountIds\)/);
     // Top-bar pins follow the same migration in the same pass.
     assert.match(body.slice(0, 2400), /migrateAccountTitleTopbarPins\('go', goAccounts, pins\)/);
     assert.match(body.slice(0, 2400), /set_strv\('topbar-metrics', migratedPins\)/);

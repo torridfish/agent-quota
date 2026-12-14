@@ -839,11 +839,12 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                     workspaceId: String(status.workspace_id),
                 }));
             const goAccountIds = goAccounts.map(account => account.workspaceId);
-            const migrated = migrateAccountTitleLayoutJson(
-                migrateBareAccountLayoutJson(
-                    migrateBareProviderLayoutJson(current, 'codex', remembered),
-                    'go', goAccountIds),
+            // Title-based entries rename before the bare `go` entry moves, so
+            // the newer title entry keeps its account when both exist.
+            const titleMigrated = migrateAccountTitleLayoutJson(
+                migrateBareProviderLayoutJson(current, 'codex', remembered),
                 'go', goAccounts);
+            const migrated = migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds);
             if (migrated !== current)
                 this._settings.set_string('popup-layout', migrated);
             const hidden = this._settings.get_strv('hidden-accounts');
