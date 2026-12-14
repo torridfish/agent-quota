@@ -12,6 +12,7 @@ from common import (
     get_cached_or_fetch,
     http_error_message,
     redact_known_secret,
+    redact_known_secret_json,
     redact_secrets,
 )
 from toml_edit import read_secret_lines
@@ -76,6 +77,10 @@ def _api_get(url: str, token: str) -> dict:
 
 def _fetch_zai_quota_uncached(token: str) -> dict:
     data = _api_get(QUOTA_URL, token)
+    # Remove the configured credential from every response string before the
+    # payload is cached or any field is formatted into a plan or label.
+    scrubbed = redact_known_secret_json(data, token)
+    data = scrubbed if isinstance(scrubbed, dict) else {}
 
     if not data.get("success"):
         msg = data.get("msg", "Unknown error")
@@ -118,7 +123,7 @@ def _fetch_zai_quota_uncached(token: str) -> dict:
 
 
 def get_zai_quota(token: str) -> dict:
-    return get_cached_or_fetch(
+    data = get_cached_or_fetch(
         # v2 preserves all Coding Plan windows instead of collapsing every
         # token-limit window into one item.  Use a new cache key so stale normalized
         # v1 payloads cannot keep the quota table stale after upgrading.
@@ -126,6 +131,10 @@ def get_zai_quota(token: str) -> dict:
         lambda: _fetch_zai_quota_uncached(token),
         ttl=120,
     )
+    # Caches written before the scrub, or by an older version, still hold the
+    # credential: remove it again on every read.
+    scrubbed = redact_known_secret_json(data, token)
+    return scrubbed if isinstance(scrubbed, dict) else {}
 
 
 # ==================== Helpers ====================

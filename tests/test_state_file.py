@@ -591,6 +591,147 @@ class MalformedSuccessResponseTests(unittest.TestCase):
             self.assertNotIn(self.SECRET, target.read_text(encoding="utf-8"))
 
 
+class ZaiMetadataCredentialTests(unittest.TestCase):
+    """Round 4: Z.ai response metadata must not export the credential.
+
+    `data.level` becomes the plan and an unknown `limits[].type` becomes a
+    metric label. Formatting (capitalize, replace separators) can change a
+    recognizable credential before pattern redaction runs, so the exact
+    configured value is removed before formatting and before caching.
+    """
+
+    OPAQUE = "Synthetic123456789"
+    OPAQUE_WITH_PERIOD = "Opaque.Secret.ABC"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.cache_dir = Path(self._tmp.name)
+        self._cache_patch = mock.patch.object(common, "CACHE_DIR", self.cache_dir)
+        self._cache_patch.start()
+        self.addCleanup(self._cache_patch.stop)
+        self.addCleanup(common.take_cache_events)
+
+    def response(self, payload: dict):
+        body = json.dumps(payload).encode()
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return body
+
+        return Response()
+
+    def zai_payload(self, credential: str) -> dict:
+        return {
+            "success": True,
+            "data": {
+                "level": f"Pro {credential}",
+                "limits": [
+                    {"type": credential, "unit": 1, "percentage": 10},
+                    {"type": "TOKENS_LIMIT", "unit": 3, "percentage": 10},
+                ],
+            },
+        }
+
+    def normalized_payload(self, credential: str) -> dict:
+        """The shape the provider caches (already parsed), not the raw body."""
+        token_window = {"type": "TOKENS_LIMIT", "unit": 3, "percentage": 10}
+        return {
+            "limits": [
+                {"type": credential, "unit": 1, "percentage": 10},
+                token_window,
+            ],
+            "token_limit": token_window,
+            "weekly_limit": None,
+            "time_limit": None,
+            "level": f"Pro {credential}",
+        }
+
+    def statuses(self, token: str) -> list[ProviderStatus]:
+        from providers import zai
+
+        provider = _Provider(
+            name="Z.ai", mode="usage",
+            fetch=lambda browsers: zai.get_zai_quota(token),
+            adapt=agent_quota._adapt_zai,
+            plan=agent_quota._plan_zai,
+        )
+        return agent_quota.fetch_one("zai", provider, None)
+
+    def assert_output_clean(self, statuses: list[ProviderStatus], *secrets: str) -> dict:
+        payload = agent_quota._status_json(statuses)
+        text = json.dumps(payload, allow_nan=False)
+        for secret in secrets:
+            # Formatting can change case before redaction runs; a case-changed
+            # secret is still the same credential.
+            self.assertNotIn(secret.lower(), text.lower())
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            agent_quota.write_state_file(target, payload)
+            written = target.read_text(encoding="utf-8")
+        for secret in secrets:
+            self.assertNotIn(secret.lower(), written.lower())
+        return payload
+
+    def test_successful_response_level_and_unknown_type_are_scrubbed(self) -> None:
+        token = self.OPAQUE
+        payload = self.zai_payload(token)
+        with mock.patch("urllib.request.urlopen", return_value=self.response(payload)):
+            statuses = self.statuses(token)
+        result = self.assert_output_clean(statuses, self.OPAQUE)
+        self.assertEqual(result["statuses"][0]["plan"], "Pro [redacted]")
+        labels = [metric["label"] for metric in result["statuses"][0]["metrics"]]
+        self.assertIn("[Redacted]", labels)
+        cached = (self.cache_dir / "zai-v2.json").read_text(encoding="utf-8")
+        self.assertNotIn(self.OPAQUE.lower(), cached.lower())
+
+    def test_period_credential_is_scrubbed_before_formatting(self) -> None:
+        token = self.OPAQUE_WITH_PERIOD
+        payload = self.zai_payload(token)
+        with mock.patch("urllib.request.urlopen", return_value=self.response(payload)):
+            statuses = self.statuses(token)
+        result = self.assert_output_clean(statuses, self.OPAQUE_WITH_PERIOD)
+        self.assertEqual(result["statuses"][0]["plan"], "Pro [redacted]")
+        labels = [metric["label"] for metric in result["statuses"][0]["metrics"]]
+        self.assertIn("[Redacted]", labels)
+        cached = (self.cache_dir / "zai-v2.json").read_text(encoding="utf-8")
+        self.assertNotIn(self.OPAQUE_WITH_PERIOD.lower(), cached.lower())
+
+    def test_cached_response_is_scrubbed_on_read(self) -> None:
+        token = self.OPAQUE
+        # An older writer cached the credential before the scrub existed.
+        cache_file = self.cache_dir / "zai-v2.json"
+        cache_file.write_text(json.dumps(self.normalized_payload(token)))
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            statuses = self.statuses(token)
+            urlopen.assert_not_called()
+        # The old on-disk cache may still hold the value; what matters is that
+        # reading it cannot export it.
+        self.assert_output_clean(statuses, self.OPAQUE)
+
+    def test_partial_credential_is_fully_removed(self) -> None:
+        token = self.OPAQUE
+        payload = {
+            "success": True,
+            "data": {
+                "level": "Team",
+                "limits": [
+                    {"type": f"BONUS_{token}_WINDOW", "unit": 1, "percentage": 5}
+                ],
+            },
+        }
+        with mock.patch("urllib.request.urlopen", return_value=self.response(payload)):
+            statuses = self.statuses(token)
+        result = self.assert_output_clean(statuses, self.OPAQUE)
+        self.assertEqual(result["statuses"][0]["plan"], "Team")
+
+
 class DeepSeekBalancePrecisionTests(unittest.TestCase):
     """Round 3, finding 3: valid balances keep their precision."""
 
