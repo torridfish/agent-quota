@@ -154,6 +154,17 @@ class LayoutValidationTests(unittest.TestCase):
                     server.validate_layout({"columns": 3, "providers": [
                         {"id": "copilot", "gaugeColumns": 1, "order": [], "title": title}]}, {"copilot"})
 
+    def test_custom_card_title_length_counts_code_points(self) -> None:
+        emoji = "\U0001F600"
+        at_limit = emoji * server.MAX_CARD_TITLE_LENGTH
+        raw = server.validate_layout({"columns": 3, "providers": [
+            {"id": "copilot", "gaugeColumns": 1, "order": [], "title": at_limit}]}, {"copilot"})
+        self.assertEqual(json.loads(raw)["providers"][0]["title"], at_limit)
+        with self.assertRaises(ValueError):
+            server.validate_layout({"columns": 3, "providers": [
+                {"id": "copilot", "gaugeColumns": 1, "order": [],
+                 "title": at_limit + emoji}]}, {"copilot"})
+
     def test_layout_rejects_unknown_provider(self) -> None:
         with self.assertRaises(ValueError):
             server.validate_layout({"columns": 3, "providers": [{"id": "nope", "gaugeColumns": 1, "order": []}]}, {"copilot"})

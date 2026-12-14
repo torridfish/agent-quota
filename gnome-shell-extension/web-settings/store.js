@@ -598,7 +598,7 @@ export function adaptSavedLayout(raw, {
  */
 export function planLayoutImport(text, {
     enabledIds = [], cardIds = [], knownProviderIds = [], columns, metrics = new Map(),
-    legacyCardId = null,
+    legacyCardId = null, currentLayout = null,
 } = {}) {
     let parsed;
     try {
@@ -623,7 +623,27 @@ export function planLayoutImport(text, {
     const matched = enabledIds.filter(id => listed.has(id)).length;
     if (!matched)
         return {error: 'none of the cards in the file is shown in the popup.'};
-    const layout = parseLayout(adapted, enabledIds, metrics, {columns, gaugeColumns: columns});
+    const parsedLayout = parseLayout(adapted, enabledIds, metrics, {columns, gaugeColumns: columns});
+    // An import restores what the file contains; it is not a request to reset
+    // the rest.  A card the file omits keeps its current gauge shape, order
+    // and custom label, and a card the file lists without a title keeps its
+    // current label (files from before custom labels have no title field).
+    const previous = new Map((currentLayout?.providers ?? []).map(provider => [provider.id, provider]));
+    const merged = parsedLayout.providers.map(provider => {
+        const saved = previous.get(provider.id);
+        if (!saved)
+            return provider;
+        const next = {...provider};
+        if (!listed.has(provider.id)) {
+            next.gaugeColumns = normalizeLayoutColumns(saved.gaugeColumns, columns);
+            if (Array.isArray(saved.order))
+                next.order = [...saved.order];
+        }
+        if (!('title' in provider) && saved.title)
+            next.title = saved.title;
+        return next;
+    });
+    const layout = packLayout({...parsedLayout, providers: merged}, metrics, {columns});
     return {layout, repacked: enabledIds.length - matched};
 }
 

@@ -181,9 +181,11 @@ test('custom card titles are single-line text with a shared length bound', () =>
     assert.equal(normalizeCardTitle('x'.repeat(MAX_CARD_TITLE_LENGTH + 20)).length,
         MAX_CARD_TITLE_LENGTH);
     // Truncation counts characters, never half of a surrogate pair.
-    const emoji = normalizeCardTitle('\u{1f600}'.repeat(MAX_CARD_TITLE_LENGTH + 1));
-    assert.equal(Array.from(emoji).length, MAX_CARD_TITLE_LENGTH);
-    assert.ok(!/\p{Surrogate}/u.test(emoji));
+    const emoji = '\u{1f600}'.repeat(MAX_CARD_TITLE_LENGTH);
+    assert.equal(normalizeCardTitle(emoji), emoji);
+    const shortened = normalizeCardTitle(emoji + '\u{1f600}');
+    assert.equal(Array.from(shortened).length, MAX_CARD_TITLE_LENGTH);
+    assert.ok(!/\p{Surrogate}/u.test(shortened));
 });
 
 test('the popup header uses a custom title and falls back when it is cleared', async () => {

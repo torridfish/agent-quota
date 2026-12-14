@@ -19,7 +19,7 @@ const {previewSetting, previewedSettings, clearPreview, hasPreview} = store;
 // The editor module runs its module-level bookkeeping on import and only
 // touches the DOM inside its render functions, so its pure helpers load here.
 const {createEditHistory} = await import('../gnome-shell-extension/web-settings/edit-history.js');
-const {snapshot, cardWidthControls, cardDisplayTitle, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
+const {snapshot, cardWidthControls, cardDisplayTitle, layoutExportJson, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -1940,6 +1940,23 @@ test('a threshold edit that moves its sibling is one /api/settings/batch request
     assert.deepEqual(log.finished[0].payload.settings, edits);
 });
 
+test('export applies a label that is still being typed', () => {
+    const layout = {
+        version: 1, columns: 3,
+        providers: [{id: 'claude', gaugeColumns: 1, order: ['5h']}],
+    };
+    const exported = layoutExportJson(layout, [
+        {id: 'claude', title: 'Typed before blur'},
+        {id: 'codex', title: 'not in this layout'},
+    ]);
+    assert.equal(JSON.parse(exported).providers.find(provider => provider.id === 'claude').title,
+        'Typed before blur');
+    assert.ok(!('title' in layout.providers[0]), 'the editor layout is not mutated');
+    // An emptied field exports the derived label, exactly like a commit.
+    const cleared = JSON.parse(layoutExportJson(layout, [{id: 'claude', title: '   '}]));
+    assert.ok(!('title' in cleared.providers[0]));
+});
+
 test('planLayoutImport applies positions only and never selects providers', () => {
     const metrics = new Map();
     const base = {
@@ -1969,6 +1986,35 @@ test('planLayoutImport applies positions only and never selects providers', () =
         {id: 'zai', col: 0, row: 0}, {id: 'claude', col: 2, row: 0},
     ]}), base);
     assert.ok(!withDisabled.layout.providers.some(p => p.id === 'zai'));
+});
+
+test('a partial import keeps current labels and gauge state for cards it omits', () => {
+    const metrics = new Map([['claude', ['5h', '7d']], ['codex', ['5h', '7d']]]);
+    const currentLayout = {version: 1, columns: 3, providers: [
+        {id: 'claude', gaugeColumns: 1, order: ['7d'], title: 'Claude work'},
+        {id: 'codex', gaugeColumns: 2, order: ['5h', '7d'], title: 'Codex work'},
+    ]};
+    const options = {
+        enabledIds: ['claude', 'codex'], cardIds: ['claude', 'codex'],
+        knownProviderIds: ['claude', 'codex'], columns: 3, metrics, currentLayout,
+    };
+    const file = JSON.stringify({version: 1, columns: 3, providers: [
+        {id: 'codex', col: 0, row: 0, gaugeColumns: 2, order: ['7d', '5h']},
+    ]});
+    const plan = store.planLayoutImport(file, options);
+    const at = id => plan.layout.providers.find(provider => provider.id === id);
+    // Claude is not in the file at all: its label, width and order survive.
+    assert.equal(at('claude').title, 'Claude work');
+    assert.equal(at('claude').gaugeColumns, 1);
+    assert.deepEqual(at('claude').order, ['7d', '5h']);
+    // Codex is in the file without a title: the file order wins, the label stays.
+    assert.equal(at('codex').title, 'Codex work');
+    assert.deepEqual(at('codex').order, ['7d', '5h']);
+    // A title that the file does carry wins over the current one.
+    const titled = store.planLayoutImport(JSON.stringify({providers: [
+        {id: 'codex', col: 0, row: 0, gaugeColumns: 2, order: ['5h', '7d'], title: 'Imported'},
+    ]}), options);
+    assert.equal(titled.layout.providers.find(provider => provider.id === 'codex').title, 'Imported');
 });
 
 test('planLayoutImport rejects files that are not layouts, without a layout', () => {

@@ -88,6 +88,20 @@ export function cardDisplayTitle(gridProvider, card) {
     return gridProvider.title || card.title;
 }
 
+/**
+ * `layout` with the labels currently typed in the editor applied.  Export reads
+ * this, so a label typed but not yet blurred is still in the downloaded file;
+ * an empty field removes the override, like the committed value would.
+ */
+export function withPendingCardTitles(layout, drafts = []) {
+    return drafts.reduce((next, {id, title}) => setProviderTitle(next, id, title), layout);
+}
+
+/** The JSON written by the Export button, including labels still being typed. */
+export function layoutExportJson(layout, drafts = []) {
+    return JSON.stringify(withPendingCardTitles(layout, drafts), null, 2);
+}
+
 function rowOffsets(rowHeights, gap) {
     const offsets = [];
     let cursor = 0;
@@ -354,13 +368,13 @@ export function renderLayout(container) {
     const allIds = data.providers.map(provider => provider.id);
     const metrics = metricMap();
     const maxColumns = normalizeLayoutColumns(settings['layout-columns']);
-    const layout = fitLayoutToColumns(state.layout, metrics, maxColumns);
+    let layout = fitLayoutToColumns(state.layout, metrics, maxColumns);
     const info = id => cardInfo(id, data);
 
     const {grid, geometry: options, samples} = previewGrid(layout, metrics, settings);
     const colours = gaugeColours();
 
-    const commit = (nextLayout, extraSettings = {}) => {
+    const commit = (nextLayout, extraSettings = {}, {render = true} = {}) => {
         const before = snapshot();
 
         const nextSettings = {...state.settings, ...extraSettings};
@@ -378,8 +392,12 @@ export function renderLayout(container) {
             mergedSettings.providers = order.filter(id => activeSet.has(id));
         }
         saveChange({settings: mergedSettings, layout: packed});
+        // saveChange applies the layout synchronously, so later handlers in
+        // this render (and a deferred title render) see the new state.
+        layout = state.layout ?? packed;
         history.record(before, snapshot());
-        renderLayout(container);
+        if (render)
+            renderLayout(container);
     };
 
     const restoreSnapshot = saved => {
@@ -1000,7 +1018,7 @@ export function renderLayout(container) {
             const provider = {...infoCard, title: cardDisplayTitle(gridProvider, infoCard)};
             const controls = cardWidthControls(gridProvider, layout.columns);
             const fixedTitle = 'Width is fixed until gauge data is available';
-            return h('div', {class: 'card-row'},
+            return h('div', {class: 'card-row', dataset: {provider: gridProvider.id}},
                 icon(provider.providerId),
                 h('span', {class: 'card-row-name', text: provider.title}),
                 button('', {
@@ -1035,9 +1053,25 @@ export function renderLayout(container) {
         const next = setProviderTitle(layout, providerId, value);
         const before = layout.providers.find(item => item.id === providerId)?.title ?? '';
         const after = next.providers.find(item => item.id === providerId)?.title ?? '';
-        if (before !== after)
-            commit(next);
+        if (before !== after) {
+            // Re-rendering here would remove the card controls during the
+            // blur that an Export or Import click causes, so the click would
+            // never arrive.  Update the previews this edit affects instead;
+            // the next ordinary edit renders the whole panel.
+            commit(next, {}, {render: false});
+            refreshCardTitlePreviews();
+        }
         return after;
+    };
+
+    // A title typed but not yet committed (the Export button is clicked while
+    // the field still has focus) still belongs in the exported file.
+    const flushCardTitles = () => {
+        for (const row of titleRows) {
+            const input = row.querySelector('.card-title-input');
+            if (input)
+                input.value = setCardTitle(row.dataset.provider, input.value);
+        }
     };
 
     // Custom labels are edited here rather than on the scaled canvas: a text
@@ -1051,9 +1085,8 @@ export function renderLayout(container) {
             type: 'text',
             value: custom,
             placeholder: derived,
-            maxlength: String(MAX_CARD_TITLE_LENGTH),
             'aria-label': `Custom label for ${derived}`,
-            title: `Leave empty to show ${derived}`,
+            title: `Leave empty to show ${derived}. Up to ${MAX_CARD_TITLE_LENGTH} characters.`,
         });
         input.addEventListener('change', () => {
             // Show the normalised text even when it differs only in spacing.
@@ -1068,19 +1101,46 @@ export function renderLayout(container) {
                 input.blur();
             }
         });
-        return h('label', {class: 'card-title-row'},
+        return h('label', {class: 'card-title-row', dataset: {provider: gridProvider.id}},
             icon(infoCard.providerId),
             h('span', {class: 'card-title-derived', text: derived, title: derived}),
             input);
     });
     const customTitleCount = grid.providers.filter(provider => provider.title).length;
+    const customTitlePill = statusPill(
+        customTitleCount ? `${customTitleCount} custom` : 'Derived labels', 'muted');
+
+    // A committed title changes only the header text and the controls that
+    // report edit state, so a full re-render is unnecessary until the next
+    // edit.
+    function refreshCardTitlePreviews() {
+        const titles = new Map(layout.providers.map(provider => [provider.id, provider.title]));
+        for (const card of canvas.querySelectorAll('.layout-card')) {
+            const node = card.querySelector('.layout-provider-title');
+            if (!node || !card.dataset.provider)
+                continue;
+            const title = titles.get(card.dataset.provider) || info(card.dataset.provider).title;
+            node.textContent = title;
+            node.title = title;
+        }
+        for (const row of tray.querySelectorAll('.card-row')) {
+            const node = row.querySelector('.card-row-name');
+            if (!node || !row.dataset.provider)
+                continue;
+            node.textContent = titles.get(row.dataset.provider) || info(row.dataset.provider).title;
+        }
+        const count = layout.providers.filter(provider => provider.title).length;
+        customTitlePill.textContent = count ? `${count} custom` : 'Derived labels';
+        undoButton.disabled = !history.canUndo;
+        redoButton.disabled = !history.canRedo;
+    }
 
     tray.append(
         removeBanner,
         h('div', {class: 'tray-section'},
             h('div', {class: 'tray-head'},
                 h('span', {class: 'tray-title', text: 'Card labels'}),
-                statusPill(customTitleCount ? `${customTitleCount} custom` : 'Derived labels', 'muted')),
+                customTitlePill),
             h('p', {class: 'tray-sub',
                 text: titleRows.length
                     ? 'Leave a field empty to use the card\'s own label.'
@@ -1121,6 +1181,14 @@ export function renderLayout(container) {
 
     // --- Toolbar ---
 
+    const undoButton = button('', {
+        className: 'button ghost icon-only', iconName: 'undo', title: 'Undo',
+        onClick: undo, disabled: !history.canUndo,
+    });
+    const redoButton = button('', {
+        className: 'button ghost icon-only', iconName: 'redo', title: 'Redo',
+        onClick: redoAction, disabled: !history.canRedo,
+    });
     const toolbar = h('div', {class: 'layout-toolbar'},
         h('div', {class: 'toolbar-group'},
             button('', {className: 'button ghost icon-only', iconName: 'minus',
@@ -1141,8 +1209,8 @@ export function renderLayout(container) {
         h('div', {class: 'spacer'}),
         h('div', {class: 'layout-actions'},
             h('div', {class: 'button-group'},
-                button('', {className: 'button ghost icon-only', iconName: 'undo', title: 'Undo', onClick: undo, disabled: !history.canUndo}),
-                button('', {className: 'button ghost icon-only', iconName: 'redo', title: 'Redo', onClick: redoAction, disabled: !history.canRedo})),
+                undoButton,
+                redoButton),
             h('div', {class: 'layout-secondary'},
                 button('Reset', {className: 'button ghost danger-hover', iconName: 'reset', onClick: resetLayout, title: 'Pack all cards back into default rows'}),
                 button('Export', {className: 'button ghost', iconName: 'download', onClick: exportLayout, title: 'Download layout as JSON'}),
@@ -1224,7 +1292,16 @@ export function renderLayout(container) {
     }
 
     function exportLayout() {
-        const blob = new Blob([JSON.stringify(layout, null, 2)], {type: 'application/json'});
+        // A label typed without leaving the field is still part of the layout
+        // the user sees; commit it and apply any remaining draft before
+        // writing the file.
+        flushCardTitles();
+        const drafts = titleRows.map(row => ({
+            id: row.dataset.provider,
+            title: row.querySelector('.card-title-input')?.value ?? '',
+        }));
+        const exported = state.layout ?? layout;
+        const blob = new Blob([layoutExportJson(exported, drafts)], {type: 'application/json'});
         const url = URL.createObjectURL(blob);
         const anchor = h('a', {href: url, download: 'agent-quota-layout.json'});
         document.body.append(anchor);
@@ -1236,6 +1313,9 @@ export function renderLayout(container) {
     }
 
     function importLayout() {
+        // The same flush as export: a partial import merges with the labels
+        // and gauge settings currently shown in the editor.
+        flushCardTitles();
         const input = h('input', {type: 'file', accept: 'application/json,.json'});
         input.addEventListener('change', async () => {
             const file = input.files?.[0];
@@ -1252,6 +1332,7 @@ export function renderLayout(container) {
                     columns: maxColumns,
                     metrics,
                     legacyCardId: legacyCardIds(),
+                    currentLayout: state.layout ?? layout,
                 });
                 if (plan.error) {
                     showToast(`Could not import layout: ${plan.error}`, true);
