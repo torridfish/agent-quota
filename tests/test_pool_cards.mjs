@@ -24,6 +24,7 @@ const {
     parseLayout,
     parseLayoutAtColumns,
     poolCardIds,
+    refreshPoolOptionSuffixes,
     poolCardKey,
     poolSplitKeys,
     poolCardHints,
@@ -369,6 +370,7 @@ const {
     poolCards,
     poolSplitProviders,
     providerPoolNames,
+    restorableHiddenPools,
     saveChange,
     showPoolCards,
     shownPoolCards,
@@ -1366,4 +1368,57 @@ test('composed ids stay stable when a truncation collision disappears (P3)', () 
     });
     data.goAccounts = [{title: 'A', workspaceId: account}];
     assert.deepEqual(poolCards('go', data).map(card => card.id), [survivorId]);
+});
+
+// ---- Round 9 re-review: stable unknown pools, absent providers, chips ----
+
+test('the popup keeps composed ids when the provider is absent (round 9)', () => {
+    const entries = [{key: 'go', pool: 'C_C', workspace: 'acct1', suffix: 'acct1@C_C#2'}];
+    // The provider is absent from a refresh: no account identity is available,
+    // so the stored suffix must stay instead of being recomputed from an
+    // empty map.
+    assert.deepEqual(refreshPoolOptionSuffixes('go', entries, {}), entries);
+    // The provider is present again: the suffix re-resolves to the same
+    // composed id.
+    assert.deepEqual(
+        refreshPoolOptionSuffixes('go', entries, {acct1: 'acct1'}),
+        entries,
+    );
+});
+
+test('the tray does not offer hidden pools of hidden accounts (round 9)', () => {
+    const workspaceA = 'aaa111';
+    const workspaceB = 'bbb222';
+    const options = [
+        {key: 'go', pool: 'B', workspace: workspaceA},
+        {key: 'go', pool: 'B', workspace: workspaceB},
+    ];
+    const data = goData({
+        'pool-options': options.map(option => JSON.stringify(option)),
+        'hidden-pools': [
+            hiddenPoolEntry('go', 'B', workspaceA),
+            hiddenPoolEntry('go', 'B', workspaceB),
+        ],
+        'hidden-accounts': ['go:aaa111'],
+        'popup-layout': JSON.stringify({columns: 3, providers: [
+            {id: 'claude', order: ['5h']},
+            {id: `go:${accountSuffixByName('go', [workspaceB])[workspaceB]}@B`, order: []},
+        ]}),
+    });
+    data.goAccounts = [
+        {title: 'A', workspaceId: workspaceA},
+        {title: 'B', workspaceId: workspaceB},
+    ];
+    // Account A is hidden: the popup cannot show its card, so its restore
+    // chip is not offered; account B's chip is.
+    assert.deepEqual(restorableHiddenPools(data).map(entry => entry.workspace), [workspaceB]);
+    // Unscoped entries stay offered.
+    const unscoped = {...data, settings: {
+        ...data.settings,
+        'hidden-pools': [hiddenPoolEntry('go', 'B')],
+    }};
+    assert.deepEqual(
+        restorableHiddenPools(unscoped).map(entry => entry.workspace ?? ''),
+        [''],
+    );
 });

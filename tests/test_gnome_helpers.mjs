@@ -1014,8 +1014,10 @@ test('the popup hides account cards and migrates the bare go entry to the first 
     assert.match(extensionSource, /isPoolHidden\(option\.key, option\.pool, hiddenPools, option\.workspace \?\? ''\)/);
     // The popup persists the resolved suffix per pool so ids stay stable
     // when another pool appears or disappears.
-    assert.match(extensionSource, /const ids = poolCardIds\(\n\s*key, pools,/);
-    assert.match(extensionSource, /poolCardHints\(entries, workspaceSuffix\)/);
+    // The popup refreshes suffixes through the shared helper and keeps the
+    // remembered ones when the provider has no account identity this refresh.
+    assert.match(extensionSource, /refreshPoolOptionSuffixes\(\n\s*key, entries,/);
+    assert.match(extensionSource, /this\._poolAccountsByKey\?\.\[key\] \?\? \{\}/);
 });
 
 // --- Issue #53: pool-split cards ---

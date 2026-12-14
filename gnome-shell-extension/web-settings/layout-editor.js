@@ -33,8 +33,9 @@ import {
     accountOptions,
     metricMap,
     poolCardAccountShown,
-    poolCards,
     planLayoutImport,
+    poolCards,
+    restorableHiddenPools,
     poolSplitProviders,
     providerPoolNames,
     providerTitle,
@@ -1156,7 +1157,11 @@ export function renderLayout(container) {
     });
     // Pools the user removed from the grid (`hidden-pools`) come back through
     // one chip each; the other pool cards are untouched.
-    const hiddenPoolChips = hiddenPools(data).map(({key, pool, workspace}) => {
+    // Restore chips follow the popup's account rules: an entry scoped to a
+    // hidden account is not offered, because restoring it would delete the
+    // hidden-pools entry while the card stays invisible (the account would
+    // have to be re-shown first, on the Providers page).
+    const hiddenPoolChips = restorableHiddenPools(data).map(({key, pool, workspace}) => {
         const account = workspace
             ? accountOptions(key, data).find(option => option.id === workspace)?.label ?? workspace
             : '';

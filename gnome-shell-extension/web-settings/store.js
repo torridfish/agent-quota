@@ -434,6 +434,19 @@ export function poolCardAccountShown(card, data = state.data) {
 }
 
 /**
+ * Hidden pool entries the tray may offer to restore.  The popup can show a
+ * card again only through the account's own visibility: an account-scoped
+ * entry of a HIDDEN account is left out (the account is restored on the
+ * Providers page, which then makes its chips appear again).  Provider-wide
+ * entries are always offered.
+ */
+export function restorableHiddenPools(data = state.data) {
+    return hiddenPools(data).filter(entry =>
+        poolCardAccountShown(
+            {providerId: entry.key, workspaceId: entry.workspace ?? ''}, data));
+}
+
+/**
  * Pool cards of `providerId` that the popup shows: identities from every
  * remembered pool and configured account, filtered by the same visibility
  * rules the popup applies afterwards (hidden pools and hidden accounts).  An

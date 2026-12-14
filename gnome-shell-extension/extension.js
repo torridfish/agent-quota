@@ -38,11 +38,10 @@ import {
     migrateBareProviderLayoutJson,
     LAYOUT_ID_SUFFIX_MAX,
     parseLayoutAtColumns,
-    poolCardHints,
-    poolCardIds,
     poolCardKey,
     poolNamesAcross,
     poolSplitKeys,
+    refreshPoolOptionSuffixes,
     withAccountLayoutIds,
     withPoolLayoutIds,
 } from './layout-model.js';
@@ -822,25 +821,19 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             }
             entries.push(option);
         }
+        // refreshPoolOptionSuffixes keeps a remembered suffix when the
+        // provider's accounts have no identity this refresh, so an absent
+        // provider cannot wash its composed ids back to plain ones.
         const stored = [];
         for (const [key, entries] of byKey) {
-            const pools = poolNamesAcross(entries);
-            const workspaceSuffix = this._poolAccountsByKey?.[key] ?? {};
-            const accountSuffixes = [...new Set(Object.values(workspaceSuffix))];
-            const ids = poolCardIds(
-                key, pools,
-                accountSuffixes.length ? accountSuffixes : null,
-                poolCardHints(entries, workspaceSuffix),
-            );
-            for (const entry of entries) {
-                const account = entry.workspace ? workspaceSuffix[entry.workspace] ?? '' : '';
-                const id = ids.get(poolCardKey(account, entry.pool)) ?? '';
-                const suffix = id.startsWith(`${key}:`) ? id.slice(key.length + 1) : '';
+            for (const entry of refreshPoolOptionSuffixes(
+                key, entries, this._poolAccountsByKey?.[key] ?? {},
+            )) {
                 stored.push(JSON.stringify({
                     key,
                     pool: entry.pool,
                     ...(entry.workspace ? {workspace: entry.workspace} : {}),
-                    ...(suffix ? {suffix} : {}),
+                    ...(entry.suffix ? {suffix: entry.suffix} : {}),
                 }));
             }
         }

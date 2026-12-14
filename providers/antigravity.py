@@ -418,15 +418,19 @@ def _short_group_name(display_name: str) -> str:
 
 
 def _group_pool_prefixes(groups: list[dict]) -> list[str]:
-    """Canonical pool name per source group, unique among unknown groups.
+    """Stable pool name per source group, unique among unknown groups.
 
-    A known alias always names its pool, and an unknown group's first word
-    keeps joining that pool (the long-standing rule).  Two UNKNOWN groups that
-    share a first word, however, would merge into one pool: ``Premium Models``
-    and ``Premium Extended`` both shorten to ``Premium`` while the renderers
-    key pool cards by the pool name.  Such a group is named by its full title
-    instead; if two full titles still collide, a deterministic ``#n`` suffix
-    keeps the pools apart.
+    A known alias always names its pool.  An UNKNOWN group uses its first word
+    when that word is itself a canonical pool name (``Gemini Research`` joins
+    the ``Gemini`` pool, the long-standing rule), and its full normalized
+    title otherwise.  The name is a function of the group's own title: it
+    never depends on which other groups the CLI reports this refresh, so a
+    group cannot inherit another group's card when the list changes.
+
+    Two groups with the SAME title are indistinguishable by name; they get a
+    deterministic ``#n`` suffix, skipping names that other groups literally
+    carry (``Premium``, ``Premium``, ``Premium#1`` must not generate a second
+    ``Premium#1``).
     """
     names: list[str] = []
     for group in groups:
@@ -436,10 +440,6 @@ def _group_pool_prefixes(groups: list[dict]) -> list[str]:
         if _is_argon_quota(name):
             continue
         names.append(name)
-
-    unknown_bases = Counter(
-        _short_group_name(name) for name in names if _known_quota_pool(name) is None
-    )
 
     # Candidate pool name per group, and whether it may be given a counter.
     # A known alias always keeps its canonical name, even when two groups map
@@ -451,10 +451,10 @@ def _group_pool_prefixes(groups: list[dict]) -> list[str]:
             candidates.append((alias, False))
             continue
         base = _short_group_name(name)
-        if unknown_bases[base] > 1:
-            candidates.append((" ".join(name.split()) or "Quota", True))
-        else:
-            candidates.append((base, True))
+        if _known_quota_pool(base) is not None:
+            candidates.append((base, False))
+            continue
+        candidates.append((" ".join(name.split()) or "Quota", True))
 
     # A literal name that appears once is reserved: generating `Premium#1` for
     # two identical titles must not duplicate a third group literally named

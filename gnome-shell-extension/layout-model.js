@@ -292,6 +292,41 @@ export function poolCardKey(accountSuffix, pool) {
 }
 
 /**
+ * `entries` with a fresh `suffix` per card, the shape `_rememberPoolOptions`
+ * persists.  `workspaceSuffix` maps an entry's raw workspace id to the
+ * account suffix it resolved to THIS refresh.
+ *
+ * An account-scoped entry whose account has no identity this refresh (the
+ * provider is absent from it, or the account stopped answering) keeps its
+ * remembered suffix: recomputing from an empty map would wash a
+ * collision-resolved composed id (`acct@C_C#2`) back to a plain one and
+ * inherit another card.  A card with no id at all drops its suffix.
+ */
+export function refreshPoolOptionSuffixes(key, entries, workspaceSuffix = {}) {
+    const pools = poolNamesAcross(entries);
+    const accountSuffixes = [...new Set(Object.values(workspaceSuffix))];
+    const ids = poolCardIds(
+        key, pools,
+        accountSuffixes.length ? accountSuffixes : null,
+        poolCardHints(entries, workspaceSuffix),
+    );
+    return entries.map(entry => {
+        const account = entry.workspace ? workspaceSuffix[entry.workspace] ?? '' : '';
+        if (entry.workspace && !account)
+            return {...entry};
+        const id = ids.get(poolCardKey(account, entry.pool)) ?? '';
+        if (!id.startsWith(`${key}:`))
+            return {...entry};
+        const suffix = id.slice(key.length + 1);
+        if (suffix)
+            return {...entry, suffix};
+        const {suffix: _suffix, ...rest} = entry;
+        return rest;
+    });
+}
+
+/**
+ * Layout ids of every quota pool card of provider `key`, keyed by/**
  * Layout ids of every quota pool card of provider `key`, keyed by
  * poolCardKey(accountSuffix, pool).
  *

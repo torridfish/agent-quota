@@ -81,9 +81,9 @@ class PoolIdentityTests(unittest.TestCase):
         self.assertEqual(pools["Gemini 5h"], "Gemini")
         self.assertEqual(pools["Gemini 7d"], "Gemini")
         self.assertEqual(pools["C/C 5h"], "C/C")
-        # An unknown source group keeps the first word of its title, the same
-        # prefix its label is built from.
-        self.assertEqual(pools["Aurora 5h"], "Aurora")
+        # Unknown groups name themselves by their full title, so the pool is
+        # stable whatever the CLI reports next to it.
+        self.assertEqual(pools["Aurora models 5h"], "Aurora models")
 
     def test_adapted_metrics_carry_the_pool(self) -> None:
         groups = [
@@ -121,6 +121,36 @@ class PoolIdentityTests(unittest.TestCase):
             ["Gemini", "Gemini"],
         )
 
+
+
+class UnknownGroupStabilityTests(unittest.TestCase):
+    """A group's pool name must not depend on the current refresh (round 9)."""
+
+    def test_unknown_group_names_are_stable_across_refreshes(self) -> None:
+        def pools(names):
+            payload = {"groups": [
+                {"name": name,
+                 "buckets": [{"window": "5h", "remaining_fraction": 0.5}]}
+                for name in names
+            ]}
+            rows = gemini_usage_windows({"groups": _parse_usage(payload)})
+            return {window["pool"] for _, window in rows}
+
+        # One group alone, then with another sharing its first word, then the
+        # other alone: each keeps its own identity the whole way.
+        self.assertEqual(pools(["Premium Models"]), {"Premium Models"})
+        self.assertEqual(pools(["Premium Models", "Premium Extended"]),
+                         {"Premium Models", "Premium Extended"})
+        self.assertEqual(pools(["Premium Extended"]), {"Premium Extended"})
+
+    def test_identical_titles_get_distinct_stable_pools(self) -> None:
+        payload = {"groups": [
+            {"name": "Premium", "buckets": [{"window": "5h", "remaining_fraction": 0.9}]},
+            {"name": "Premium", "buckets": [{"window": "5h", "remaining_fraction": 0.8}]},
+        ]}
+        rows = gemini_usage_windows({"groups": _parse_usage(payload)})
+        self.assertEqual(sorted(window["pool"] for _, window in rows),
+                         ["Premium#1", "Premium#2"])
 
 
 class GroupNameCollisionTests(unittest.TestCase):
