@@ -1421,19 +1421,29 @@ def _maybe_prompt_for_codex_accounts(console: Console) -> None:
 
     # Re-entering an unchanged account keeps its immutable card id and its
     # ChatGPT account id, and a blank refresh field does not clear a saved
-    # refresh token for the same access token.
-    def carry_saved(entry: dict) -> dict:
-        match = None
+    # refresh token for the same access token.  The two credentials are
+    # matched separately: one account's access token combined with another
+    # account's refresh token belongs to neither and is refused instead of
+    # being silently merged into one of them.
+    def carry_saved(entry: dict, position: int) -> dict:
         refresh = str(entry.get("refresh_token") or "")
-        for item in saved:
-            if refresh and item.get("refresh_token") == refresh:
-                match = item
-                break
-        if match is None:
-            for item in saved:
-                if item.get("key") == entry.get("key"):
-                    match = item
-                    break
+        by_access = next(
+            (item for item in saved if item.get("key") == entry.get("key")), None
+        )
+        by_refresh = next(
+            (item for item in saved if refresh and item.get("refresh_token") == refresh),
+            None,
+        )
+        if (
+            by_access is not None
+            and by_refresh is not None
+            and by_access is not by_refresh
+        ):
+            raise ValueError(
+                f"account {position}: this access token and refresh token "
+                "belong to different saved accounts; fix or clear one of them"
+            )
+        match = by_access if by_access is not None else by_refresh
         if match is None:
             return entry
         merged = dict(entry)
@@ -1446,8 +1456,17 @@ def _maybe_prompt_for_codex_accounts(console: Console) -> None:
         return merged
 
     try:
+        prepared = [
+            carry_saved(entry, number)
+            for number, entry in enumerate(accounts, 1)
+        ]
+    except ValueError as exc:
+        console.print(f"  [red]✗[/] {exc}")
+        return
+
+    try:
         save_codex_accounts(
-            [carry_saved(entry) for entry in accounts],
+            prepared,
             expected=expected,
             expected_credentials=expected_credentials,
         )
