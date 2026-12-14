@@ -89,6 +89,7 @@ Open **Settings** at the bottom of the popup, or run `gnome-extensions prefs age
 
 - One shared gauge grid across every provider card: gauges line up on the same columns and rows across cards.
 - A visual layout editor with drag-to-arrange cards, drag-to-reorder gauges, card gauge-column controls, undo/redo, reset, and JSON import/export.
+- A provider with several quota pools (for example Antigravity) can be split into one card per pool from the layout editor's Quota pools section, so each pool is placed and labelled on its own; the merge action puts the single card back, and removing one pool card hides only that pool until it is shown again. A custom card label still overrides the pool name.
 - Shared controls for grid columns (1–5), gauge spacing, card gap, card padding, and reset display.
 - Gauge styling controls: 240° arc, percentage text mode, percentage offset, font sizes, and gauge radius.
 - Provider headers with icon, plan, and optional user/organisation information.

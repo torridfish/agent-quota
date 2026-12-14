@@ -187,13 +187,51 @@ test('the first Claude account inherits the legacy bare claude layout entry', ()
         JSON.stringify(migrated));
 });
 
+test('the shared stored-layout migration moves the bare claude entry with Go', () => {
+    const stored = {
+        layout: JSON.stringify({
+            columns: 3,
+            providers: [{id: 'claude', order: ['5h']}, {id: 'go', order: ['7d']}],
+        }),
+        poolOptions: [],
+        hiddenPools: [],
+        hiddenAccounts: ['claude:Old title', 'zen:x'],
+        topbarMetrics: [],
+        metricOptions: [],
+        hiddenMetrics: [],
+        codexWorkspaceIds: [],
+        statuses: [
+            {key: 'claude', workspace_id: 'fp-work', plan: 'Work', state: 'ok', metrics: []},
+            {key: 'go', workspace_id: 'g1', plan: 'Personal', state: 'ok', metrics: []},
+            {key: 'go', workspace_id: 'g2', plan: 'Home lab', state: 'ok', metrics: []},
+        ],
+    };
+    const migrated = layoutModel.migrateStoredLayout(stored);
+    const providers = JSON.parse(migrated.layout).providers;
+    assert.deepEqual(
+        providers.map(entry => entry.id),
+        [layoutModel.accountLayoutIds('claude', ['fp-work'])[0],
+            layoutModel.accountLayoutIds('go', ['g1', 'g2'])[0]]);
+    assert.deepEqual(providers.map(entry => entry.order), [['5h'], ['7d']]);
+    // The Claude id was never title-based, so its hidden entry is untouched.
+    assert.deepEqual(migrated.hiddenAccounts, ['claude:Old title', 'zen:x']);
+    // A second pass is a no-op.
+    const again = layoutModel.migrateStoredLayout({...stored, layout: migrated.layout});
+    assert.equal(again.layout, migrated.layout);
+});
+
 test('the popup migrates the bare claude entry and keys Claude cards like Go', () => {
     const render = EXTENSION_SOURCE.slice(
         EXTENSION_SOURCE.indexOf('    _renderPayload(payload) {'));
-    const body = EXTENSION_SOURCE.slice(
+    const method = EXTENSION_SOURCE.slice(
         EXTENSION_SOURCE.indexOf('    _migrateWorkspaceLayoutIds(statuses = []) {'));
-    assert.match(body.slice(0, 2400), /status\.key === 'claude' && status\.workspace_id/);
-    assert.match(body.slice(0, 2400), /'claude', claudeAccountIds\)/);
+    // The shared snapshot-and-persist flow runs every migration, Claude's
+    // included (see migrateStoredLayout in layout-model.js).
+    assert.match(method, /persistMigratedSettings\(\s*this\._settings, stored, migrateStoredLayout\(stored\)\)/);
+    const model = readFileSync(
+        new URL('../gnome-shell-extension/layout-model.js', import.meta.url), 'utf-8');
+    assert.match(model, /status\?\.key === 'claude' && status\.workspace_id/);
+    assert.match(model, /migrateBareAccountLayoutJson\([\s\S]*?'claude', claudeAccountIds\)/);
     const ids = render.indexOf(
         "this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude'])");
     assert.ok(ids >= 0, 'Claude account ids are fixed over every account');

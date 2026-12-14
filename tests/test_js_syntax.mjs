@@ -416,6 +416,101 @@ test('the settings page module graph links and runs', async () => {
     }
 });
 
+// Named imports of one file as `{source, names}` entries.  Handles `a as b`
+// (the imported name is `a`) and skips side-effect, namespace and dynamic
+// imports, which name no binding.
+function namedImports(source) {
+    const tokens = scanTokens(source);
+    const imports = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+        const token = tokens[i];
+        if (token.type !== 'word' || token.value !== 'import')
+            continue;
+        if (tokens[i - 1]?.type === 'punct' && tokens[i - 1].value === '.')
+            continue;
+        let j = i + 1;
+        if (tokens[j]?.type === 'punct' && tokens[j].value === '(')
+            continue;
+        if (tokens[j]?.type !== 'punct' || tokens[j].value !== '{')
+            continue;
+        const names = [];
+        j += 1;
+        let closed = false;
+        while (j < tokens.length) {
+            const current = tokens[j];
+            if (current.type === 'punct' && current.value === '}') {
+                closed = true;
+                j += 1;
+                break;
+            }
+            if (current.type === 'word') {
+                if (tokens[j + 1]?.type === 'word' && tokens[j + 1].value === 'as') {
+                    names.push(current.value);  // `a as b` imports `a`
+                    j += 3;
+                    continue;
+                }
+                names.push(current.value);
+            } else if (!(current.type === 'punct' && current.value === ',')) {
+                break;
+            }
+            j += 1;
+        }
+        if (!closed)
+            continue;
+        if (tokens[j]?.type === 'word' && tokens[j].value === 'from'
+            && tokens[j + 1]?.type === 'string')
+            imports.push({source: tokens[j + 1].value, names});
+    }
+    return imports;
+}
+
+test('every named import of a local module resolves to a real export', async () => {
+    // A name that a module does not export stops the whole importer at module
+    // instantiation.  The popup's extension.js cannot be imported in a test
+    // (gi://), so its local imports are checked statically against the
+    // modules they point at.  This is what would have caught an import of a
+    // module-private constant.
+    const noop = () => {};
+    globalThis.window = {
+        location: {search: '', hash: ''},
+        addEventListener: noop,
+        setInterval: () => 0,
+        setTimeout: () => 0,
+        clearTimeout: noop,
+        matchMedia: () => ({matches: false, addEventListener: noop}),
+    };
+    globalThis.document = {
+        visibilityState: 'hidden',
+        addEventListener: noop,
+        getElementById: () => null,
+        querySelectorAll: () => [],
+        documentElement: null,
+    };
+    try {
+        for (const name of files) {
+            const source = readFileSync(new URL(name, extensionDir), 'utf8');
+            const base = new URL(name, extensionDir);
+            for (const entry of namedImports(source)) {
+                if (!entry.source.startsWith('.'))
+                    continue;  // gi://, resource:// and node builtins
+                const target = new URL(entry.source, base);
+                if (!files.includes(relative(fileURLToPath(extensionDir), fileURLToPath(target))))
+                    continue;
+                const module = await import(target.href);
+                for (const exportName of entry.names) {
+                    assert.ok(
+                        exportName in module,
+                        `${name} imports {${exportName}} from ${entry.source}, which does not export it`,
+                    );
+                }
+            }
+        }
+    } finally {
+        delete globalThis.window;
+        delete globalThis.document;
+    }
+});
+
 test('the import scan reads dynamic imports in template expressions and template specifiers', () => {
     assert.deepEqual(
         importSpecifiers("if (false) `${import('../probe.js')}`;"),

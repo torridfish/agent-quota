@@ -39,8 +39,18 @@ export function providerHeaderLabels(status, {
         return {title: '', user: ''};
     // A custom label replaces the derived plan/name; the user label is a
     // separate column and stays governed by showUserInfo.
+    // A pool-split card derives its label from the quota pool it shows; the
+    // plan keeps driving the top-bar pin scope (see topbarMetricKey) and the
+    // merged card keeps its plan label.
+    // A pool card derives its label from the pool it shows; the pool status
+    // carries `poolLabel`, which adds a stable account ordinal when several
+    // accounts share that pool (so the cards stay distinguishable when user
+    // info is hidden).
+    const poolTitle = typeof status?.poolLabel === 'string' && status.poolLabel
+        ? status.poolLabel
+        : (typeof status?.pool === 'string' ? status.pool : '');
     return {
-        title: customTitle || providerPlan(status, showOrgName),
+        title: customTitle || poolTitle || providerPlan(status, showOrgName),
         user: providerUser(status, showUserInfo),
     };
 }
