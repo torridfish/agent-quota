@@ -2561,6 +2561,62 @@ test('loadState migrates title-based go layout and hidden entries once', async (
     assert.equal(again.finished.length, 0);
 });
 
+test('loadState keeps layout and pins when both migration writes only miss config.toml', async () => {
+    const work = '6ab9f1eb8f7d';
+    const home = '015f7e6bc5ae';
+    const serverState = goData({
+        'hidden-accounts': ['go:Home lab'],
+        'topbar-metrics': ['go:Work:5h', 'go:Home lab:7d'],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: 'go:Home_lab', gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+            ],
+        }),
+    }, [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ]);
+    const mirrorError = {
+        status: 500,
+        body: {
+            error: 'saved in dconf, but config.toml could not be updated',
+            code: 'config_not_persisted',
+            persisted: false,
+            configError: 'config.toml could not be updated',
+        },
+    };
+    const log = installServer({
+        serverState,
+        fail: entry => entry.path === '/api/layout'
+            || (entry.path === '/api/settings' && entry.payload?.key === 'topbar-metrics')
+            ? mirrorError : false,
+    });
+    const configWarnings = [];
+    const errors = [];
+    const rollbacks = [];
+    const offWarning = store.subscribe('config-error', detail => configWarnings.push(detail.message));
+    const offError = store.subscribe('save-error', detail => errors.push(detail.error));
+    const offRollback = store.subscribe('rollback', detail => rollbacks.push(detail));
+    await store.loadState();
+    offWarning();
+    offError();
+    offRollback();
+
+    assert.deepEqual(
+        JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id),
+        [`go:${work}`, `go:${home}`]);
+    assert.deepEqual(state.settings['hidden-accounts'], [`go:${home}`]);
+    assert.deepEqual(state.settings['topbar-metrics'], [`go:${work}:5h`, `go:${home}:7d`]);
+    assert.equal(state.configError, mirrorError.body.configError);
+    assert.equal(configWarnings.length, 1, 'report the mirror warning after both applied writes');
+    assert.deepEqual(errors, [], 'a config mirror error is not an unapplied write');
+    assert.deepEqual(rollbacks, [], 'keep both settings writes that dconf applied');
+    assert.deepEqual(
+        log.finished.map(entry => entry.path), ['/api/layout', '/api/settings']);
+});
+
 test('loadState migrates duplicate-title and sanitizer-collision ids end to end', async () => {
     // The plain settings endpoint rejects popup-layout, as the real one does.
     const fail = entry => entry.path === '/api/settings' && entry.payload?.key === 'popup-layout';

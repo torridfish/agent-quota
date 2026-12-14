@@ -1072,6 +1072,32 @@ test('title-based hidden account entries migrate to the key fingerprints', async
     assert.equal(migrateAccountTitleHiddenEntries('go', [], entries), entries);
 });
 
+test('hidden and pinned settings keep their account when a title is a fingerprint', async () => {
+    const {
+        migrateAccountTitleHiddenEntries,
+        migrateAccountTitleTopbarPins,
+    } = await layoutModule;
+    const fingerprint = '6ab9f1eb8f7d';
+    const accounts = [
+        {title: 'Work', workspaceId: fingerprint},
+        {title: fingerprint, workspaceId: '015f7e6bc5ae'},
+    ];
+    let hidden = ['go:Work'];
+    let pins = ['go:Work:5h'];
+    hidden = migrateAccountTitleHiddenEntries('go', accounts, hidden);
+    pins = migrateAccountTitleTopbarPins('go', accounts, pins);
+    assert.deepEqual(hidden, [`go:${fingerprint}`]);
+    assert.deepEqual(pins, [`go:${fingerprint}:5h`]);
+    // The fingerprint-shaped scope is already a current id for account 1.
+    // A second pass must not reinterpret account 1's id as account 2's title.
+    assert.equal(migrateAccountTitleHiddenEntries('go', accounts, hidden), hidden);
+    assert.equal(migrateAccountTitleTopbarPins('go', accounts, pins), pins);
+    // A legacy title with fingerprint syntax is ambiguous and stays untouched.
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', accounts, [`go:${fingerprint}`]),
+        [`go:${fingerprint}`]);
+});
+
 test('top-bar pins migrate to the fingerprint scope and stale entries are dropped', async () => {
     const {migrateAccountTitleTopbarPins} = await layoutModule;
     const accounts = [
@@ -1098,4 +1124,22 @@ test('top-bar pins migrate to the fingerprint scope and stale entries are droppe
     assert.equal(migrateAccountTitleTopbarPins('go', accounts, migrated), migrated);
     // A provider with no account id leaves the pins alone.
     assert.equal(migrateAccountTitleTopbarPins('go', [], pins), pins);
+});
+
+test('pin migration matches full colon-containing account titles', async () => {
+    const {migrateAccountTitleHiddenEntries, migrateAccountTitleTopbarPins} = await layoutModule;
+    const accounts = [{title: 'Work:Primary', workspaceId: '6ab9f1eb8f7d'}];
+    assert.deepEqual(
+        migrateAccountTitleTopbarPins('go', accounts, [
+            'go:Work:Primary:5h',
+            'go:Work:Removed:5h',
+            'go:30d',
+        ]),
+        ['go:6ab9f1eb8f7d:5h', 'go:30d']);
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', accounts, [
+            'go:Work:Primary',
+            'go:Work:Removed',
+        ]),
+        ['go:6ab9f1eb8f7d']);
 });

@@ -909,45 +909,65 @@ async function persistAccountIdChanges(changes) {
     try {
         await enqueue(async () => {
             let unmirrored = null;
-            try {
-                if (changes.layout !== undefined) {
-                    const layoutSettings = changes.hidden === undefined
-                        ? {} : {'hidden-accounts': changes.hidden};
-                    try {
-                        await api.layout(JSON.parse(changes.layout), layoutSettings);
-                    } catch (error) {
-                        // A config_not_persisted answer means dconf has the
-                        // write; only the config.toml mirror failed. Keep it.
-                        if (!isConfigNotPersisted(error))
-                            throw error;
-                        unmirrored = error;
-                    }
-                    committed['popup-layout'] = changes.layout;
-                    if (changes.hidden !== undefined)
-                        committed['hidden-accounts'] = changes.hidden;
-                } else if (changes.hidden !== undefined) {
-                    await api.setting('hidden-accounts', changes.hidden);
-                    committed['hidden-accounts'] = changes.hidden;
-                }
-                if (changes.pins !== undefined) {
-                    await api.setting('topbar-metrics', changes.pins);
-                    committed['topbar-metrics'] = changes.pins;
-                }
-                if (unmirrored)
-                    noteConfigNotPersisted(unmirrored);
-                else
-                    succeeded = true;
-            } catch (error) {
-                for (const [key, value] of Object.entries(applied)) {
-                    if (!sameValue(state.settings[key], value))
+            const errors = [];
+            const rollback = (keys, error) => {
+                for (const key of keys) {
+                    if (!sameValue(state.settings[key], applied[key]))
                         continue;
                     state.settings[key] = previous[key];
                 }
-                state.layout = buildLayout();
+                errors.push(error);
                 needsReload = true;
-                showToast(error.message, true);
-                emit('save-error', {error});
                 emit('rollback', {});
+            };
+            const markApplied = keys => {
+                for (const key of keys)
+                    committed[key] = state.settings[key];
+            };
+            const write = async (keys, operation) => {
+                try {
+                    await operation();
+                    markApplied(keys);
+                } catch (error) {
+                    // The server returns this error after it applies the
+                    // setting to GSettings. Keep that value and report only
+                    // the failed config.toml mirror.
+                    if (isConfigNotPersisted(error)) {
+                        unmirrored ??= error;
+                        markApplied(keys);
+                    } else {
+                        rollback(keys, error);
+                    }
+                }
+            };
+
+            if (changes.layout !== undefined) {
+                const keys = ['popup-layout'];
+                const layoutSettings = {};
+                if (changes.hidden !== undefined) {
+                    keys.push('hidden-accounts');
+                    layoutSettings['hidden-accounts'] = changes.hidden;
+                }
+                await write(keys, () => api.layout(JSON.parse(changes.layout), layoutSettings));
+            } else if (changes.hidden !== undefined) {
+                await write(['hidden-accounts'], () =>
+                    api.setting('hidden-accounts', changes.hidden));
+            }
+            if (changes.pins !== undefined) {
+                await write(['topbar-metrics'], () =>
+                    api.setting('topbar-metrics', changes.pins));
+            }
+
+            if (unmirrored)
+                noteConfigNotPersisted(unmirrored);
+            if (errors.length) {
+                state.layout = buildLayout();
+                for (const error of errors) {
+                    showToast(error.message, true);
+                    emit('save-error', {error});
+                }
+            } else {
+                succeeded = !unmirrored;
             }
         });
     } catch (_error) {

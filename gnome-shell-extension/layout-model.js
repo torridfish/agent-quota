@@ -101,6 +101,14 @@ function accountIdAccounts(accounts) {
         && String(account.workspaceId) !== '');
 }
 
+// A current Go account id is a 12-character lowercase SHA-256 prefix. The
+// suffix only appears for a duplicate key in a hand-edited credential file.
+// A title with this shape is ambiguous with a current id, so migration must
+// not reinterpret it as a legacy title.
+function isFingerprintWorkspaceId(id) {
+    return /^[0-9a-f]{12}(?:#(?:[2-9]|[1-9]\d+))?$/.test(String(id));
+}
+
 /**
  * Map from each account card's legacy title-based id to its current
  * key-fingerprint id.  `accounts` is `{title, workspaceId}` in saved order.
@@ -118,7 +126,7 @@ export function accountTitleIdMap(key, accounts) {
     const map = new Map();
     oldIds.forEach((oldId, index) => {
         const newId = newIds[index];
-        if (oldId === newId || current.has(oldId))
+        if (oldId === newId || current.has(oldId) || isFingerprintWorkspaceId(oldId))
             return;
         map.set(oldId, newId);
     });
@@ -188,25 +196,34 @@ export function migrateAccountTitleHiddenEntries(key, accounts, entries) {
     const oldIds = legacyAccountWorkspaceIds(list);
     const mapping = new Map();
     const present = new Set(configured.map(String));
+    const currentIds = new Set(list.map(account => String(account.workspaceId)));
     oldIds.forEach((oldId, index) => {
-        const oldEntry = `${key}:${oldId}`;
-        const newEntry = `${key}:${String(list[index].workspaceId)}`;
-        if (oldEntry === newEntry)
+        const newId = String(list[index].workspaceId);
+        // Current ids take precedence over a title that happens to have the
+        // same value. Also leave fingerprint-shaped legacy titles ambiguous:
+        // their saved string cannot identify which account owned the setting.
+        if (currentIds.has(oldId) || isFingerprintWorkspaceId(oldId))
             return;
-        mapping.set(oldEntry, newEntry);
+        mapping.set(`${key}:${oldId}`, `${key}:${newId}`);
     });
     if (!mapping.size)
         return configured;
     const migrated = [];
     let changed = false;
     for (const entry of configured) {
-        const target = mapping.get(String(entry));
-        if (!target) {
+        const text = String(entry);
+        if (!text.startsWith(`${key}:`)) {
             migrated.push(entry);
             continue;
         }
+        const id = text.slice(key.length + 1);
+        if (currentIds.has(id)) {
+            migrated.push(entry);
+            continue;
+        }
+        const target = mapping.get(text);
         changed = true;
-        if (present.has(target))
+        if (!target || present.has(target))
             continue;
         present.add(target);
         migrated.push(target);
@@ -229,17 +246,17 @@ export function migrateAccountTitleTopbarPins(key, accounts, pins) {
     if (!list.length)
         return configured;
     const oldIds = legacyAccountWorkspaceIds(list);
-    const mapping = [];
-    const current = [];
+    const mapping = new Map();
+    const currentIds = new Set(list.map(account => String(account.workspaceId)));
     oldIds.forEach((oldId, index) => {
         const newId = String(list[index].workspaceId);
-        current.push(`${key}:${newId}:`);
-        if (oldId !== newId)
-            mapping.push([`${key}:${oldId}:`, `${key}:${newId}:`]);
+        // Current ids take precedence over a title that happens to have the
+        // same value. Also leave fingerprint-shaped legacy titles ambiguous:
+        // their saved string cannot identify which account owned the setting.
+        if (currentIds.has(oldId) || isFingerprintWorkspaceId(oldId))
+            return;
+        mapping.set(oldId, newId);
     });
-    // Longest old id first, so a title that contains ':' cannot shadow a
-    // longer account id.
-    mapping.sort((a, b) => b[0].length - a[0].length);
     const present = new Set(configured.map(String));
     const migrated = [];
     let changed = false;
@@ -251,18 +268,23 @@ export function migrateAccountTitleTopbarPins(key, accounts, pins) {
             migrated.push(entry);
             continue;
         }
-        const hit = mapping.find(([prefix]) => text.startsWith(prefix));
-        if (hit) {
+        const separator = text.lastIndexOf(':');
+        const scope = text.slice(key.length + 1, separator);
+        const label = text.slice(separator + 1);
+        // Compare the complete account scope. Titles can contain colons, so a
+        // prefix match could attach a removed account's pin to another account.
+        if (currentIds.has(scope)) {
+            migrated.push(entry);
+            continue;
+        }
+        const newId = mapping.get(scope);
+        if (newId !== undefined) {
             changed = true;
-            const target = hit[1] + text.slice(hit[0].length);
+            const target = `${key}:${newId}:${label}`;
             if (present.has(target))
                 continue;
             present.add(target);
             migrated.push(target);
-            continue;
-        }
-        if (current.some(prefix => text.startsWith(prefix))) {
-            migrated.push(entry);
             continue;
         }
         // A scoped Go pin with no current account is a leftover title entry.
