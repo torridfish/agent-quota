@@ -2617,6 +2617,46 @@ test('loadState keeps layout and pins when both migration writes only miss confi
         log.finished.map(entry => entry.path), ['/api/layout', '/api/settings']);
 });
 
+test('loadState preserves an ambiguous fingerprint-shaped title in a mixed account list', async () => {
+    const work = '6ab9f1eb8f7d';
+    const fingerprintTitle = 'deadbeefcafe';
+    const fingerprintAccount = '015f7e6bc5ae';
+    const serverState = goData({
+        'hidden-accounts': ['go:Work', `go:${fingerprintTitle}`],
+        'topbar-metrics': [`go:Work:5h`, `go:${fingerprintTitle}:7d`],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: `go:${fingerprintTitle}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+            ],
+        }),
+    }, [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: fingerprintTitle, workspaceId: fingerprintAccount},
+    ]);
+    const log = installServer({serverState});
+    await store.loadState();
+    assert.deepEqual(
+        JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id),
+        [`go:${work}`, `go:${fingerprintTitle}`]);
+    assert.deepEqual(state.settings['hidden-accounts'], [`go:${work}`, `go:${fingerprintTitle}`]);
+    assert.deepEqual(state.settings['topbar-metrics'], [`go:${work}:5h`, `go:${fingerprintTitle}:7d`]);
+    const layoutWrite = log.finished.find(entry => entry.path === '/api/layout');
+    assert.deepEqual(layoutWrite.payload.layout.providers.map(provider => provider.id),
+        [`go:${work}`, `go:${fingerprintTitle}`]);
+    assert.deepEqual(layoutWrite.payload.settings['hidden-accounts'],
+        [`go:${work}`, `go:${fingerprintTitle}`]);
+    const pinWrite = log.finished.find(entry => entry.path === '/api/settings');
+    assert.deepEqual(pinWrite.payload.value, [`go:${work}:5h`, `go:${fingerprintTitle}:7d`]);
+
+    const secondState = structuredClone(serverState);
+    secondState.settings = structuredClone(state.settings);
+    const secondLoad = installServer({serverState: secondState});
+    await store.loadState();
+    assert.equal(secondLoad.finished.length, 0, 'second load must issue no migration writes');
+});
+
 test('loadState migrates duplicate-title and sanitizer-collision ids end to end', async () => {
     // The plain settings endpoint rejects popup-layout, as the real one does.
     const fail = entry => entry.path === '/api/settings' && entry.payload?.key === 'popup-layout';

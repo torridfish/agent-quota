@@ -101,12 +101,12 @@ function accountIdAccounts(accounts) {
         && String(account.workspaceId) !== '');
 }
 
-// A current Go account id is a 12-character lowercase SHA-256 prefix. The
-// suffix only appears for a duplicate key in a hand-edited credential file.
-// A title with this shape is ambiguous with a current id, so migration must
-// not reinterpret it as a legacy title.
-function isFingerprintWorkspaceId(id) {
-    return /^[0-9a-f]{12}(?:#(?:[2-9]|[1-9]\d+))?$/.test(String(id));
+// A current Go account id is a 12-character lowercase SHA-256 prefix. Older
+// collision IDs can use a shorter prefix, and duplicate keys can add `#2`.
+// A title with one of these shapes is ambiguous with a current id. Preserve it
+// instead of treating it as a legacy title or a stale account.
+function isAmbiguousLegacyWorkspaceId(id) {
+    return /^[0-9a-f]{8,12}(?:#(?:[0-9a-f]{6}|[2-9]|[1-9]\d+))?$/.test(String(id));
 }
 
 /**
@@ -119,14 +119,15 @@ function isFingerprintWorkspaceId(id) {
  */
 export function accountTitleIdMap(key, accounts) {
     const list = accountIdAccounts(accounts);
-    const oldIds = assignLayoutIds(legacyAccountWorkspaceIds(list)
-        .map(workspace_id => ({key, workspace_id})));
+    const rawOldIds = legacyAccountWorkspaceIds(list);
+    const oldIds = assignLayoutIds(rawOldIds.map(workspace_id => ({key, workspace_id})));
     const newIds = accountLayoutIds(key, list.map(account => String(account.workspaceId)));
     const current = new Set(newIds);
     const map = new Map();
     oldIds.forEach((oldId, index) => {
         const newId = newIds[index];
-        if (oldId === newId || current.has(oldId) || isFingerprintWorkspaceId(oldId))
+        if (oldId === newId || current.has(oldId)
+            || isAmbiguousLegacyWorkspaceId(rawOldIds[index]))
             return;
         map.set(oldId, newId);
     });
@@ -200,9 +201,9 @@ export function migrateAccountTitleHiddenEntries(key, accounts, entries) {
     oldIds.forEach((oldId, index) => {
         const newId = String(list[index].workspaceId);
         // Current ids take precedence over a title that happens to have the
-        // same value. Also leave fingerprint-shaped legacy titles ambiguous:
-        // their saved string cannot identify which account owned the setting.
-        if (currentIds.has(oldId) || isFingerprintWorkspaceId(oldId))
+        // same value. Preserve fingerprint-shaped legacy ids because their
+        // saved string cannot identify which account owned the setting.
+        if (currentIds.has(oldId) || isAmbiguousLegacyWorkspaceId(oldId))
             return;
         mapping.set(`${key}:${oldId}`, `${key}:${newId}`);
     });
@@ -222,11 +223,19 @@ export function migrateAccountTitleHiddenEntries(key, accounts, entries) {
             continue;
         }
         const target = mapping.get(text);
-        changed = true;
-        if (!target || present.has(target))
+        if (target !== undefined) {
+            changed = true;
+            if (present.has(target))
+                continue;
+            present.add(target);
+            migrated.push(target);
             continue;
-        present.add(target);
-        migrated.push(target);
+        }
+        if (isAmbiguousLegacyWorkspaceId(id)) {
+            migrated.push(entry);
+            continue;
+        }
+        changed = true;
     }
     return changed ? migrated : configured;
 }
@@ -251,9 +260,9 @@ export function migrateAccountTitleTopbarPins(key, accounts, pins) {
     oldIds.forEach((oldId, index) => {
         const newId = String(list[index].workspaceId);
         // Current ids take precedence over a title that happens to have the
-        // same value. Also leave fingerprint-shaped legacy titles ambiguous:
-        // their saved string cannot identify which account owned the setting.
-        if (currentIds.has(oldId) || isFingerprintWorkspaceId(oldId))
+        // same value. Preserve fingerprint-shaped legacy ids because their
+        // saved string cannot identify which account owned the setting.
+        if (currentIds.has(oldId) || isAmbiguousLegacyWorkspaceId(oldId))
             return;
         mapping.set(oldId, newId);
     });
@@ -285,6 +294,10 @@ export function migrateAccountTitleTopbarPins(key, accounts, pins) {
                 continue;
             present.add(target);
             migrated.push(target);
+            continue;
+        }
+        if (isAmbiguousLegacyWorkspaceId(scope)) {
+            migrated.push(entry);
             continue;
         }
         // A scoped Go pin with no current account is a leftover title entry.

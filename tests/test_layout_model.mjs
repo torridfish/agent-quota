@@ -1072,30 +1072,72 @@ test('title-based hidden account entries migrate to the key fingerprints', async
     assert.equal(migrateAccountTitleHiddenEntries('go', [], entries), entries);
 });
 
-test('hidden and pinned settings keep their account when a title is a fingerprint', async () => {
+test('fingerprint-shaped titles stay intact across layout, hidden and pin migration', async () => {
     const {
         migrateAccountTitleHiddenEntries,
+        migrateAccountTitleLayoutJson,
         migrateAccountTitleTopbarPins,
     } = await layoutModule;
-    const fingerprint = '6ab9f1eb8f7d';
     const accounts = [
-        {title: 'Work', workspaceId: fingerprint},
-        {title: fingerprint, workspaceId: '015f7e6bc5ae'},
+        {title: 'Work', workspaceId: '6ab9f1eb8f7d'},
+        {title: 'deadbeefcafe', workspaceId: '015f7e6bc5ae'},
     ];
-    let hidden = ['go:Work'];
-    let pins = ['go:Work:5h'];
-    hidden = migrateAccountTitleHiddenEntries('go', accounts, hidden);
-    pins = migrateAccountTitleTopbarPins('go', accounts, pins);
-    assert.deepEqual(hidden, [`go:${fingerprint}`]);
-    assert.deepEqual(pins, [`go:${fingerprint}:5h`]);
-    // The fingerprint-shaped scope is already a current id for account 1.
-    // A second pass must not reinterpret account 1's id as account 2's title.
-    assert.equal(migrateAccountTitleHiddenEntries('go', accounts, hidden), hidden);
-    assert.equal(migrateAccountTitleTopbarPins('go', accounts, pins), pins);
-    // A legacy title with fingerprint syntax is ambiguous and stays untouched.
+    const legacy = {
+        version: 1,
+        columns: 3,
+        providers: [
+            {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+            {id: 'go:deadbeefcafe', gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+        ],
+    };
+    let raw = JSON.stringify(legacy);
+    let hidden = ['go:Work', 'go:deadbeefcafe'];
+    let pins = ['go:Work:5h', 'go:deadbeefcafe:7d'];
+    const migrate = () => {
+        raw = migrateAccountTitleLayoutJson(raw, 'go', accounts);
+        hidden = migrateAccountTitleHiddenEntries('go', accounts, hidden);
+        pins = migrateAccountTitleTopbarPins('go', accounts, pins);
+    };
+    migrate();
+    assert.deepEqual(JSON.parse(raw).providers.map(entry => entry.id), [
+        'go:6ab9f1eb8f7d', 'go:deadbeefcafe',
+    ]);
+    assert.deepEqual(hidden, ['go:6ab9f1eb8f7d', 'go:deadbeefcafe']);
+    assert.deepEqual(pins, ['go:6ab9f1eb8f7d:5h', 'go:deadbeefcafe:7d']);
+    const once = {raw, hidden, pins};
+    migrate();
+    assert.deepEqual({raw, hidden, pins}, once, 'migration must be idempotent');
+
+    // The ambiguous title is preserved even when it is the only saved account.
+    const single = [{title: 'deadbeefcafe', workspaceId: '015f7e6bc5ae'}];
+    const singleLayout = JSON.stringify({providers: [{id: 'go:deadbeefcafe'}]});
+    assert.equal(migrateAccountTitleLayoutJson(singleLayout, 'go', single), singleLayout);
     assert.deepEqual(
-        migrateAccountTitleHiddenEntries('go', accounts, [`go:${fingerprint}`]),
-        [`go:${fingerprint}`]);
+        migrateAccountTitleHiddenEntries('go', single, ['go:deadbeefcafe']),
+        ['go:deadbeefcafe']);
+    assert.deepEqual(
+        migrateAccountTitleTopbarPins('go', single, ['go:deadbeefcafe:7d']),
+        ['go:deadbeefcafe:7d']);
+});
+
+test('fingerprint-shaped duplicate-title suffixes stay ambiguous in all migrations', async () => {
+    const {
+        migrateAccountTitleHiddenEntries,
+        migrateAccountTitleLayoutJson,
+        migrateAccountTitleTopbarPins,
+    } = await layoutModule;
+    // The old duplicate-title form appends six fingerprint characters. Keep
+    // this raw legacy workspace id ambiguous too.
+    const title = 'deadbeefcafe#abcdef';
+    const accounts = [{title, workspaceId: '015f7e6bc5ae'}];
+    const raw = JSON.stringify({providers: [{id: `go:${title}`}]});
+    assert.equal(migrateAccountTitleLayoutJson(raw, 'go', accounts), raw);
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', accounts, [`go:${title}`]),
+        [`go:${title}`]);
+    assert.deepEqual(
+        migrateAccountTitleTopbarPins('go', accounts, [`go:${title}:7d`]),
+        [`go:${title}:7d`]);
 });
 
 test('top-bar pins migrate to the fingerprint scope and stale entries are dropped', async () => {
