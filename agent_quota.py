@@ -65,7 +65,10 @@ class ProviderMeta:
 # in registration order, which is also the table row order within each section.
 PROVIDER_META: dict[str, ProviderMeta] = {
     "claude": ProviderMeta(
-        "Claude", "Claude.ai 5h / 7d subscription windows (browser cookies)", "usage"
+        "Claude",
+        "Claude.ai 5h / 7d subscription windows (browser cookies, or multiple "
+        "session keys in claude.conf)",
+        "usage",
     ),
     "codex": ProviderMeta(
         "Codex", "ChatGPT Codex included usage limits (browser cookies)", "usage"
@@ -536,6 +539,12 @@ def _find_nested_value(raw, keys: set[str]):
 def _plan_claude(raw: dict) -> str:
     identity = raw.get("identity") or {}
     value = identity.get("plan")
+    if value not in (None, ""):
+        # A user-chosen account title (a saved session-key account) is shown
+        # verbatim; only the plan label from the API goes through plan-name
+        # formatting.
+        if identity.get("workspace_id"):
+            return str(value)
     plan = _format_plan_value(value)
     team_name = identity.get("team_name")
     if plan == "Team" and team_name:

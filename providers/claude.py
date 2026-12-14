@@ -6,6 +6,12 @@ from collections.abc import Mapping
 
 from curl_cffi import requests
 
+from claude_accounts import (
+    account_titles as claude_account_titles,
+    key_fingerprint,
+    load_saved_accounts,
+    workspace_ids as _claude_workspace_ids,
+)
 from common import (
     format_eta,
     get_cached_or_fetch,
@@ -26,6 +32,17 @@ BASE_HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 CLAUDE_IMPERSONATIONS = ("chrome124", "edge", "safari")
+
+CACHE_TTL = 120
+# A result with a failed account is retried much sooner than a good one, so a
+# transient error does not sit on the card for the full TTL.
+ERROR_TTL = 15
+
+# Multi-account credentials live in claude_accounts.py, shared with the GNOME
+# settings server (which cannot import this module: it pulls in curl_cffi).
+# The saved-account list is cached under its own name so a legacy single-account
+# entry written by an older release stays valid until it expires.
+ACCOUNTS_CACHE_NAME = "claude-accounts"
 
 
 # ==================== Core Logic: Get Usage ====================
@@ -172,6 +189,32 @@ def extract_claude_identity(raw: dict) -> dict:
             merged[key] = value
     return merged
 
+
+def _fetch_org_usage(
+    http: "requests.Session", org_id: str, impersonate: str
+) -> tuple[dict, dict]:
+    """Account and usage payloads for an authenticated session's organization."""
+    account_resp = http.get(
+        ACCOUNT_URL,
+        headers=BASE_HEADERS,
+        timeout=10,
+    )
+    if account_resp.status_code == 403:
+        raise RuntimeError(f"403 Forbidden from Claude account ({impersonate})")
+    account_resp.raise_for_status()
+    account_data = account_resp.json()
+
+    resp = http.get(
+        f"https://{CLAUDE_DOMAIN}/api/organizations/{org_id}/usage",
+        headers=BASE_HEADERS,
+        timeout=10,
+    )
+    if resp.status_code == 403:
+        raise RuntimeError(f"403 Forbidden from Claude usage ({impersonate})")
+    resp.raise_for_status()
+    return account_data, resp.json()
+
+
 def _fetch_claude_usage_uncached(browsers: list[str] | None = None) -> dict:
     """Internal function to fetch Claude usage data without caching"""
     try:
@@ -216,29 +259,9 @@ def _fetch_claude_usage_uncached(browsers: list[str] | None = None) -> dict:
                     if not org_id:
                         raise RuntimeError("Claude returned no organizations")
 
-                    account_resp = http.get(
-                        ACCOUNT_URL,
-                        headers=BASE_HEADERS,
-                        timeout=10,
+                    account_data, usage_data = _fetch_org_usage(
+                        http, org_id, impersonate
                     )
-                    if account_resp.status_code == 403:
-                        raise RuntimeError(
-                            f"403 Forbidden from Claude account ({impersonate})"
-                        )
-                    account_resp.raise_for_status()
-                    account_data = account_resp.json()
-
-                    resp = http.get(
-                        f"https://{CLAUDE_DOMAIN}/api/organizations/{org_id}/usage",
-                        headers=BASE_HEADERS,
-                        timeout=10,
-                    )
-                    if resp.status_code == 403:
-                        raise RuntimeError(
-                            f"403 Forbidden from Claude usage ({impersonate})"
-                        )
-                    resp.raise_for_status()
-                    usage_data = resp.json()
                     if isinstance(usage_data, dict):
                         usage_data["_organization_id"] = org_id
                         usage_data["_organizations"] = organizations_data
@@ -255,13 +278,206 @@ def _fetch_claude_usage_uncached(browsers: list[str] | None = None) -> dict:
     raise RuntimeError("Claude authentication failed; " + "; ".join(errors))
 
 
-def get_claude_usage(browsers: list[str] | None = None) -> dict:
+def _fetch_session_account_usage(session_key: str) -> dict:
+    """Fetch the usage of one saved session-key account.
+
+    The session key is the value of the browser's ``sessionKey`` cookie, so it
+    authenticates the same API the browser cookies do.  A fresh session is
+    warmed up first for Claude's Cloudflare challenge cookie, exactly as the
+    browser-cookie path does.
+    """
+    last_error: Exception | None = None
+    for _attempt in range(2):
+        for impersonate in CLAUDE_IMPERSONATIONS:
+            try:
+                http = requests.Session(impersonate=impersonate)
+                http.cookies.update({"sessionKey": session_key})
+                http.get(
+                    f"https://{CLAUDE_DOMAIN}/",
+                    headers=BASE_HEADERS,
+                    timeout=10,
+                )
+
+                orgs_resp = http.get(
+                    ORGANIZATIONS_URL,
+                    headers=BASE_HEADERS,
+                    timeout=10,
+                )
+                if orgs_resp.status_code == 403:
+                    raise RuntimeError(
+                        f"403 Forbidden from Claude organizations ({impersonate})"
+                    )
+                orgs_resp.raise_for_status()
+                organizations_data = orgs_resp.json()
+
+                # A session key has no lastActiveOrg cookie; the same fallback
+                # as the browser path picks the first organization.
+                selected = _select_claude_org(organizations_data, None)
+                org_id = selected.get("uuid") or selected.get("id")
+                if not org_id:
+                    raise RuntimeError("Claude returned no organizations")
+
+                account_data, usage_data = _fetch_org_usage(http, org_id, impersonate)
+                return {
+                    "organizations": organizations_data
+                    if isinstance(organizations_data, list)
+                    else [],
+                    "account": account_data if isinstance(account_data, dict) else {},
+                    "organization_id": org_id,
+                    "usage": usage_data if isinstance(usage_data, dict) else {},
+                }
+            except Exception as exc:
+                last_error = exc
+    raise RuntimeError(f"session key: {last_error}")
+
+
+def _session_identity(
+    organizations_data: list,
+    account_data: dict,
+    org_id: str,
+    title: str,
+    workspace_id: str,
+    fingerprint: str,
+) -> dict:
+    identity = _extract_claude_identity(organizations_data, account_data, org_id)
+    # The saved account title is the display name; _plan_claude shows it
+    # verbatim because workspace_id is set.  The workspace id is the session
+    # key's fingerprint, so layout and hidden-card ids survive a title change.
+    # The fingerprint also lets the cache notice a replaced key without
+    # storing the key itself.
+    identity["plan"] = title
+    identity["workspace_id"] = workspace_id
+    identity["key_fingerprint"] = fingerprint
+    identity["source"] = "session key"
+    return identity
+
+
+def load_claude_accounts(
+    config_path=None, *, fallback_to_browser: bool = True
+) -> list[dict]:
+    """Claude accounts, from claude.conf first and the browser as the fallback.
+
+    Each item is ``{"key", "title", "index"}``; an empty title means "use the
+    default" (Claude, or `Claude <n>` for later accounts).  With no saved keys
+    the single signed-in browser session is used, keeping the old behaviour.
+    The fallback item carries no key: providers/claude.py loads its cookies.
+    """
+    accounts = load_saved_accounts(config_path)
+    if accounts or not fallback_to_browser:
+        return accounts
+    return [{"key": "", "title": "", "index": 1, "source": "browser"}]
+
+
+def _fetch_session_usages_uncached(accounts: list[dict] | None = None) -> list[dict]:
+    accounts = accounts if accounts is not None else load_claude_accounts()
+    titles = claude_account_titles(accounts)
+    workspace_ids = _claude_workspace_ids(accounts)
+    usages: list[dict] = []
+    for account, title, workspace_id in zip(accounts, titles, workspace_ids):
+        fingerprint = key_fingerprint(str(account["key"]))
+        try:
+            fetched = _fetch_session_account_usage(account["key"])
+        except Exception as e:
+            # One rejected key must not hide the other accounts.  Keep one
+            # item per account so the cache stays valid and the failed card
+            # can show its own error instead of disappearing.
+            usages.append(
+                {
+                    "identity": _session_identity(
+                        [], {}, "", title, workspace_id, fingerprint
+                    ),
+                    "source": "session key",
+                    "_error": {"message": str(e)},
+                }
+            )
+            continue
+        usages.append(
+            {
+                # The organization and account payloads are folded into the
+                # identity here and not cached as ``_organizations`` /
+                # ``_account``: extract_claude_identity re-derives the plan
+                # from them, which would replace the saved account title.
+                **fetched["usage"],
+                "identity": _session_identity(
+                    fetched["organizations"],
+                    fetched["account"],
+                    fetched["organization_id"],
+                    title,
+                    workspace_id,
+                    fingerprint,
+                ),
+                "source": "session key",
+            }
+        )
+    return usages
+
+
+def _cache_matches(data: object, expected: list[tuple[str, str, str]]) -> bool:
+    if not isinstance(data, list) or len(data) != len(expected):
+        return False
+    for item, (title, workspace_id, fingerprint) in zip(data, expected):
+        identity = item.get("identity") if isinstance(item, dict) else None
+        if not isinstance(identity, dict):
+            return False
+        if identity.get("plan") != title:
+            return False
+        if str(identity.get("workspace_id") or "") != workspace_id:
+            return False
+        if str(identity.get("key_fingerprint") or "") != fingerprint:
+            return False
+    return True
+
+
+def _has_error(data: object) -> bool:
+    return isinstance(data, list) and any(
+        isinstance(item, dict) and "_error" in item for item in data
+    )
+
+
+def _ttl_for(data: list[dict]) -> int:
+    return ERROR_TTL if _has_error(data) else CACHE_TTL
+
+
+def _get_session_usages(accounts: list[dict]) -> list[dict]:
+    titles = claude_account_titles(accounts)
+    expected = [
+        (title, workspace_id, key_fingerprint(str(account["key"])))
+        for account, title, workspace_id in zip(
+            accounts, titles, _claude_workspace_ids(accounts)
+        )
+    ]
+
+    def fetch():
+        return _fetch_session_usages_uncached(accounts)
+
+    data = get_cached_or_fetch(
+        ACCOUNTS_CACHE_NAME, fetch, ttl=CACHE_TTL, ttl_for=_ttl_for
+    )
+    if not _cache_matches(data, expected):
+        # Accounts, titles or keys changed since the cache was written.
+        data = get_cached_or_fetch(
+            ACCOUNTS_CACHE_NAME, fetch, ttl=0, ttl_for=_ttl_for
+        )
+    return data
+
+
+def get_claude_usage(browsers: list[str] | None = None) -> dict | list[dict]:
     """
     Fetch Claude usage data using curl_cffi to impersonate Chrome.
+
+    With saved session keys in claude.conf this returns one usage dict per
+    account.  Without them it fetches the single signed-in browser session and
+    returns one dict, exactly as before multi-account support.
 
     Uses file-based caching to prevent multiple Waybar instances (one per monitor)
     from making concurrent API requests that might be rate-limited.
     """
+    accounts = load_claude_accounts()
+    if accounts and accounts[0].get("source") != "browser":
+        # Saved session keys replace the browser account; the browsers
+        # preference only concerns cookie loading and does not apply here.
+        return _get_session_usages(accounts)
+
     # Scope the cache by browser preference: different browsers can hold
     # different accounts, so switching --browser must not reuse another one.
     cache_name = "claude:" + ",".join(browsers) if browsers else "claude"
@@ -276,7 +492,7 @@ def get_claude_usage(browsers: list[str] | None = None) -> dict:
 
 # ==================== Output: CLI ====================
 
-def print_cli(usage: dict) -> None:
+def _print_one(usage: dict) -> None:
     identity = extract_claude_identity(usage)
 
     print(f"Plan              : {identity.get('plan') or 'Unknown'}")
@@ -294,6 +510,18 @@ def print_cli(usage: dict) -> None:
         print(f"{label:<18}: {100 - window.utilization:>5.1f}% remaining  (Reset in {reset})")
 
 
+def print_cli(usage: dict | list[dict]) -> None:
+    items = usage if isinstance(usage, list) else [usage]
+    for position, item in enumerate(items):
+        if len(items) > 1:
+            identity = item.get("identity") if isinstance(item, dict) else None
+            title = (identity or {}).get("plan") or f"Account {position + 1}"
+            if position:
+                print()
+            print(f"== {title} ==")
+        _print_one(item)
+
+
 # ==================== CLI Entry Point ====================
 
 def main() -> None:
@@ -301,7 +529,8 @@ def main() -> None:
     parser.add_argument(
         "--browser",
         action="append",
-        help="Browser cookie source to try (repeatable). Example: --browser chromium",
+        help="Browser cookie source to try (repeatable). Example: --browser chromium. "
+        "Ignored for accounts saved in claude.conf.",
     )
     args = parser.parse_args()
 
