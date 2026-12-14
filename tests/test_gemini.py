@@ -10,6 +10,7 @@ from unittest import mock
 from rich.console import Console
 
 import common
+import gemini_accounts
 from go_accounts import key_fingerprint
 
 from agent_quota import (
@@ -1171,6 +1172,89 @@ class SavedGeminiUsageTests(unittest.TestCase):
         self.assertEqual(second["state"], "ok")
         self.assertTrue((self.cache / f"gemini-token-{original_fingerprint}.json").exists())
 
+    def test_replacing_token_while_keeping_id_invalidates_quota_cache(self):
+        fingerprint = key_fingerprint("refresh-work")
+        base = (
+            self.client + f"GEMINI_ID_1={fingerprint}\n"
+            "GEMINI_REFRESH_TOKEN_1={token}\nGEMINI_TITLE_1=Work\n"
+        )
+        self.path.write_text(base.format(token="refresh-work"))
+        token_requests = []
+        summary_requests = []
+
+        def reply(url, **kwargs):
+            body = kwargs.get("json") or {}
+            if url == "https://oauth2.googleapis.com/token":
+                token_requests.append(body.get("refresh_token"))
+                suffix = "new" if body.get("refresh_token") == "refresh-new" else "work"
+                return self.response({"access_token": f"access-{suffix}", "expires_in": 3600})
+            if url.endswith(":loadCodeAssist"):
+                return self.response({"cloudaicompanionProject": "project-replace"})
+            if url.endswith(":retrieveUserQuotaSummary"):
+                summary_requests.append(kwargs["headers"]["Authorization"])
+                fraction = 0.2 if kwargs["headers"]["Authorization"] == "Bearer access-new" else 0.75
+                return self.response({"groups": [{
+                    "displayName": "Gemini Models",
+                    "buckets": [{"bucketId": "gemini-5h", "remainingFraction": fraction}],
+                }]})
+            raise AssertionError(url)
+
+        self.post.side_effect = reply
+        first, = self.cards()
+        self.assertEqual(first["metrics"][0]["remaining"], 75)
+        self.path.write_text(base.format(token="refresh-new"))
+        second, = self.cards()
+        self.assertEqual(second["workspace_id"], fingerprint)
+        self.assertEqual(second["metrics"][0]["remaining"], 20)
+        self.assertEqual(token_requests, ["refresh-work", "refresh-new"])
+        self.assertEqual(len(summary_requests), 2)
+
+    def test_invalid_saved_id_falls_back_to_fingerprint_for_cache_path(self):
+        fingerprint = key_fingerprint("refresh-work")
+        self.path.write_text(
+            self.client + "GEMINI_REFRESH_TOKEN_1=refresh-work\n"
+            "GEMINI_ID_1=../../escape\nGEMINI_TITLE_1=Work\n"
+        )
+        card, = self.cards()
+        self.assertEqual(card["state"], "ok")
+        self.assertEqual(card["workspace_id"], fingerprint)
+        self.assertTrue((self.cache / f"gemini-token-{fingerprint}.json").exists())
+        self.assertEqual(list(self.cache.parent.rglob("escape.json")), [])
+        self.assertIn(f"GEMINI_ID_1={fingerprint}\n", self.path.read_text())
+
+    def test_in_flight_rotation_persists_during_grace_wait_after_deadline(self):
+        self.path.write_text(self.client + self.work)
+        release = threading.Event()
+
+        def reply(url, **kwargs):
+            if url == "https://oauth2.googleapis.com/token":
+                release.wait(3)
+                return self.response({
+                    "access_token": "access-grace", "refresh_token": "rotated-grace",
+                    "expires_in": 3600,
+                })
+            return self.respond(url, **kwargs)
+
+        self.post.side_effect = reply
+        timer = threading.Timer(0.8, release.set)
+        timer.start()
+        try:
+            with mock.patch.object(gemini_accounts, "REFRESH_RESERVE_SECONDS", 0.05), \
+                    mock.patch.object(antigravity, "ACCOUNT_FETCH_DEADLINE", 0.5):
+                statuses = fetch_all({"gemini": self.provider}, None, timeout=4)
+                text = self.path.read_text()
+                fingerprint = key_fingerprint("refresh-work")
+                self.assertIn("GEMINI_REFRESH_TOKEN_1=rotated-grace\n", text)
+                self.assertIn(f"GEMINI_ID_1={fingerprint}\n", text)
+                token_file = self.cache / f"gemini-token-{fingerprint}.json"
+                self.assertTrue(token_file.exists())
+                self.assertEqual(json.loads(token_file.read_text())["access_token"], "access-grace")
+                self.assertEqual(len(statuses), 1)
+                self.assertEqual(statuses[0].workspace_id, fingerprint)
+        finally:
+            release.set()
+            timer.cancel()
+
     def test_unreadable_config_keeps_token_caches_and_does_not_use_agy(self):
         self.cards()
         tokens_before = {p.name: p.read_bytes() for p in self.cache.glob("gemini-token-*.json")}
@@ -1331,7 +1415,8 @@ class SavedGeminiUsageTests(unittest.TestCase):
         self.cache.mkdir()
         (self.cache / "gemini-accounts.updating").touch()
         try:
-            statuses = fetch_all({"gemini": self.provider}, None, timeout=0.5)
+            with mock.patch.object(gemini_accounts, "REFRESH_RESERVE_SECONDS", 0.05):
+                statuses = fetch_all({"gemini": self.provider}, None, timeout=0.5)
             self.assertEqual([s.state for s in statuses], ["net_err", "ok"])
             self.assertEqual(statuses[0].workspace_id, key_fingerprint("refresh-work"))
             self.assertIn("timed out", statuses[0].error)
@@ -1347,7 +1432,8 @@ class SavedGeminiUsageTests(unittest.TestCase):
         release = threading.Event()
         self.post.side_effect = lambda *args, **kwargs: release.wait(2)
         try:
-            with mock.patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", 0.2):
+            with mock.patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", 0.2), \
+                    mock.patch.object(gemini_accounts, "REFRESH_RESERVE_SECONDS", 0.05):
                 for _ in range(2):
                     cards = self.cards()
                     self.assertEqual(len(cards), 10)

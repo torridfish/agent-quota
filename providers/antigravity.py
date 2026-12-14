@@ -663,10 +663,42 @@ _CLIENT_ID_RE = re.compile(rb"[0-9]{10,}-[0-9a-zA-Z_]{32}\.apps\.googleuserconte
 _CLIENT_SECRET_PREFIX = b"GOCSPX-"
 _CLIENT_SECRET_RE = re.compile(rb"GOCSPX-[0-9a-zA-Z_-]{28}")
 ACCOUNT_FETCH_DEADLINE = 20.0
+# A refresh only starts when the full 15-second exchange and its write margin
+# fit before the account deadline. The outer provider deadline keeps a margin
+# for a short grace wait for exchanges already running.
+DEADLINE_OUTER_MARGIN = 4.0
+REFRESH_GRACE_SECONDS = 2.0
 MAX_CONCURRENT_ACCOUNT_FETCHES = 4
 _ACCOUNT_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_ACCOUNT_FETCHES)
 _ACCOUNT_FETCHES: dict[str, Future] = {}
 _ACCOUNT_LOCK = threading.Lock()
+
+
+class _RefreshTracker:
+    """Count active token exchanges so timeout results wait for persistence."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self._idle = threading.Event()
+        self._idle.set()
+
+    def begin(self) -> None:
+        with self._lock:
+            self._active += 1
+            self._idle.clear()
+
+    def end(self) -> None:
+        with self._lock:
+            self._active -= 1
+            if self._active <= 0:
+                self._idle.set()
+
+    def wait(self, timeout: float) -> bool:
+        return self._idle.wait(max(0.0, timeout))
+
+
+_REFRESH_TRACKER = _RefreshTracker()
 
 
 class _AccountError(gemini_accounts.GeminiAccountError):
@@ -685,14 +717,18 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _post(url: str, deadline: float, service: str = "Gemini", **kwargs) -> dict:
+def _post(
+    url: str, deadline: float, service: str = "Gemini", *,
+    read_deadline: float | None = None, **kwargs,
+) -> dict:
     response = requests.post(
         url, timeout=min(REQUEST_TIMEOUT, _remaining(deadline)),
         allow_redirects=False, stream=True, impersonate="chrome", **kwargs,
     )
+    check_deadline = deadline if read_deadline is None else read_deadline
     try:
         status = response.status_code
-        _remaining(deadline)
+        _remaining(check_deadline)
         if status == 401 and url != _TOKEN_URL:
             raise PermissionError
         if status == 403 and url != _TOKEN_URL:
@@ -704,14 +740,14 @@ def _post(url: str, deadline: float, service: str = "Gemini", **kwargs) -> dict:
         chunks: list[bytes] = []
         total = 0
         for chunk in response.iter_content(chunk_size=65536):
-            _remaining(deadline)
+            _remaining(check_deadline)
             if not isinstance(chunk, (bytes, bytearray)):
                 raise _AccountError("Invalid response from Google.")
             total += len(chunk)
             if total > _MAX_RESPONSE_BYTES:
                 raise _AccountError("Google response exceeded the size limit.")
             chunks.append(bytes(chunk))
-        _remaining(deadline)
+        _remaining(check_deadline)
         body = b"".join(chunks)
     finally:
         close = getattr(response, "close", None)
@@ -839,8 +875,15 @@ def _refresh_access_token(
     last_error: Exception | None = None
     for client_id, client_secret in candidates:
         secrets.extend([client_id, client_secret])
+        started = time.monotonic()
+        exchange_timeout = min(REQUEST_TIMEOUT, _remaining(deadline))
+        # A response that arrives just after the account deadline can still
+        # contain a rotated token. Reserve guards the normal case; this extra
+        # read window and the provider grace wait finish a slow exchange that
+        # already started, without accepting an unbounded response.
+        read_deadline = started + exchange_timeout + 1.0
         try:
-            payload = _post(_TOKEN_URL, deadline, json={
+            payload = _post(_TOKEN_URL, deadline, read_deadline=read_deadline, json={
                 "client_id": client_id, "client_secret": client_secret,
                 "refresh_token": refresh_token, "grant_type": "refresh_token",
             })
@@ -896,11 +939,18 @@ def _write_token_cache(path: Path, digest: str, token: str, lifetime: float) -> 
         pass
 
 
+def _cache_account_id(account: dict) -> str:
+    workspace = account.get("workspace_id")
+    if isinstance(workspace, str) and workspace:
+        return workspace
+    return gemini_accounts.account_id(account)
+
+
 def _access_token(
     account: dict, client: dict, deadline: float, *, refresh: bool, secrets: list[str]
 ) -> str:
     for _attempt in range(3):
-        stable_id = str(account.get("id") or "").strip() or key_fingerprint(account["key"])
+        stable_id = _cache_account_id(account)
         path = common.CACHE_DIR / f"gemini-token-{stable_id}.json"
         digest = _credentials_digest(account["key"], client)
         if not refresh:
@@ -919,9 +969,13 @@ def _access_token(
             _write_token_cache(new_path, _credentials_digest(new_key, client), access, lifetime)
             return access, rotated
 
-        result = gemini_accounts.refresh_saved_account(
-            account, exchange, CONFIG_PATH, deadline=deadline
-        )
+        _REFRESH_TRACKER.begin()
+        try:
+            result = gemini_accounts.refresh_saved_account(
+                account, exchange, CONFIG_PATH, deadline=deadline
+            )
+        finally:
+            _REFRESH_TRACKER.end()
         if result is None:
             raise _AccountError("Gemini account was removed or replaced while refreshing.")
         account.update({key: result[key] for key in ("key", "id", "index", "title") if key in result})
@@ -1079,7 +1133,10 @@ def _account_groups(account: dict, client: dict, deadline: float) -> list[dict]:
 
 def _start_account(account: dict, client: dict, deadline: float) -> Future:
     """Share in-flight requests across watch cycles and bound active requests."""
-    digest = _credentials_digest(account["key"], client)
+    digest = hashlib.sha256((
+        _credentials_digest(account["key"], client) + "\0"
+        + str(account.get("workspace_id") or "")
+    ).encode()).hexdigest()
 
     def run():
         result = {"_error": {"message": "Gemini request failed."}}
@@ -1131,22 +1188,43 @@ def _saved_usages(accounts: list[dict], values: dict) -> list[dict]:
     client = {"client_id": str(values.get("GEMINI_CLIENT_ID") or ""),
               "client_secret": str(values.get("GEMINI_CLIENT_SECRET") or "")}
     ids = gemini_accounts.workspace_ids(accounts)
+    token_material = [
+        hashlib.sha256(str(account["key"]).encode()).hexdigest() for account in accounts
+    ]
     client_digest = hashlib.sha256("\0".join([
-        *ids, client["client_id"], client["client_secret"],
+        *ids, *token_material, client["client_id"], client["client_secret"],
     ]).encode()).hexdigest()
     budget = ACCOUNT_FETCH_DEADLINE
     outer = common.ACTIVE_PROVIDER_TIMEOUT
-    if isinstance(outer, (int, float)) and not isinstance(outer, bool) and outer > 0:
-        budget = min(budget, outer / 2)
+    outer_seconds = (
+        float(outer) if isinstance(outer, (int, float))
+        and not isinstance(outer, bool) and outer > 0 else None
+    )
+    if outer_seconds is not None:
+        # Leave room for a full token exchange in the normal outer budget,
+        # while small budgets keep the stricter half-budget rule.
+        budget = min(budget, max(outer_seconds / 2, outer_seconds - DEADLINE_OUTER_MARGIN))
     deadline = time.monotonic() + budget
+    grace = REFRESH_GRACE_SECONDS
+    if outer_seconds is not None:
+        grace = min(grace, outer_seconds * 0.2)
     # Keep one quota cache event for all cards. Titles are applied after the
     # cache read so renames are visible immediately, including on errors.
 
     def fetch():
-        futures = [_start_account(dict(account), client, deadline) for account in accounts]
-        done, _ = wait(futures, timeout=max(0, deadline - time.monotonic()))
+        snapshots = []
+        for account, workspace in zip(accounts, ids):
+            snapshot = dict(account)
+            snapshot["workspace_id"] = workspace
+            snapshots.append(snapshot)
+        futures = [_start_account(snapshot, client, deadline) for snapshot in snapshots]
+        wait(futures, timeout=max(0, deadline - time.monotonic()))
+        # Do not return timeout cards while a started exchange is still
+        # finishing. Reserve normally keeps it before the deadline; this short
+        # wait covers the response write and stays inside the outer deadline.
+        _REFRESH_TRACKER.wait(grace)
         return {
-            workspace: future.result() if future in done else {"_error": {"message": "Gemini account timed out."}}
+            workspace: future.result() if future.done() else {"_error": {"message": "Gemini account timed out."}}
             for workspace, future in zip(ids, futures)
         }
 
