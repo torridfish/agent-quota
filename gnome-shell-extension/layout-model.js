@@ -68,6 +68,152 @@ export function accountLayoutIds(key, workspaceIds) {
     return assignLayoutIds((workspaceIds ?? []).map(id => ({key, workspace_id: String(id)})));
 }
 
+/**
+ * Workspace ids the account cards used before their ids were key fingerprints:
+ * the account title, and `<title>#<fingerprint prefix>` for a repeated title
+ * (the rule in `go_accounts.workspace_ids` before #45).  `accounts` is
+ * `{title, workspaceId}` in saved order, where `workspaceId` is the current
+ * key-fingerprint id.  Only the settings migration uses this; new ids are
+ * never built from a title.
+ */
+export function legacyAccountWorkspaceIds(accounts) {
+    const seen = new Set();
+    return (accounts ?? []).map(account => {
+        const title = String(account?.title ?? '');
+        let id = title;
+        if (seen.has(id)) {
+            const fingerprint = String(account?.workspaceId ?? '').split('#')[0].slice(0, 6);
+            id = `${title}#${fingerprint}`;
+            let counter = 2;
+            while (seen.has(id))
+                id = `${title}#${fingerprint}-${counter++}`;
+        }
+        seen.add(id);
+        return id;
+    });
+}
+
+// Accounts with a current id; the legacy-id rule needs both the title and
+// the key fingerprint, and an account without an id has no saved card.
+function accountIdAccounts(accounts) {
+    return (accounts ?? []).filter(account =>
+        account?.workspaceId !== undefined && account?.workspaceId !== null
+        && String(account.workspaceId) !== '');
+}
+
+/**
+ * Map from each account card's legacy title-based id to its current
+ * key-fingerprint id.  `accounts` is `{title, workspaceId}` in saved order.
+ * The old ids are rebuilt with the old rule and then run through
+ * `assignLayoutIds`, so a collision-resolved id (a sanitised suffix that two
+ * titles share) maps to the same account the popup used to give it.  Ids that
+ * are already a current id are left alone: a title can look like a fingerprint.
+ */
+export function accountTitleIdMap(key, accounts) {
+    const list = accountIdAccounts(accounts);
+    const oldIds = assignLayoutIds(legacyAccountWorkspaceIds(list)
+        .map(workspace_id => ({key, workspace_id})));
+    const newIds = accountLayoutIds(key, list.map(account => String(account.workspaceId)));
+    const current = new Set(newIds);
+    const map = new Map();
+    oldIds.forEach((oldId, index) => {
+        const newId = newIds[index];
+        if (oldId === newId || current.has(oldId))
+            return;
+        map.set(oldId, newId);
+    });
+    return map;
+}
+
+/**
+ * `layout` with the legacy title-based entries of the account cards of `key`
+ * renamed to their current key-fingerprint ids.  A layout that already has
+ * the current entry drops the stale legacy entry instead of keeping two
+ * entries for one card.  Returns `layout` itself when nothing changes.
+ */
+export function migrateAccountTitleEntries(layout, key, accounts) {
+    const providers = layout?.providers;
+    if (!Array.isArray(providers))
+        return layout;
+    const mapping = accountTitleIdMap(key, accounts);
+    if (!mapping.size)
+        return layout;
+    const used = new Set(providers.map(entry => entry?.id));
+    const migrated = [];
+    let changed = false;
+    for (const entry of providers) {
+        const target = entry?.id ? mapping.get(entry.id) : undefined;
+        if (!target || target === entry.id) {
+            migrated.push(entry);
+            continue;
+        }
+        changed = true;
+        if (used.has(target))
+            continue;
+        used.add(target);
+        migrated.push({...entry, id: target});
+    }
+    return changed ? {...layout, providers: migrated} : layout;
+}
+
+/** JSON wrapper around migrateAccountTitleEntries for the saved popup layout. */
+export function migrateAccountTitleLayoutJson(raw, key, accounts) {
+    if (!raw || typeof raw !== 'string' || !(accounts ?? []).length)
+        return raw;
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    } catch (_error) {
+        return raw;
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.providers))
+        return raw;
+    const layout = migrateAccountTitleEntries(parsed, key, accounts);
+    return layout === parsed ? raw : JSON.stringify(layout);
+}
+
+/**
+ * `hidden-accounts` entries of `key` rewritten from the legacy title-based
+ * account ids to the current key-fingerprint ids.  `accounts` is `{title,
+ * workspaceId}` in saved order (see legacyAccountWorkspaceIds).  An entry whose
+ * current form is already listed is dropped as stale, and entries of other
+ * providers are kept as they are.  Returns `entries` itself when nothing
+ * changes, so a caller can skip the write.
+ */
+export function migrateAccountTitleHiddenEntries(key, accounts, entries) {
+    const list = accountIdAccounts(accounts);
+    const configured = entries ?? [];
+    if (!list.length)
+        return configured;
+    const oldIds = legacyAccountWorkspaceIds(list);
+    const mapping = new Map();
+    const present = new Set(configured.map(String));
+    oldIds.forEach((oldId, index) => {
+        const oldEntry = `${key}:${oldId}`;
+        const newEntry = `${key}:${String(list[index].workspaceId)}`;
+        if (oldEntry === newEntry)
+            return;
+        mapping.set(oldEntry, newEntry);
+    });
+    if (!mapping.size)
+        return configured;
+    const migrated = [];
+    let changed = false;
+    for (const entry of configured) {
+        const target = mapping.get(String(entry));
+        if (!target) {
+            migrated.push(entry);
+            continue;
+        }
+        changed = true;
+        if (present.has(target))
+            continue;
+        present.add(target);
+        migrated.push(target);
+    }
+    return changed ? migrated : configured;
+}
+
 function hasWorkspaceId(status) {
     const id = status?.workspace_id;
     return id !== undefined && id !== null && String(id) !== '';

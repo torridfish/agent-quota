@@ -24,6 +24,8 @@ import {
     assignLayoutIds,
     expandFailedWorkspaceStatuses,
     layoutGrid,
+    migrateAccountTitleHiddenEntries,
+    migrateAccountTitleLayoutJson,
     migrateBareAccountLayoutJson,
     migrateBareProviderLayoutJson,
     parseLayoutAtColumns,
@@ -129,10 +131,10 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         this._settingsSignal = this._settings.connect('changed', (_settings, key) => {
             if (key === 'codex-workspace-options' || key === 'metric-options' || key === 'topbar-metric-options')
                 return;
-            // Our own layout-id migration write: the render that triggered it
-            // reads the migrated value itself, a nested render would duplicate
-            // the menu items.
-            if (key === 'popup-layout' && this._migratingLayout)
+            // Our own layout-id migration writes: the render that triggered
+            // them reads the migrated values itself, a nested render would
+            // duplicate the menu items.
+            if ((key === 'popup-layout' || key === 'hidden-accounts') && this._migratingLayout)
                 return;
             if (key === 'refresh-seconds') {
                 this._scheduleRefresh();
@@ -814,6 +816,12 @@ class AgentQuotaIndicator extends PanelMenu.Button {
      * backend returns in saved-account order (a failed account still reports
      * its workspace id).  The settings page hands the entry to the first
      * account of its `goAccounts` list, the same account.
+     *
+     * Account cards also used to be keyed by title.  Their current ids are key
+     * fingerprints, so saved title-based layout entries and hidden entries are
+     * renamed here, with the same account list (title plus current id).  This
+     * is a one-time upgrade: once the ids are fingerprints, a title change no
+     * longer touches them.
      */
     _migrateWorkspaceLayoutIds(statuses = []) {
         if (this._migratingLayout)
@@ -825,11 +833,22 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             const current = this._settings.get_string('popup-layout');
             const goAccounts = statuses
                 .filter(status => status.key === 'go' && status.workspace_id)
-                .map(status => String(status.workspace_id));
-            const migrated = migrateBareAccountLayoutJson(
-                migrateBareProviderLayoutJson(current, 'codex', remembered), 'go', goAccounts);
+                .map(status => ({
+                    title: typeof status.plan === 'string' ? status.plan : '',
+                    workspaceId: String(status.workspace_id),
+                }));
+            const goAccountIds = goAccounts.map(account => account.workspaceId);
+            const migrated = migrateAccountTitleLayoutJson(
+                migrateBareAccountLayoutJson(
+                    migrateBareProviderLayoutJson(current, 'codex', remembered),
+                    'go', goAccountIds),
+                'go', goAccounts);
             if (migrated !== current)
                 this._settings.set_string('popup-layout', migrated);
+            const hidden = this._settings.get_strv('hidden-accounts');
+            const migratedHidden = migrateAccountTitleHiddenEntries('go', goAccounts, hidden);
+            if (migratedHidden !== hidden)
+                this._settings.set_strv('hidden-accounts', migratedHidden);
         } catch (error) {
             logError(error, 'agent-quota: layout id migration failed');
         } finally {

@@ -177,18 +177,73 @@ class GoAccountTitleTests(unittest.TestCase):
 
     def test_single_auth_account_keeps_bare_workspace(self) -> None:
         accounts = [{"key": "a", "title": "", "index": 1, "source": "auth.json"}]
-        titles = go.go_account_titles(accounts)
-        self.assertEqual(go._workspace_ids(accounts, titles), [""])
+        self.assertEqual(go._workspace_ids(accounts), [""])
 
-    def test_duplicate_titles_get_distinct_workspaces(self) -> None:
+    def test_workspace_ids_come_from_keys_not_titles(self) -> None:
         accounts = [
-            {"key": "a", "title": "Work", "index": 1},
-            {"key": "b", "title": "Work", "index": 2},
+            {"key": "k1", "title": "Work", "index": 1},
+            {"key": "k2", "title": "Home lab", "index": 2},
         ]
-        titles = go.go_account_titles(accounts)
-        ids = go._workspace_ids(accounts, titles)
-        self.assertEqual(ids[0], "Work")
-        self.assertRegex(ids[1], r"^Work#[0-9a-f]{6}$")
+        self.assertEqual(
+            go._workspace_ids(accounts),
+            [go.key_fingerprint("k1"), go.key_fingerprint("k2")],
+        )
+
+    def test_workspace_ids_survive_a_title_rename(self) -> None:
+        before = [
+            {"key": "k1", "title": "Work", "index": 1},
+            {"key": "k2", "title": "Home lab", "index": 2},
+        ]
+        after = [
+            {"key": "k1", "title": "Office", "index": 1},
+            {"key": "k2", "title": "Home lab", "index": 2},
+        ]
+        self.assertEqual(go._workspace_ids(before), go._workspace_ids(after))
+
+    def test_a_duplicate_key_in_a_hand_edited_file_gets_distinct_workspaces(self) -> None:
+        accounts = [
+            {"key": "k1", "title": "Work", "index": 1},
+            {"key": "k1", "title": "Copy", "index": 2},
+        ]
+        ids = go._workspace_ids(accounts)
+        self.assertEqual(ids[0], go.key_fingerprint("k1"))
+        self.assertEqual(ids[1], f"{go.key_fingerprint('k1')}#2")
+
+
+class GoAccountLayoutIdTests(unittest.TestCase):
+    def test_renaming_an_account_keeps_its_layout_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "go.conf"
+            go_accounts.save_go_accounts(
+                [
+                    {"key": "k1", "title": "Work"},
+                    {"key": "k2", "title": "Home lab"},
+                ],
+                path,
+            )
+            before = go_accounts.layout_accounts(
+                go_accounts.load_saved_accounts(path)
+            )
+            after = go_accounts.update_go_accounts(
+                [
+                    {"index": 1, "title": "Office"},
+                    {"index": 2, "title": "Home lab"},
+                ],
+                [
+                    {"index": 1, "title": "Work"},
+                    {"index": 2, "title": "Home lab"},
+                ],
+                path,
+            )
+            reloaded = go_accounts.layout_accounts(
+                go_accounts.load_saved_accounts(path)
+            )
+        self.assertEqual(after[0]["title"], "Office")
+        self.assertEqual(
+            [account["workspaceId"] for account in after],
+            [account["workspaceId"] for account in before],
+        )
+        self.assertEqual(reloaded, after)
 
 
 class GoFetchTests(unittest.TestCase):
@@ -206,7 +261,8 @@ class GoFetchTests(unittest.TestCase):
         self.assertEqual(fetch.call_count, 2)
         self.assertEqual([u["identity"]["plan"] for u in usages], ["Personal", "Work"])
         self.assertEqual(
-            [u["identity"]["workspace_id"] for u in usages], ["Personal", "Work"]
+            [u["identity"]["workspace_id"] for u in usages],
+            [go.key_fingerprint("k1"), go.key_fingerprint("k2")],
         )
 
     def test_one_failed_account_does_not_hide_the_other(self) -> None:
@@ -237,7 +293,7 @@ class GoFetchTests(unittest.TestCase):
         titles = go.go_account_titles(accounts)
         expected = [
             (title, workspace_id, go.key_fingerprint(str(account["key"])))
-            for account, title, workspace_id in zip(accounts, titles, go._workspace_ids(accounts, titles))
+            for account, title, workspace_id in zip(accounts, titles, go._workspace_ids(accounts))
         ]
         self.assertTrue(go._cache_matches(usages, expected))
 

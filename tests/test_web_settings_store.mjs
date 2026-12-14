@@ -2469,3 +2469,75 @@ test('layoutCardKeys changes when a rename keeps the go card id', () => {
     assert.deepEqual(store.layoutCards().map(card => card.id), ['claude', GO_WORK, GO_HOME, 'zai']);
     assert.notDeepEqual(layoutCardKeys(), before);
 });
+
+test('renaming a go account keeps its card layout and hidden state', async () => {
+    const work = '6ab9f1eb8f7d';
+    const home = '015f7e6bc5ae';
+    fakeGoAccountsSave([
+        {index: 1, title: 'Office', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ]);
+    hydrate(goData({
+        'hidden-accounts': [`go:${home}`],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: `go:${work}`, gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: `go:${home}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+            ],
+        }),
+    }, [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ]));
+    await store.saveGoAccounts([
+        {index: 1, title: 'Office'},
+        {index: 2, title: 'Home lab'},
+    ], null);
+    await sleep(0);
+    const card = state.layout.providers.find(provider => provider.id === `go:${work}`);
+    assert.equal(card.gaugeColumns, 2);
+    assert.equal(card.col, 1);
+    assert.equal(card.row, 2);
+    assert.deepEqual(card.order.slice(0, 2), ['7d', '5h']);
+    assert.equal(store.cardInfo(`go:${work}`).title, 'OpenCode Go · Office');
+    assert.deepEqual(state.settings['hidden-accounts'], [`go:${home}`]);
+    assert.deepEqual(store.enabledCardIds(), ['claude', `go:${work}`]);
+});
+
+test('loadState migrates title-based go layout and hidden entries once', async () => {
+    const work = '6ab9f1eb8f7d';
+    const home = '015f7e6bc5ae';
+    const accounts = [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ];
+    const serverState = goData({
+        'hidden-accounts': ['go:Home lab', 'zen:x'],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: 'go:Home_lab', gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+            ],
+        }),
+    }, accounts);
+    const log = installServer({serverState});
+    await store.loadState();
+    const persisted = JSON.parse(state.settings['popup-layout']);
+    assert.deepEqual(persisted.providers, [
+        {id: `go:${work}`, gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+        {id: `go:${home}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+    ]);
+    assert.deepEqual(state.settings['hidden-accounts'], [`go:${home}`, 'zen:x']);
+    assert.deepEqual(
+        log.finished.filter(entry => entry.path === '/api/settings')
+            .map(entry => entry.payload.key),
+        ['popup-layout', 'hidden-accounts']);
+    // The ids are fingerprints now, so a second load writes nothing.
+    const migratedState = structuredClone(serverState);
+    migratedState.settings = structuredClone(state.settings);
+    const again = installServer({serverState: migratedState});
+    await store.loadState();
+    assert.equal(again.finished.length, 0);
+});

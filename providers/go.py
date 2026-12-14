@@ -155,9 +155,10 @@ def _parse_usage_payload(payload: object) -> dict[str, dict]:
 
 
 def _api_identity(title: str = "Go", workspace_id: str = "", fingerprint: str = "") -> dict:
-    # The usage endpoint does not expose workspace/team details; the saved
-    # account title is the only identity the CLI needs.  The fingerprint lets
-    # the cache notice a replaced key without storing the key itself.
+    # The usage endpoint does not expose workspace/team details.  The saved
+    # account title is the display name; workspace_id is the key fingerprint,
+    # so layout and hidden-card ids survive a title change.  The fingerprint
+    # also lets the cache notice a replaced key without storing the key itself.
     return {
         "plan": title,
         "team_name": "",
@@ -225,7 +226,7 @@ def _fetch_account_windows(api_key: str) -> dict[str, dict]:
 def _fetch_go_usage_uncached(accounts: list[dict] | None = None) -> list[dict]:
     accounts = accounts if accounts is not None else load_go_accounts()
     titles = go_account_titles(accounts)
-    workspace_ids = _workspace_ids(accounts, titles)
+    workspace_ids = _workspace_ids(accounts)
     usages: list[dict] = []
     for account, title, workspace_id in zip(accounts, titles, workspace_ids):
         fingerprint = key_fingerprint(str(account["key"]))
@@ -287,7 +288,7 @@ def get_go_usage(browsers: list[str] | None = None) -> list[dict]:
     titles = go_account_titles(accounts)
     expected = [
         (title, workspace_id, key_fingerprint(str(account["key"])))
-        for account, title, workspace_id in zip(accounts, titles, _workspace_ids(accounts, titles))
+        for account, title, workspace_id in zip(accounts, titles, _workspace_ids(accounts))
     ]
     def fetch():
         return _fetch_go_usage_uncached(accounts)

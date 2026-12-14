@@ -6,6 +6,8 @@ import {
     LAYOUT_ID_SUFFIX_PATTERN,
     layoutToJson,
     MAX_LAYOUT_ROW,
+    migrateAccountTitleHiddenEntries,
+    migrateAccountTitleLayoutJson,
     normalizeLayoutColumns,
     normalizeMetricOrder,
     packLayout,
@@ -851,6 +853,27 @@ export function hydrate(data) {
 
 const MAX_LOAD_ATTEMPTS = 3;
 
+// Settings that still use the title-based account ids from before #45.  The
+// current ids are key fingerprints, so the saved layout entries and hidden
+// entries are renamed to the ids of the accounts the server reports.  Returns
+// the changed keys, or null when nothing needs a write.
+function accountTitleIdChanges(data) {
+    const accounts = Array.isArray(data?.goAccounts) ? data.goAccounts : [];
+    if (!accounts.length)
+        return null;
+    const settings = data.settings ?? {};
+    const savedLayout = settings['popup-layout'];
+    const layout = migrateAccountTitleLayoutJson(savedLayout, 'go', accounts);
+    const savedHidden = settings['hidden-accounts'];
+    const hidden = migrateAccountTitleHiddenEntries('go', accounts, savedHidden ?? []);
+    const changes = {};
+    if (layout !== savedLayout)
+        changes['popup-layout'] = layout;
+    if (!sameValue(hidden, savedHidden ?? []))
+        changes['hidden-accounts'] = hidden;
+    return Object.keys(changes).length ? changes : null;
+}
+
 // Fetch a server snapshot that cannot predate a queued write: wait for the
 // queue to drain first, and fetch again when a write started during the
 // request (the snapshot may miss it).  Returns null when edits keep arriving
@@ -875,8 +898,16 @@ export async function loadState() {
     emit('loading', {loading: true});
     try {
         const data = await fetchSettledState();
+        const migrated = data === null ? null : accountTitleIdChanges(data);
         if (data !== null)
             hydrate(data);
+        // Persist the one-time id migration through the normal save path, so a
+        // rejected write rolls back and reloads like any other setting.  The
+        // ids are fingerprints after this, so later title changes write none.
+        if (migrated) {
+            for (const [key, value] of Object.entries(migrated))
+                await saveSetting(key, value);
+        }
         emit('reload', {});
     } catch (error) {
         state.error = error.message;

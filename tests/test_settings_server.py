@@ -235,21 +235,21 @@ class GoAccountStoreTests(unittest.TestCase):
             self.assertEqual(store.go_accounts(), [])
             self.assertEqual(
                 store.set_go_accounts([{"key": "k1", "title": "Personal"}], []),
-                [{"index": 1, "title": "Personal", "workspaceId": "Personal"}],
+                [{"index": 1, "title": "Personal", "workspaceId": go_accounts.key_fingerprint("k1")}],
             )
             self.assertEqual(
                 store.set_go_accounts([{"index": 1, "title": "Work"}, {"key": "k2"}],
                     [{"index": 1, "title": "Personal"}]),
                 [
-                    {"index": 1, "title": "Work", "workspaceId": "Work"},
-                    {"index": 2, "title": "Go", "workspaceId": "Go"},
+                    {"index": 1, "title": "Work", "workspaceId": go_accounts.key_fingerprint("k1")},
+                    {"index": 2, "title": "Go", "workspaceId": go_accounts.key_fingerprint("k2")},
                 ],
             )
             self.assertEqual(
                 store.go_accounts(),
                 [
-                    {"index": 1, "title": "Work", "workspaceId": "Work"},
-                    {"index": 2, "title": "Go", "workspaceId": "Go"},
+                    {"index": 1, "title": "Work", "workspaceId": go_accounts.key_fingerprint("k1")},
+                    {"index": 2, "title": "Go", "workspaceId": go_accounts.key_fingerprint("k2")},
                 ],
             )
             text = (directory / "go.conf").read_text(encoding="utf-8")
@@ -347,7 +347,7 @@ class GoAccountStoreTests(unittest.TestCase):
                 store.set_go_accounts([], [{"index": 1, "title": "B"}])
             self.assertEqual(
                 store.set_go_accounts([{"index": 1, "title": "C"}], [{"index": 1, "title": "A"}]),
-                [{"index": 1, "title": "C", "workspaceId": "C"}],
+                [{"index": 1, "title": "C", "workspaceId": go_accounts.key_fingerprint("k1")}],
             )
 
     def test_account_limit_is_enforced(self) -> None:
