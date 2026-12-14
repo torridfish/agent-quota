@@ -249,7 +249,7 @@ The session key is the value of the `sessionKey` cookie for claude.ai in the bro
 
 A session key that belongs to more than one organization shows the first organization listed by Claude, so one account makes one card.
 
-Each key becomes its own card. `CLAUDE_TITLE_<n>` is the card title and must be unique; without it the first free `Claude N` is used. With no saved keys the provider keeps the original behaviour and reads the cookies of the signed-in browser. The GNOME settings page (**Providers → Claude**) adds, renames and removes these accounts, and the same Show switch, Layout page and card rules as OpenCode Go apply. A card's layout follows the session key, so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing the key gives it a new card.
+Each key becomes its own card. `CLAUDE_TITLE_<n>` is the card title and must be unique; without it the first free `Claude N` is used. With no saved keys the provider keeps the original behaviour and reads the cookies of the signed-in browser. `agent-quota setup`, or **Providers → Claude** in the GNOME settings page, adds, renames and removes these accounts, and the same Show switch, Layout page and card rules as OpenCode Go apply. A card's layout follows the session key, so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing the key gives it a new card.
 
 ### OpenCode Zen workspace
 

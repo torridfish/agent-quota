@@ -445,13 +445,20 @@ def _fetch_session_account_usage(
                     fatal_unauthorized=True,
                     deadline_at=deadline_at,
                 )
+                # HTTP 200 with a null or empty JSON body is not usable usage:
+                # treating it as success would print a plan with no windows
+                # and exit 0.  The browser path keeps its historical leniency.
+                if not isinstance(usage_data, dict) or not usage_data:
+                    raise RuntimeError("Claude usage returned an invalid response")
+                if not isinstance(account_data, dict):
+                    raise RuntimeError("Claude account returned an invalid response")
                 return {
                     "organizations": organizations_data
                     if isinstance(organizations_data, list)
                     else [],
-                    "account": account_data if isinstance(account_data, dict) else {},
+                    "account": account_data,
                     "organization_id": org_id,
-                    "usage": usage_data if isinstance(usage_data, dict) else {},
+                    "usage": usage_data,
                 }
             except (_FatalClaudeAuthError, _AccountTimeout):
                 raise
@@ -577,18 +584,30 @@ def _start_account_fetch_locked(
     session_key: str, deadline_at: float
 ) -> _AccountFetch:
     """Start one account fetch; the caller holds _ACCOUNT_FETCHES_LOCK."""
+    fingerprint = key_fingerprint(session_key)
     fetch = _AccountFetch()
-    _ACCOUNT_FETCHES[key_fingerprint(session_key)] = fetch
+    _ACCOUNT_FETCHES[fingerprint] = fetch
     fetch.thread = threading.Thread(
         target=_run_fetch_thread,
         args=(session_key, deadline_at, fetch),
         daemon=True,
     )
-    fetch.thread.start()
+    try:
+        fetch.thread.start()
+    except BaseException:
+        # A failed start would otherwise leave a permanently unfinished entry
+        # that every later refresh reuses.
+        if _ACCOUNT_FETCHES.get(fingerprint) is fetch:
+            del _ACCOUNT_FETCHES[fingerprint]
+        raise
     return fetch
 
 
-def _fetch_session_usages_uncached(accounts: list[dict] | None = None) -> list[dict]:
+def _fetch_session_usages_uncached(
+    accounts: list[dict] | None = None,
+    deadline_at: float | None = None,
+    deadline_seconds: float | None = None,
+) -> list[dict]:
     """Fetch every saved account concurrently, under one internal deadline.
 
     Accounts run in parallel, so one slow key cannot delay the others past the
@@ -606,8 +625,14 @@ def _fetch_session_usages_uncached(accounts: list[dict] | None = None) -> list[d
     fingerprints = [key_fingerprint(str(account["key"])) for account in accounts]
     entries = list(zip(accounts, titles, workspace_ids, fingerprints))
 
-    deadline_seconds = _account_deadline()
-    deadline_at = time.monotonic() + deadline_seconds
+    if deadline_seconds is None:
+        deadline_seconds = (
+            _account_deadline()
+            if deadline_at is None
+            else max(0.0, deadline_at - time.monotonic())
+        )
+    if deadline_at is None:
+        deadline_at = time.monotonic() + deadline_seconds
     timeout_label = f"timed out after {deadline_seconds:g}s"
 
     pending: dict[int, _AccountFetch] = {}
@@ -686,16 +711,37 @@ def _get_session_usages(accounts: list[dict]) -> list[dict]:
         )
     ]
 
+    # The budget starts before the cache wait: a held .updating marker must
+    # not consume the whole deadline and leave the orchestrator with only its
+    # generic timeout card.  The marker wait gets at most half the budget, so
+    # a healthy account still has time to answer.
+    deadline_seconds = _account_deadline()
+    deadline_at = time.monotonic() + deadline_seconds
+
+    def wait_budget() -> float:
+        remaining = max(0.0, deadline_at - time.monotonic())
+        return min(deadline_seconds / 2, remaining)
+
     def fetch():
-        return _fetch_session_usages_uncached(accounts)
+        return _fetch_session_usages_uncached(
+            accounts, deadline_at=deadline_at, deadline_seconds=deadline_seconds
+        )
 
     data = get_cached_or_fetch(
-        ACCOUNTS_CACHE_NAME, fetch, ttl=CACHE_TTL, ttl_for=_ttl_for
+        ACCOUNTS_CACHE_NAME,
+        fetch,
+        ttl=CACHE_TTL,
+        ttl_for=_ttl_for,
+        wait_timeout=wait_budget(),
     )
     if not _cache_matches(data, expected):
         # Accounts, titles or keys changed since the cache was written.
         data = get_cached_or_fetch(
-            ACCOUNTS_CACHE_NAME, fetch, ttl=0, ttl_for=_ttl_for
+            ACCOUNTS_CACHE_NAME,
+            fetch,
+            ttl=0,
+            ttl_for=_ttl_for,
+            wait_timeout=wait_budget(),
         )
     return data
 

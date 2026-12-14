@@ -728,6 +728,55 @@ class ClaudeConcurrencyTests(unittest.TestCase):
         self.assertEqual(statuses[1].state, "net_err")
         self.assertIn("timed out", statuses[1].error)
 
+    def test_a_held_cache_lock_keeps_the_healthy_card(self) -> None:
+        import agent_quota
+
+        accounts = self._accounts("locked-")
+        release = threading.Event()
+
+        def fetch(key: str, _deadline_at=None) -> dict:
+            if key == "locked-2":
+                release.wait(10)
+            return self._usage()
+
+        provider = _Provider(
+            name="Claude",
+            mode="usage",
+            fetch=agent_quota._fetch_claude,
+            adapt=lambda item: [Metric("5h", "90%", 90, is_remaining=True)],
+            plan=lambda item: item["identity"]["plan"],
+            user=lambda item: "Unknown",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            # Another process is updating the account cache right now.
+            (cache_dir / "claude-accounts.updating").write_text("", encoding="utf-8")
+            try:
+                with mock.patch.object(common, "CACHE_DIR", cache_dir), \
+                        mock.patch.object(
+                            claude, "load_claude_accounts", return_value=accounts
+                        ), mock.patch.object(
+                            claude, "_fetch_session_account_usage", side_effect=fetch
+                        ):
+                    statuses = agent_quota.fetch_all(
+                        {"claude": provider}, None, timeout=0.05
+                    )
+                    release.set()
+                    if len(statuses) == 1 and not statuses[0].workspace_id:
+                        # Pre-fix the provider is still waiting on the cache
+                        # marker after the outer timeout.  Let it finish under
+                        # the mock, so this probe never makes real requests.
+                        time.sleep(3.5)
+            finally:
+                release.set()
+        self.assertEqual(
+            [(status.workspace_id, status.state) for status in statuses],
+            [
+                (claude.key_fingerprint("locked-1"), "ok"),
+                (claude.key_fingerprint("locked-2"), "net_err"),
+            ],
+        )
+
     def test_the_original_50ms_deadline_keeps_the_healthy_card(self) -> None:
         import agent_quota
 
@@ -857,6 +906,64 @@ class ClaudeConcurrencyTests(unittest.TestCase):
         self.assertEqual(calls.count(claude.ORGANIZATIONS_URL), 1)
 
 
+class ClaudeMalformedResponseTests(unittest.TestCase):
+    def _session(self, usage_body: object) -> SimpleNamespace:
+        class Response:
+            status_code = 200
+
+            def __init__(self, body: object) -> None:
+                self._body = body
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> object:
+                return self._body
+
+        class Session:
+            def __init__(self, impersonate=None) -> None:
+                self.impersonate = impersonate
+                self.cookies: dict = {}
+
+            def get(self, url: str, **_kwargs) -> Response:
+                if url == claude.ORGANIZATIONS_URL:
+                    return Response([{"uuid": "org-1"}])
+                if url == claude.ACCOUNT_URL:
+                    return Response({"full_name": "Ada"})
+                if url.endswith("/usage"):
+                    return Response(usage_body)
+                return Response({})
+
+        return SimpleNamespace(Session=Session)
+
+    def test_a_null_usage_body_is_an_error(self) -> None:
+        with mock.patch.object(claude, "requests", self._session(None)):
+            with self.assertRaisesRegex(RuntimeError, "invalid response"):
+                claude._fetch_session_account_usage("k1")
+
+    def test_a_null_usage_body_exits_non_zero(self) -> None:
+        accounts = [{"key": "null-exit", "title": "Bad", "index": 1}]
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(claude, "requests", self._session(None)), \
+                mock.patch.object(
+                    claude, "load_claude_accounts", return_value=accounts
+                ), mock.patch.object(common, "CACHE_DIR", Path(tmp)), \
+                mock.patch.object(sys, "argv", ["claude"]), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                claude.main()
+        self.assertNotEqual(raised.exception.code, 0)
+
+    def test_a_null_usage_body_fails_the_cli(self) -> None:
+        accounts = [{"key": "null-usage", "title": "Bad", "index": 1}]
+        with mock.patch.object(claude, "requests", self._session(None)):
+            usages = claude._fetch_session_usages_uncached(accounts)
+        output = io.StringIO()
+        with mock.patch("sys.stdout", output):
+            self.assertFalse(claude.print_cli(usages))
+        self.assertIn("invalid response", output.getvalue())
+
+
 class ClaudeCachePermissionTests(unittest.TestCase):
     def test_rewriting_an_existing_permissive_cache_makes_it_private(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -870,6 +977,50 @@ class ClaudeCachePermissionTests(unittest.TestCase):
                 )
             mode = cache.stat().st_mode
         self.assertEqual(mode & 0o777, 0o600)
+
+
+class ClaudeWorkerStartupTests(unittest.TestCase):
+    def test_a_thread_start_failure_leaves_no_registry_entry(self) -> None:
+        accounts = [{"key": "startup-fail", "title": "X", "index": 1}]
+        with mock.patch.object(
+            claude.threading.Thread, "start", side_effect=RuntimeError("no thread")
+        ):
+            with self.assertRaises(RuntimeError):
+                claude._fetch_session_usages_uncached(accounts)
+        with claude._ACCOUNT_FETCHES_LOCK:
+            self.assertEqual(claude._ACCOUNT_FETCHES, {})
+
+
+class ClaudeCacheUpgradeTests(unittest.TestCase):
+    def test_a_cache_hit_tightens_a_loose_cache_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache = cache_dir / "claude-accounts.json"
+            cache.write_text("[]", encoding="utf-8")
+            os.chmod(cache, 0o664)
+            with mock.patch.object(common, "CACHE_DIR", cache_dir):
+                common.get_cached_or_fetch(
+                    "claude-accounts", lambda: [{"workspace_id": "x"}], ttl=60
+                )
+            mode = cache.stat().st_mode
+        self.assertEqual(mode & 0o777, 0o600)
+
+    def test_a_failed_fchmod_does_not_write_sensitive_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache = cache_dir / "claude-accounts.json"
+            cache.write_text("old", encoding="utf-8")
+            os.chmod(cache, 0o664)
+            with mock.patch.object(common, "CACHE_DIR", cache_dir), \
+                    mock.patch.object(
+                        common.os, "fchmod", side_effect=OSError("no fchmod")
+                    ):
+                data = common.get_cached_or_fetch(
+                    "claude-accounts", lambda: ["secret"], ttl=0
+                )
+            text = cache.read_text(encoding="utf-8")
+        self.assertEqual(data, ["secret"])
+        self.assertEqual(text, "old")
 
 
 class ClaudeCliTests(unittest.TestCase):
@@ -909,6 +1060,46 @@ class ClaudeCliTests(unittest.TestCase):
             claude, "get_claude_usage", return_value=[self._failed(), self._ok()]
         ), mock.patch("sys.stdout", io.StringIO()):
             claude.main()
+
+
+class ClaudeSetupPromptTests(unittest.TestCase):
+    def _run(self, answers: list[str]) -> mock.Mock:
+        from agent_quota import _maybe_prompt_for_claude_accounts
+
+        with mock.patch.object(
+            claude_accounts, "load_saved_accounts", return_value=[]
+        ), mock.patch.object(claude_accounts, "save_claude_accounts") as save, \
+                mock.patch("agent_quota.Confirm.ask", return_value=True), \
+                mock.patch("agent_quota.Prompt.ask", side_effect=answers):
+            _maybe_prompt_for_claude_accounts(mock.Mock())
+        return save
+
+    def test_prompt_collects_named_accounts(self) -> None:
+        save = self._run(["k1", "", "k2", "Work", ""])
+        save.assert_called_once_with(
+            [
+                {"key": "k1", "title": "Claude"},
+                {"key": "k2", "title": "Work"},
+            ]
+        )
+
+    def test_duplicate_title_is_asked_again(self) -> None:
+        save = self._run(["k1", "Work", "k2", "Work", "Personal", ""])
+        save.assert_called_once_with(
+            [
+                {"key": "k1", "title": "Work"},
+                {"key": "k2", "title": "Personal"},
+            ]
+        )
+
+    def test_duplicate_key_is_asked_again(self) -> None:
+        save = self._run(["k1", "", "k1", "k2", "", ""])
+        save.assert_called_once_with(
+            [
+                {"key": "k1", "title": "Claude"},
+                {"key": "k2", "title": "Claude 2"},
+            ]
+        )
 
 
 if __name__ == "__main__":

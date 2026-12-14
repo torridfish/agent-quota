@@ -41,11 +41,26 @@ def _effective_ttl(ttl: int, ttl_for: Callable[[object], int] | None, data: obje
         return ttl
 
 
+def _tighten_cache_mode(path: Path) -> None:
+    """Best-effort 0600 on an existing cache file.
+
+    Older releases created cache files with the process umask, so a hit on an
+    upgraded machine should tighten the file it already trusts.
+    """
+    try:
+        if path.stat().st_mode & 0o077:
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def get_cached_or_fetch(
     cache_name: str,
     fetch_func: Callable[[], T],
     ttl: int = CACHE_TTL,
     ttl_for: Callable[[T], int] | None = None,
+    *,
+    wait_timeout: float | None = None,
 ) -> T:
     """
     Get data from cache if fresh, otherwise fetch and cache.
@@ -60,6 +75,10 @@ def get_cached_or_fetch(
         ttl_for: Optional per-entry TTL. Called with the cached value; the
             smaller of it and `ttl` decides freshness. Used for results that
             should expire sooner, such as an error that deserves a retry.
+        wait_timeout: Optional bound in seconds on the wait for another
+            process's .updating marker.  None keeps the historical wait (up
+            to 3 s).  A caller with a short overall budget passes what it can
+            spare, so the marker wait cannot consume the whole deadline.
 
     Returns:
         Cached or freshly fetched data
@@ -71,6 +90,7 @@ def get_cached_or_fetch(
 
     # Check if cache is fresh
     if cache_file.exists():
+        _tighten_cache_mode(cache_file)
         cache_age = time.time() - cache_file.stat().st_mtime
         cached: T | None = None
         loaded = False
@@ -91,9 +111,21 @@ def get_cached_or_fetch(
         update_age = time.time() - updating_file.stat().st_mtime
         # If update marker is older than 5 seconds, assume stale and proceed
         if update_age < 5:
-            # Wait briefly for the other process to finish
-            for _ in range(6):  # Wait up to 3 seconds (6 * 0.5s)
-                time.sleep(0.5)
+            wait_deadline = (
+                None
+                if wait_timeout is None
+                else time.monotonic() + max(0.0, wait_timeout)
+            )
+            # Wait briefly for the other process to finish (at most 3 s, and
+            # no longer than the caller's wait_timeout).
+            for _ in range(6):  # 6 * 0.5s
+                sleep_for = 0.5
+                if wait_deadline is not None:
+                    remaining = wait_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    sleep_for = min(sleep_for, remaining)
+                time.sleep(sleep_for)
                 if cache_file.exists():
                     cache_age = time.time() - cache_file.stat().st_mtime
                     try:
@@ -101,6 +133,7 @@ def get_cached_or_fetch(
                             waiting_data = json.load(f)
                     except Exception:
                         continue
+                    _tighten_cache_mode(cache_file)
                     effective_ttl = _effective_ttl(ttl, ttl_for, waiting_data)
                     # A forced refresh (ttl=0) never accepts the other
                     # process's cache; it waits, then fetches itself.
@@ -119,16 +152,26 @@ def get_cached_or_fetch(
         data = fetch_func()
 
         # Save to cache.  The payload holds account identities (plan, user,
-        # workspace ids) and, transiently, provider error text, so pin the
-        # file private.  O_CREAT's mode only applies to new files, so an
-        # upgrade must also fix a cache an older release left permissive.
+        # workspace ids) and, transiently, provider error text, so the file
+        # must be private.  O_CREAT's mode only applies to new files, so an
+        # existing cache is tightened before it is truncated; if the mode
+        # cannot be pinned, write nothing rather than expose the payload.
         try:
-            with open(cache_file, 'w') as f:
+            descriptor = os.open(cache_file, os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
                 try:
-                    os.fchmod(f.fileno(), 0o600)
-                except (AttributeError, OSError):
+                    os.fchmod(descriptor, 0o600)
+                except AttributeError:  # pragma: no cover - non-Unix
+                    os.chmod(cache_file, 0o600)
+                os.ftruncate(descriptor, 0)
+                with os.fdopen(descriptor, 'w') as f:
+                    json.dump(data, f)
+            except BaseException:
+                try:
+                    os.close(descriptor)
+                except OSError:
                     pass
-                json.dump(data, f)
+                raise
         except Exception:
             # Failed to save cache, but we have the data
             pass

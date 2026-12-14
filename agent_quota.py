@@ -1263,9 +1263,9 @@ def _maybe_prompt_for_go_accounts(console: Console) -> None:
             break
         # Same first-free default as the display layer, so leaving it blank
         # never creates a duplicate title.
-        default_title = account_titles([
-            *accounts, {"title": "", "index": number}
-        ])[-1]
+        default_title = account_titles(
+            [*accounts, {"title": "", "index": number}]
+        )[-1]
         used = {account["title"] for account in accounts}
         while True:
             try:
@@ -1294,6 +1294,96 @@ def _maybe_prompt_for_go_accounts(console: Console) -> None:
         console.print(f"  [red]✗[/] {exc}")
         return
     console.print(f"  [green]✓ saved[/] [dim]{GO_CONFIG_PATH}[/]")
+
+
+def _maybe_prompt_for_claude_accounts(console: Console) -> None:
+    """Prompt for one or more Claude session keys, each with a card title."""
+    from claude_accounts import (
+        CLAUDE_CONFIG_PATH,
+        MAX_ACCOUNTS,
+        account_titles,
+        check_title,
+        load_saved_accounts,
+        save_claude_accounts,
+    )
+
+    try:
+        saved = load_saved_accounts()
+    except (OSError, UnicodeDecodeError) as exc:
+        console.print(f"  [red]✗[/] could not read claude.conf: {exc}")
+        return
+    if saved:
+        console.print(
+            f"  [dim]Saved Claude accounts: {', '.join(account_titles(saved))}[/]"
+        )
+
+    if not Confirm.ask(
+        "  Replace all saved Claude session keys? "
+        "(the signed-in browser account is used when none are saved)",
+        default=False,
+    ):
+        return
+
+    accounts: list[dict] = []
+    console.print(
+        "  [dim]Enter each session key and a title. Leave the key blank to finish.[/]"
+    )
+    while len(accounts) < MAX_ACCOUNTS:
+        number = len(accounts) + 1
+        used_keys = {account["key"] for account in accounts}
+        while True:
+            key = Prompt.ask(
+                f"  Session key {number}",
+                password=True,
+                default="",
+                show_default=False,
+            ).strip()
+            if not key:
+                break
+            if key in used_keys:
+                console.print("  [red]✗[/] this session key is already entered")
+                continue
+            try:
+                toml_edit.check_secret_value(key)
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+                continue
+            break
+        if not key:
+            break
+        # Same first-free default as the display layer, so leaving it blank
+        # never creates a duplicate title.
+        default_title = account_titles(
+            [*accounts, {"title": "", "index": number}]
+        )[-1]
+        used = {account["title"] for account in accounts}
+        while True:
+            try:
+                title = check_title(
+                    Prompt.ask(f"  Title {number}", default=default_title)
+                ) or default_title
+                if title in used:
+                    raise ValueError(f"title already used: {title}")
+                break
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+        accounts.append({"key": key, "title": title})
+
+    if not accounts and not saved:
+        console.print("  [yellow]No change.[/]")
+        return
+    if not accounts and not Confirm.ask(
+        "  Remove all saved Claude accounts?", default=False
+    ):
+        console.print("  [yellow]No change.[/]")
+        return
+
+    try:
+        save_claude_accounts(accounts)
+    except (ConfigError, OSError, ValueError) as exc:
+        console.print(f"  [red]✗[/] {exc}")
+        return
+    console.print(f"  [green]✓ saved[/] [dim]{CLAUDE_CONFIG_PATH}[/]")
 
 
 def _maybe_prompt_for_gemini_labels(console: Console) -> None:
@@ -1389,6 +1479,8 @@ def run_setup() -> int:
             enabled.append(key)
             if key == "go":
                 _maybe_prompt_for_go_accounts(console)
+            elif key == "claude":
+                _maybe_prompt_for_claude_accounts(console)
             elif key == "gemini":
                 _maybe_prompt_for_gemini_labels(console)
             else:
