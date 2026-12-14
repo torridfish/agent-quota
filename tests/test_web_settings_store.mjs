@@ -1276,25 +1276,32 @@ test('a placeholder card dragged right keeps the column its widened span needs',
 test('desktop expansion reserves one scaled column before the removal zone', () => {
     const workspace = {left: 0, right: 800, top: 0, bottom: 600};
     const tray = {left: 816, right: 1100, top: 0, bottom: 600};
+    // Start near the right edge. Crossing the tray margin before the card
+    // snaps must not briefly switch the drop action to removal.
+    for (let x = 785; x <= 881; x++) {
+        const drop = cardDropColumns(3, 2, 1, x - 785, 80);
+        assert.equal(drop.columns, x < 825 ? 3 : 4);
+        assert.equal(removalDropTarget(x, 300, tray, workspace, 3, 80), x > 880, `x=${x}`);
+    }
     // A scaled 80px column at 75% leaves room to drag through the gap.
-    assert.equal(removalDropTarget(844, 300, tray, workspace, 60), false);
-    assert.equal(removalDropTarget(860, 300, tray, workspace, 60), false);
-    assert.equal(removalDropTarget(861, 300, tray, workspace, 60), true);
+    assert.equal(removalDropTarget(844, 300, tray, workspace, 3, 60), false);
+    assert.equal(removalDropTarget(860, 300, tray, workspace, 3, 60), false);
+    assert.equal(removalDropTarget(861, 300, tray, workspace, 3, 60), true);
     // When the grid cannot expand, keep the normal tray margin.
-    assert.equal(removalDropTarget(807, 300, tray, workspace), false);
-    assert.equal(removalDropTarget(808, 300, tray, workspace), true);
-    assert.equal(removalDropTarget(816, 300, tray, workspace), true);
+    assert.equal(removalDropTarget(807, 300, tray, workspace, 5, 60), false);
+    assert.equal(removalDropTarget(808, 300, tray, workspace, 5, 60), true);
+    assert.equal(removalDropTarget(816, 300, tray, workspace, 5, 60), true);
 });
 
 test('a card dragged just past a full-width canvas extends instead of removing', () => {
     // The canvas fills the workspace: both right edges line up at x=800.
     const workspaceRect = {left: 0, right: 800, top: 0, bottom: 600};
     const trayRect = {left: 0, right: 800, top: 650, bottom: 750};
-    assert.equal(removalDropTarget(400, 300, trayRect, workspaceRect), false, 'inside the canvas');
-    assert.equal(removalDropTarget(830, 300, trayRect, workspaceRect), false, 'just past the right edge still extends');
-    assert.equal(removalDropTarget(841, 300, trayRect, workspaceRect), true, 'past the 36px margin removes');
-    assert.equal(removalDropTarget(400, 700, trayRect, workspaceRect), true, 'over the tray removes');
-    assert.equal(removalDropTarget(400, 642, trayRect, workspaceRect), true, 'inside the tray margin removes');
+    assert.equal(removalDropTarget(400, 300, trayRect, workspaceRect, 3, 80), false, 'inside the canvas');
+    assert.equal(removalDropTarget(830, 300, trayRect, workspaceRect, 3, 80), false, 'just past the right edge still extends');
+    assert.equal(removalDropTarget(841, 300, trayRect, workspaceRect, 3, 80), true, 'past the 36px margin removes');
+    assert.equal(removalDropTarget(400, 700, trayRect, workspaceRect, 3, 80), true, 'over the tray removes');
+    assert.equal(removalDropTarget(400, 642, trayRect, workspaceRect, 3, 80), true, 'inside the tray margin removes');
 });
 
 test('saveLayoutColumns writes the repacked layout and the setting in one request', async () => {

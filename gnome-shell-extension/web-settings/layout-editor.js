@@ -47,6 +47,12 @@ import {
 // (hydrate) starts it over.
 const history = createEditHistory();
 subscribe('reload', () => history.reset());
+// A failed sequence can end at its original width, so comparing the final
+// snapshot alone cannot identify all undone or rejected writes.
+subscribe('rollback', ({key}) => {
+    if (!key || key === 'layout-columns')
+        history.reset();
+});
 
 function clamp(value, lower, upper) {
     return Math.max(lower, Math.min(upper, value));
@@ -203,8 +209,9 @@ function isInsideRect(clientX, clientY, rect, margin = 0) {
 }
 
 // On desktop the tray sits beside the grid. Reserve one scaled column
-// for expansion before treating a horizontal drag as a removal.
-export function removalDropTarget(clientX, clientY, trayRect, workspaceRect, expansionPitch = 0) {
+// for expansion from the start of the drag, before the first column snaps.
+export function removalDropTarget(clientX, clientY, trayRect, workspaceRect, columns, scaledPitch) {
+    const expansionPitch = columns < MAX_LAYOUT_COLUMNS ? scaledPitch : 0;
     if (trayRect.left >= workspaceRect.right && clientX >= workspaceRect.right
         && clientX <= workspaceRect.right + expansionPitch
         && clientY >= workspaceRect.top && clientY <= workspaceRect.bottom)
@@ -501,7 +508,8 @@ export function renderLayout(container) {
             const delta = Math.round((move.clientX - event.clientX) / (pitch * scale));
             columns = clamp(layout.columns + delta, 1, MAX_LAYOUT_COLUMNS);
             const left = rect.left + (columns - layout.columns) * pitch * scale;
-            guide.style.left = `${Math.min(left, window.innerWidth - rect.width)}px`;
+            const minLeft = Math.max(0, workspace.getBoundingClientRect().left);
+            guide.style.left = `${clamp(left, minLeft, window.innerWidth - rect.width)}px`;
             showWidth(columns);
         }, cancelled => {
             guide.remove();
@@ -559,7 +567,7 @@ export function renderLayout(container) {
             const workspaceRect = workspace.getBoundingClientRect();
             const drop = cardDropColumns(layout.columns, gridProvider.col, spanAt, dx, pitch);
             overTray = removalDropTarget(moveEvent.clientX, moveEvent.clientY, trayRect, workspaceRect,
-                drop.columns > layout.columns ? pitch * scale : 0);
+                layout.columns, pitch * scale);
             tray.classList.toggle('drop-remove', overTray);
             card.classList.toggle('will-remove', overTray);
             if (overTray) {
