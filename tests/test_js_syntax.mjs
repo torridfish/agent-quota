@@ -53,7 +53,8 @@ function importSpecifiers(source) {
                 continue;
             if (next.type === 'punct' && next.value === '(') {
                 const argument = tokens[i + 2];
-                if (argument?.type === 'string')
+                if (argument?.type === 'string'
+                    || (argument?.type === 'template' && argument.value !== null))
                     specifiers.push(argument.value);
                 continue;
             }
@@ -94,15 +95,26 @@ function fromSpecifier(tokens, start) {
 
 function scanTokens(source) {
     const tokens = [];
-    let previous = null;
-    let i = 0;
+    const state = {previous: null};
     const push = token => {
         tokens.push(token);
-        previous = token;
+        state.previous = token;
     };
-    const regexAllowed = () => previous === null
+    scanCode(source, 0, push, state, false);
+    return tokens;
+}
+
+function regexAllowed(previous) {
+    return previous === null
         || (previous.type === 'punct' && REGEX_PRECEDING_PUNCTUATION.has(previous.value))
         || (previous.type === 'word' && REGEX_PRECEDING_WORDS.has(previous.value));
+}
+
+// Pushes tokens for executable code. With stopAtBrace, the scan stops at the
+// `}` that closes a template substitution and returns the index after it.
+function scanCode(source, start, push, state, stopAtBrace) {
+    let depth = 0;
+    let i = start;
     while (i < source.length) {
         const char = source[i];
         if (/\s/.test(char)) {
@@ -126,11 +138,10 @@ function scanTokens(source) {
             continue;
         }
         if (char === '`') {
-            i = skipTemplate(source, i);
-            push({type: 'template'});
+            i = scanTemplate(source, i, push, state);
             continue;
         }
-        if (char === '/' && regexAllowed()) {
+        if (char === '/' && regexAllowed(state.previous)) {
             i = skipRegex(source, i);
             push({type: 'regex'});
             continue;
@@ -143,10 +154,17 @@ function scanTokens(source) {
             i = end;
             continue;
         }
+        if (stopAtBrace && char === '{') {
+            depth += 1;
+        } else if (stopAtBrace && char === '}') {
+            if (depth === 0)
+                return i + 1;
+            depth -= 1;
+        }
         push({type: 'punct', value: char});
         i += 1;
     }
-    return tokens;
+    return i;
 }
 
 const REGEX_PRECEDING_PUNCTUATION = new Set([
@@ -172,47 +190,31 @@ function skipQuoted(source, start) {
     return i;
 }
 
-function skipTemplate(source, start) {
+// Pushes a template token, with its cooked value when it has no
+// substitutions. A template used as a dynamic import argument is then a
+// static module specifier. Any ${...} expression is tokenized as executable
+// code, so an import inside it is not lost with the template text.
+function scanTemplate(source, start, push, state) {
     let i = start + 1;
-    while (i < source.length) {
-        if (source[i] === '\\') {
-            i += 2;
-        } else if (source[i] === '`') {
-            return i + 1;
-        } else if (source[i] === '$' && source[i + 1] === '{') {
-            i = skipTemplateExpression(source, i + 2);
-        } else {
-            i += 1;
-        }
-    }
-    return i;
-}
-
-function skipTemplateExpression(source, start) {
-    let depth = 1;
-    let i = start;
+    let value = '';
+    let hasSubstitution = false;
     while (i < source.length) {
         const char = source[i];
         if (char === '\\') {
+            value += source[i + 1] ?? '';
             i += 2;
-        } else if (char === '"' || char === "'") {
-            i = skipQuoted(source, i);
         } else if (char === '`') {
-            i = skipTemplate(source, i);
-        } else if (char === '/' && source[i + 1] === '/') {
-            const end = source.indexOf('\n', i);
-            i = end < 0 ? source.length : end;
-        } else if (char === '/' && source[i + 1] === '*') {
-            const end = source.indexOf('*/', i + 2);
-            i = end < 0 ? source.length : end + 2;
+            i += 1;
+            break;
+        } else if (char === '$' && source[i + 1] === '{') {
+            hasSubstitution = true;
+            i = scanCode(source, i + 2, push, state, true);
         } else {
-            if (char === '{')
-                depth += 1;
-            else if (char === '}' && --depth === 0)
-                return i + 1;
+            value += char;
             i += 1;
         }
     }
+    push({type: 'template', value: hasSubstitution ? null : value});
     return i;
 }
 
@@ -249,6 +251,53 @@ function withoutTrailingSeparator(path) {
 
 function isWithin(root, path) {
     return path === root || path.startsWith(root + sep);
+}
+
+// Python source with comments removed, but strings and docstrings kept. The
+// route scan must not read a route out of a comment, and a `}` inside a
+// comment must not cut the route-set literal short.
+function stripPythonComments(source) {
+    let result = '';
+    let i = 0;
+    while (i < source.length) {
+        const char = source[i];
+        if (char === '#') {
+            const end = source.indexOf('\n', i);
+            i = end < 0 ? source.length : end;
+            continue;
+        }
+        if (char === '"' || char === "'") {
+            const delimiter = source.startsWith(char.repeat(3), i) ? char.repeat(3) : char;
+            let end = i + delimiter.length;
+            while (end < source.length) {
+                if (source[end] === '\\') {
+                    end += 2;
+                } else if (source.startsWith(delimiter, end)) {
+                    end += delimiter.length;
+                    break;
+                } else {
+                    end += 1;
+                }
+            }
+            result += source.slice(i, end);
+            i = end;
+            continue;
+        }
+        result += char;
+        i += 1;
+    }
+    return result;
+}
+
+// Routes of the one set in Handler.do_GET that maps to files next to
+// web-settings/. `[^}]*` keeps the match inside that one set, so routes of an
+// earlier handler cannot leak in.
+function parentDirectoryRoutes(serverSource) {
+    const routes = stripPythonComments(serverSource).match(
+        /if route in (\{[^}]*\}):\s*\n\s*self\._static\(self\.app\.web_dir\.parent/,
+    );
+    assert.ok(routes, 'the parent-directory route set was not found in settings_server.py');
+    return new Set([...routes[1].matchAll(/"\/([^"]+)"/g)].map(match => match[1]));
 }
 
 test('the search finds the extension and the settings page', () => {
@@ -311,16 +360,52 @@ test('the settings page module graph links and runs', async () => {
     }
 });
 
+test('the import scan reads dynamic imports in template expressions and template specifiers', () => {
+    assert.deepEqual(
+        importSpecifiers("if (false) `${import('../probe.js')}`;"),
+        ['../probe.js'],
+        'a dynamic import inside a template substitution was not found',
+    );
+    assert.deepEqual(
+        importSpecifiers('if (false) import(`../probe.js`);'),
+        ['../probe.js'],
+        'a template literal without substitutions was not read as a module specifier',
+    );
+    assert.deepEqual(
+        importSpecifiers('if (false) import(`\\../probe.js`);'),
+        ['../probe.js'],
+        'an escape in a template specifier was not cooked',
+    );
+    assert.deepEqual(
+        importSpecifiers('import(`../${name}.js`);'),
+        [],
+        'a template with substitutions is not a static module specifier',
+    );
+});
+
+test('the route scan reads one handler set and ignores comments and other handlers', () => {
+    const source = [
+        'if route in {"/", "/index.html", "/layout-model.js"}:',
+        '    self._static(self.app.web_dir / "index.html", self.app.web_dir)',
+        'if route in {',
+        '    "/meter-layout.js",',
+        '    # "/layout-model.js",',
+        '    "/reset-display.js",  # served above',
+        '}:',
+        '    self._static(self.app.web_dir.parent / route.removeprefix("/"), self.app.web_dir.parent)',
+    ].join('\n');
+    const served = parentDirectoryRoutes(source);
+    assert.ok(served.has('meter-layout.js'), 'the parent-directory route is missing');
+    assert.ok(served.has('reset-display.js'), 'a route with a trailing comment is missing');
+    assert.ok(
+        !served.has('layout-model.js'),
+        'a route from another handler or a comment was treated as served',
+    );
+});
+
 test('the settings server serves each parent-directory module that the page imports', () => {
     const server = readFileSync(new URL('settings_server.py', extensionDir), 'utf8');
-    // The route set in Handler.do_GET that maps to files next to web-settings/.
-    // Comments are removed first: a route mentioned only in a comment is not
-    // served, so matching it would hide a missing route.
-    const routes = server.match(/if route in (\{[\s\S]*?\}):\s*\n\s*self\._static\(self\.app\.web_dir\.parent/);
-    assert.ok(routes, 'the parent-directory route set was not found in settings_server.py');
-    const served = new Set(
-        [...routes[1].replace(/#[^\n]*/g, '').matchAll(/"\/([^"]+)"/g)].map(match => match[1]),
-    );
+    const served = parentDirectoryRoutes(server);
 
     const extensionRoot = withoutTrailingSeparator(fileURLToPath(extensionDir));
     const webRoot = withoutTrailingSeparator(fileURLToPath(webDir));
