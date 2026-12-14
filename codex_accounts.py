@@ -48,6 +48,14 @@ from toml_edit import (
 
 
 CODEX_CONFIG_PATH = Path("~/.config/agent-quota/codex.conf").expanduser()
+
+
+class CodexAccountError(Exception):
+    """A controlled account-file error that is safe to show to the user.
+
+    The provider only echoes this type (and its own controlled errors) into a
+    card error or the cache; anything else becomes a generic message.
+    """
 # Canonical indexes are 1, 2, ...; an unnumbered hand-written line is account 1
 # (the same rule as go.conf, so a single-account file never loses its token).
 ACCESS_TOKEN_RE = re.compile(r"^CODEX_ACCESS_TOKEN(?:_([1-9]\d*))?$")
@@ -381,8 +389,11 @@ def _render_conf(text: str, values: dict[str, str], accounts: list[dict]) -> str
     for position, account in enumerate(accounts, 1):
         updates[f"CODEX_ACCESS_TOKEN_{position}"] = account["key"]
         # The id freezes the card identity before a token rotation can change
-        # every other account line.
-        updates[f"CODEX_ID_{position}"] = account["id"]
+        # every other account line.  A hand-written row that no save has
+        # normalized yet has no id; the refresh keeps it that way rather than
+        # inventing one for an account the user may still be editing.
+        if account.get("id"):
+            updates[f"CODEX_ID_{position}"] = account["id"]
         # An optional line is written only when set; an existing one becomes
         # stale below and is removed, so clearing it in the page clears it
         # from the file.
@@ -474,6 +485,15 @@ def refresh_saved_account(
     credential-file lock is held, so two processes (CLI and GNOME) can never
     exchange the same single-use refresh token at the same time.
 
+    A refresh is a targeted update: the credential and id lines of one account
+    change, and every other row is preserved as it is.  The replacement text
+    is rendered and checked BEFORE the exchange, so a malformed unrelated row
+    (an over-long hand-written title, a value the writer cannot represent)
+    aborts the refresh while the single-use refresh token is still valid.  The
+    editor's whole-list validation is deliberately not used here: it would
+    reject rows the provider can safely keep, after the exchange had already
+    consumed the old token.
+
     The lock is taken before the file is read.  When another process already
     replaced the tokens, its saved values are returned without an exchange.
     The new tokens are written only when the saved tokens still equal the
@@ -490,7 +510,6 @@ def refresh_saved_account(
         target = _find_saved_account(saved, account)
         if target is None:
             return text
-        position = saved.index(target)
         if not _same_tokens(target, account):
             # Another writer already refreshed or replaced these credentials.
             result["account"] = target
@@ -498,28 +517,36 @@ def refresh_saved_account(
         if not target["refresh_token"]:
             result["account"] = target
             return text
+        # The id the card rendered with must survive the rotation.
+        stable_id = str(target.get("id") or "") or key_fingerprint(
+            _account_secret(target)
+        )
+        updated_accounts = [
+            dict(item, id=stable_id) if item is target else item for item in saved
+        ]
+        # Dry run: this raises now (before the exchange) when an unrelated row
+        # cannot be written back, so a live single-use token is never spent on
+        # a file the writer would reject afterwards.
+        _render_conf(text, values, updated_accounts)
         access_token, refresh_token = exchange(target["refresh_token"])
-        updated = dict(target, key=access_token)
+        updated = dict(target, key=access_token, id=stable_id)
         if refresh_token:
             updated["refresh_token"] = refresh_token
-        if not updated.get("id"):
-            # Freeze the id the card rendered with before the rotation, so
-            # the saved layout, hidden entries and pins keep their card.
-            updated["id"] = key_fingerprint(_account_secret(target))
-        updated_accounts = [
-            updated if item is target else item for item in saved
-        ]
-        checked = _checked_accounts(
-            [
-                dict(item, id=item.get("id") or key_fingerprint(_account_secret(item)))
-                for item in updated_accounts
-            ],
-            limit=max(MAX_ACCOUNTS, len(saved)),
+        result["account"] = updated
+        return _render_conf(
+            text,
+            values,
+            [updated if item is target else item for item in saved],
         )
-        result["account"] = checked[position]
-        return _render_conf(text, values, checked)
 
-    edit_secret_file(path, edit)
+    try:
+        edit_secret_file(path, edit)
+    except CodexAccountError:
+        raise
+    except (ValueError, OSError) as error:
+        # Messages from the credential writer and the line rules are
+        # controlled and contain no token value.
+        raise CodexAccountError(str(error)) from None
     return result["account"]
 
 

@@ -955,3 +955,249 @@ class CodexDuplicateCredentialTests(unittest.TestCase):
                 )[0]["title"],
                 "Renamed",
             )
+
+
+class CodexRefreshSafetyTests(unittest.TestCase):
+    def test_a_malformed_unrelated_account_never_discards_a_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=stale\n"
+                "CODEX_REFRESH_TOKEN_1=single-use\n"
+                "CODEX_TITLE_1=Work\n"
+                "CODEX_ACCESS_TOKEN_2=other\n"
+                f"CODEX_TITLE_2={'x' * 41}\n",
+            )
+            snapshot = codex_accounts.load_saved_accounts(path)
+            exchanges = []
+
+            def exchange(refresh_token):
+                exchanges.append(refresh_token)
+                return "fresh", "rotated"
+
+            refreshed = codex_accounts.refresh_saved_account(
+                snapshot[0], exchange, path
+            )
+            saved = codex_accounts.load_saved_accounts(path)
+            text = path.read_text(encoding="utf-8")
+        # The editor would reject the unrelated 41-character title, but it is
+        # never validated here: the token rotation is not discarded.
+        self.assertEqual(exchanges, ["single-use"])
+        self.assertEqual(refreshed["key"], "fresh")
+        self.assertEqual(saved[0]["key"], "fresh")
+        self.assertEqual(saved[0]["refresh_token"], "rotated")
+        self.assertEqual(saved[1]["title"], "x" * 41)
+        self.assertIn("CODEX_ACCESS_TOKEN_2=other", text)
+
+    def test_an_unwritable_row_aborts_before_the_exchange(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            original = (
+                "CODEX_ACCESS_TOKEN_1=stale\n"
+                "CODEX_REFRESH_TOKEN_1=single-use\n"
+                "CODEX_ACCESS_TOKEN_2=other\n"
+                "CODEX_TITLE_2=bad\u2028title\n"
+            )
+            write_conf(path, original)
+            snapshot = codex_accounts.load_saved_accounts(path)
+            exchanges = []
+
+            def exchange(refresh_token):
+                exchanges.append(refresh_token)
+                return "fresh", "rotated"
+
+            with self.assertRaises(codex_accounts.CodexAccountError):
+                codex_accounts.refresh_saved_account(snapshot[0], exchange, path)
+            text = path.read_text(encoding="utf-8")
+        # The single-use token was never spent on a file the writer rejects.
+        self.assertEqual(exchanges, [])
+        self.assertEqual(text, original)
+
+
+class CodexRedactionTests(unittest.TestCase):
+    def injection_fixture(self, tmp):
+        conf = Path(tmp) / "codex.conf"
+        cache_dir = Path(tmp) / "cache"
+        dummy_access = "DUMMY-ACCESS-TOKEN-abc123"
+        dummy_refresh = "DUMMY-REFRESH-TOKEN-xyz789"
+        write_conf(
+            conf,
+            f"CODEX_ACCESS_TOKEN_1={dummy_access}\n"
+            f"CODEX_REFRESH_TOKEN_1={dummy_refresh}\n"
+            "CODEX_TITLE_1=Work\n",
+        )
+        accounts = codex_accounts.load_saved_accounts(conf)
+        return conf, cache_dir, dummy_access, dummy_refresh, accounts
+
+    def assert_clean(self, text, tokens):
+        for token in tokens:
+            self.assertNotIn(token, text)
+
+    def test_a_session_constructor_exception_cannot_leak_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conf, cache_dir, access, refresh, accounts = self.injection_fixture(tmp)
+
+            def exploding_session(**kwargs):
+                raise RuntimeError(f"session failed for {refresh} with {access}")
+
+            import common as common_module
+
+            with mock.patch.object(codex_accounts, "CODEX_CONFIG_PATH", conf), \
+                    mock.patch.object(common_module, "CACHE_DIR", cache_dir), \
+                    mock.patch.object(codex.requests, "Session", side_effect=exploding_session), \
+                    mock.patch.object(codex.time, "sleep"):
+                usages = codex.get_codex_account_usages(accounts)
+            message = usages[0]["_error"]["message"]
+            cache_text = (cache_dir / "codex:conf.json").read_text(encoding="utf-8")
+            payload = json.dumps(usages)
+        self.assert_clean(message, (access, refresh))
+        self.assert_clean(cache_text, (access, refresh))
+        self.assert_clean(payload, (access, refresh))
+
+    def test_an_unexpected_refresh_failure_cannot_leak_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conf, cache_dir, access, refresh, accounts = self.injection_fixture(tmp)
+
+            def script(call):
+                method, url, headers = call
+                if url == "https://chatgpt.com/":
+                    return FakeResponse(200, {})
+                return FakeResponse(401, {})
+
+            def exploding_refresh(*_args, **_kwargs):
+                raise RuntimeError(f"refresh failed for {refresh} with {access}")
+
+            import common as common_module
+
+            with mock.patch.object(codex_accounts, "CODEX_CONFIG_PATH", conf), \
+                    mock.patch.object(common_module, "CACHE_DIR", cache_dir), \
+                    mock.patch.object(codex, "refresh_saved_account", side_effect=exploding_refresh), \
+                    mock.patch.object(codex.requests, "Session", return_value=FakeSession(script)):
+                usages = codex.get_codex_account_usages(accounts)
+            message = usages[0]["_error"]["message"]
+            cache_text = (cache_dir / "codex:conf.json").read_text(encoding="utf-8")
+        self.assertEqual(message, "Codex token refresh failed")
+        self.assert_clean(message, (access, refresh))
+        self.assert_clean(cache_text, (access, refresh))
+
+
+class CodexCacheRotationTests(unittest.TestCase):
+    def test_a_rotation_does_not_invalidate_the_next_warm_read(self) -> None:
+        """The real cache must accept the digest of the rotated credentials."""
+        import common as common_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "codex.conf"
+            cache_dir = Path(tmp) / "cache"
+            write_conf(
+                conf,
+                "CODEX_ACCESS_TOKEN_1=stale\n"
+                "CODEX_REFRESH_TOKEN_1=single-use\n"
+                "CODEX_TITLE_1=Work\n",
+            )
+            usage_requests = {"count": 0}
+
+            def script(call):
+                method, url, headers = call
+                if url == "https://chatgpt.com/":
+                    return FakeResponse(200, {})
+                if headers.get("Authorization") == "Bearer fresh":
+                    return FakeResponse(200, {"plan_type": "pro"})
+                return FakeResponse(401, {})
+
+            def post(url, json=None, **kwargs):
+                return FakeResponse(
+                    200, {"access_token": "fresh", "refresh_token": "rotated"}
+                )
+
+            def counting_session(*_args, **_kwargs):
+                class Session(FakeSession):
+                    def get(self, url, headers=None, timeout=None):
+                        if "backend-api" in url:
+                            usage_requests["count"] += 1
+                        return super().get(url, headers=headers, timeout=timeout)
+
+                return Session(script)
+
+            cache_calls = []
+            real_cache = common_module.get_cached_or_fetch
+
+            def spy_cache(name, fetch, ttl=None, ttl_for=None):
+                cache_calls.append(ttl)
+                return real_cache(name, fetch, ttl=ttl, ttl_for=ttl_for)
+
+            with mock.patch.object(codex_accounts, "CODEX_CONFIG_PATH", conf), \
+                    mock.patch.object(common_module, "CACHE_DIR", cache_dir), \
+                    mock.patch.object(codex, "get_cached_or_fetch", side_effect=spy_cache), \
+                    mock.patch.object(codex.requests, "Session", side_effect=counting_session), \
+                    mock.patch.object(codex.requests, "post", side_effect=post):
+                first = codex.get_codex_usages()
+                requests_after_first = usage_requests["count"]
+                second = codex.get_codex_usages()
+            saved = codex_accounts.load_saved_accounts(conf)
+            after_both = usage_requests["count"]
+        # 401 + retry on the first call; the warm read needs no network at all.
+        self.assertEqual(requests_after_first, 2)
+        self.assertEqual(after_both, 2)
+        self.assertEqual(second, first)
+        self.assertEqual(saved[0]["key"], "fresh")
+        self.assertEqual(saved[0]["refresh_token"], "rotated")
+        # No ttl=0 forced refresh on either call.
+        self.assertEqual(cache_calls, [120, 120])
+
+
+class CodexPerAccountDeadlineTests(unittest.TestCase):
+    def test_a_slow_account_keeps_the_completed_cards(self) -> None:
+        import threading
+
+        release = threading.Event()
+        first = account_snapshot(key="t1", refresh_token="r1", title="First", index=1)
+        second = account_snapshot(key="t2", refresh_token="r2", title="Slow", index=2)
+
+        def fake_fetch(account):
+            if account["title"] == "Slow":
+                release.wait(5)
+                raise RuntimeError(f"late failure for {account['key']}")
+            return {"plan_type": "plus"}, dict(account)
+
+        try:
+            with mock.patch.object(
+                    codex, "_fetch_codex_account_usage_uncached", side_effect=fake_fetch
+            ), mock.patch.object(codex, "ACCOUNTS_DEADLINE_SECONDS", 0.2):
+                usages = codex._fetch_codex_account_usages_uncached([first, second])
+        finally:
+            release.set()
+        self.assertEqual(len(usages), 2)
+        # The healthy account keeps its card, in input order.
+        self.assertNotIn("_error", usages[0])
+        self.assertEqual(
+            usages[0]["identity"]["workspace_id"],
+            codex_accounts.key_fingerprint("r1"),
+        )
+        # The slow one becomes its own timed-out card, not a provider-wide error.
+        self.assertIn("_error", usages[1])
+        self.assertIn("did not finish in time", usages[1]["_error"]["message"])
+        self.assertEqual(
+            usages[1]["identity"]["workspace_id"],
+            codex_accounts.key_fingerprint("r2"),
+        )
+        self.assertTrue(usages[1]["identity"]["account"])
+
+    def test_accounts_run_concurrently(self) -> None:
+        import threading as threading_module
+
+        both_started = threading_module.Barrier(2, timeout=5)
+        accounts = [
+            account_snapshot(key="t1", refresh_token="r1", title="One", index=1),
+            account_snapshot(key="t2", refresh_token="r2", title="Two", index=2),
+        ]
+
+        def fake_fetch(account):
+            both_started.wait()
+            return {"plan_type": "plus"}, dict(account)
+
+        with mock.patch.object(codex, "_fetch_codex_account_usage_uncached", side_effect=fake_fetch):
+            usages = codex._fetch_codex_account_usages_uncached(accounts)
+        self.assertEqual(len(usages), 2)
+        self.assertTrue(all("_error" not in item for item in usages))
