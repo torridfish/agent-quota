@@ -150,6 +150,8 @@ test('header rendering never mutates the provider payload', () => {
 
 const extensionDir = new URL('../gnome-shell-extension/', import.meta.url);
 const extensionSource = readFileSync(new URL('extension.js', extensionDir), 'utf8');
+const layoutModelSource = readFileSync(
+    new URL('layout-model.js', extensionDir), 'utf8');
 const prefsSource = readFileSync(new URL('prefs.js', extensionDir), 'utf8');
 const webDir = new URL('web-settings/', extensionDir);
 const appearanceSource = readFileSync(new URL('appearance.js', webDir), 'utf8');
@@ -495,7 +497,9 @@ test('remembered Codex workspaces are stored before the layout migration and dri
     const body = extensionSource.slice(extensionSource.indexOf('    _migrateWorkspaceLayoutIds(statuses = []) {'));
     const method = body.slice(0, body.indexOf('    /** Saved gauge order'));
     assert.match(method, /get_strv\('codex-workspace-options'\)/);
-    assert.match(method, /migrateBareProviderLayoutJson\(current, 'codex', remembered\)/);
+    assert.match(method, /codexWorkspaceIds: parseWorkspaceOptions\(/);
+    assert.match(layoutModelSource,
+        /migrateBareProviderLayoutJson\(poolMigration\.layout, 'codex', codexWorkspaceIds\)/);
     assert.match(extensionSource, /expandFailedWorkspaceStatuses\(/);
 });
 
@@ -560,7 +564,9 @@ test('widget layout schema and renderer are wired', () => {
     // Workspace-keyed ids: the legacy bare `codex` entry is migrated once, and
     // the migration's own popup-layout and hidden-accounts writes must not
     // trigger a nested render.
-    assert.match(extensionSource, /migrateBareProviderLayoutJson\(/);
+    assert.match(extensionSource, /persistMigratedSettings\(/);
+    assert.match(extensionSource, /migrateStoredLayout\(stored\)/);
+    assert.match(layoutModelSource, /migrateBareProviderLayoutJson\(/);
     assert.match(extensionSource,
         /\(key === 'popup-layout' \|\| key === 'hidden-accounts'\s*\|\| key === 'hidden-pools' \|\| key === 'hidden-metrics'\s*\|\| key === 'topbar-metrics'\)\s*&& this\._migratingLayout/);
     assert.match(extensionSource, /layoutGrid\(/);
@@ -989,19 +995,22 @@ test('the popup hides account cards and migrates the bare go entry to the first 
     assert.ok(codex >= 0 && hidden > codex && remember > hidden);
     const body = extensionSource.slice(extensionSource.indexOf('    _migrateWorkspaceLayoutIds(statuses = []) {'));
     const method = body.slice(0, body.indexOf('    /** Saved gauge order'));
-    assert.match(method, /status\.key === 'go' && status\.workspace_id/);
-    assert.match(method, /migrateBareAccountLayoutJson\(/);
-    assert.match(method, /'go', goAccounts\)/);
-    // Title-based entries rename before the bare `go` entry moves: otherwise
-    // a saved bare `go` entry claims the first account's fingerprint id and
-    // the newer go:<title> entry is dropped as a duplicate.
-    assert.match(method,
+    assert.match(method, /migrateStoredLayout\(stored\)/);
+    assert.match(method, /persistMigratedSettings\(/);
+    // The comparison is against the snapshot read before any migration, never
+    // an intermediate (pool-migrated) layout.
+    assert.ok(!method.includes('const current = poolMigration.layout'));
+    assert.match(method, /persistMigratedSettings\(\s*this\._settings, stored, migrateStoredLayout\(stored\)\)/);
+    // The account-id chain itself lives in layout-model; title-based entries
+    // rename before the bare `go` entry moves, and the top-bar pins follow in
+    // the same pass.
+    assert.match(layoutModelSource, /status\?\.key === 'go' && status\.workspace_id/);
+    assert.match(layoutModelSource,
         /titleMigrated = migrateAccountTitleLayoutJson\(/);
-    assert.match(method,
+    assert.match(layoutModelSource,
         /migrateBareAccountLayoutJson\(titleMigrated, 'go', goAccountIds\)/);
-    // Top-bar pins follow the same migration in the same pass.
-    assert.match(method, /migrateAccountTitleTopbarPins\('go', goAccounts, pins\)/);
-    assert.match(method, /set_strv\('topbar-metrics', migratedPins\)/);
+    assert.match(layoutModelSource,
+        /migrateAccountTitleTopbarPins\(\s*'go', goAccounts, poolMigration\.metrics\['topbar-metrics'\]\)/);
     // Account ids are fixed over every account before the hidden ones go.
     const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go'])");
     assert.ok(ids >= 0 && ids < hidden);

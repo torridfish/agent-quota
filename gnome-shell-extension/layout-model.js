@@ -415,6 +415,108 @@ export function poolCardIds(key, pools, accountSuffixes = null, hints = null) {
 }
 
 /**
+ * The stored settings after every one-time migration this release needs.
+ *
+ * `settings` is the snapshot read from GSettings before any migration:
+ * `{layout, poolOptions, hiddenPools, hiddenAccounts, topbarMetrics,
+ * metricOptions, hiddenMetrics, codexWorkspaceIds, statuses}` (the string
+ * lists are the stored arrays, `codexWorkspaceIds` already parsed,
+ * `statuses` this refresh's payload).  Returns the same fields with the pool
+ * name migration and the Codex/OpenCode account-id migrations applied.
+ *
+ * The pool rename runs first, then the account migrations run on its result.
+ * The caller must persist the result by comparing it with the ORIGINAL
+ * snapshot (persistMigratedSettings), never with an intermediate value: a
+ * pool rename changes the layout even when the account migrations leave it
+ * untouched.
+ */
+export function migrateStoredLayout({
+    layout = '',
+    poolOptions = [],
+    hiddenPools = [],
+    hiddenAccounts = [],
+    topbarMetrics = [],
+    metricOptions = [],
+    hiddenMetrics = [],
+    codexWorkspaceIds = [],
+    statuses = [],
+} = {}) {
+    const freshPoolsByKey = {};
+    for (const status of statuses) {
+        if (status?.state !== 'ok')
+            continue;
+        for (const metric of status.metrics ?? []) {
+            if (typeof metric?.pool !== 'string' || !metric.pool)
+                continue;
+            const pools = freshPoolsByKey[status.key] ??= [];
+            if (!pools.includes(metric.pool))
+                pools.push(metric.pool);
+        }
+    }
+    const poolMigration = migratePoolNameSettings(
+        layout, poolOptions, hiddenPools, freshPoolsByKey, {
+            'hidden-metrics': hiddenMetrics,
+            'metric-options': metricOptions,
+            'topbar-metrics': topbarMetrics,
+        });
+    const goAccounts = statuses
+        .filter(status => status?.key === 'go' && status.workspace_id)
+        .map(status => ({
+            title: typeof status.plan === 'string' ? status.plan : '',
+            workspaceId: String(status.workspace_id),
+        }));
+    const goAccountIds = goAccounts.map(account => account.workspaceId);
+    // Title-based entries rename before the bare `go` entry moves, so the
+    // newer title entry keeps its account when both exist.
+    const titleMigrated = migrateAccountTitleLayoutJson(
+        migrateBareProviderLayoutJson(poolMigration.layout, 'codex', codexWorkspaceIds),
+        'go', goAccounts);
+    return {
+        layout: migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds),
+        poolOptions: poolMigration.options,
+        hiddenPools: poolMigration.hidden,
+        hiddenAccounts: migrateAccountTitleHiddenEntries('go', goAccounts, hiddenAccounts),
+        topbarMetrics: migrateAccountTitleTopbarPins(
+            'go', goAccounts, poolMigration.metrics['topbar-metrics']),
+        metricOptions: poolMigration.metrics['metric-options'],
+        hiddenMetrics: poolMigration.metrics['hidden-metrics'],
+    };
+}
+
+/**
+ * Write the values of `migrated` that differ from the pre-migration `stored`
+ * snapshot through a GSettings-like adapter (`get_strv`/`set_strv`/
+ * `get_string`/`set_string`), returning the keys written.  The comparison is
+ * against the ORIGINAL snapshot: a pool rename changes `popup-layout` even
+ * when the later account migrations leave it untouched, and that must still
+ * be persisted.
+ */
+export function persistMigratedSettings(settings, stored, migrated) {
+    const written = [];
+    if (migrated.layout !== stored.layout) {
+        settings.set_string('popup-layout', migrated.layout);
+        written.push('popup-layout');
+    }
+    const lists = {
+        'pool-options': [stored.poolOptions, migrated.poolOptions],
+        'hidden-pools': [stored.hiddenPools, migrated.hiddenPools],
+        'hidden-accounts': [stored.hiddenAccounts, migrated.hiddenAccounts],
+        'topbar-metrics': [stored.topbarMetrics, migrated.topbarMetrics],
+        'metric-options': [stored.metricOptions, migrated.metricOptions],
+        'hidden-metrics': [stored.hiddenMetrics, migrated.hiddenMetrics],
+    };
+    for (const [key, [previous, next]] of Object.entries(lists)) {
+        const before = previous ?? [];
+        const after = next ?? [];
+        if (after.length === before.length && after.every((value, index) => value === before[index]))
+            continue;
+        settings.set_strv(key, after);
+        written.push(key);
+    }
+    return written;
+}
+
+/**
  * Rename plan for remembered pool names that the backend renamed when its
  * naming rule changed (an unknown group moved from its first word to its full
  * title).  `remembered` are the pool names stored in the provider's

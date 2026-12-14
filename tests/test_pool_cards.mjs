@@ -26,6 +26,8 @@ const {
     poolCardIds,
     refreshPoolOptionSuffixes,
     migratePoolNameSettings,
+    migrateStoredLayout,
+    persistMigratedSettings,
     poolCardKey,
     poolNameMigrations,
     poolSplitKeys,
@@ -1501,4 +1503,67 @@ test('the upgraded pool card keeps its saved entry through hydrate (round 11)', 
     assert.ok(card, 'the migrated card renders');
     assert.equal(card.title, 'Mine');
     assert.deepEqual(card.order, ['Aurora models 5h']);
+});
+
+test('the layout migration persists a renamed pool card (round 13)', () => {
+    // The extension's migration path: snapshot stored settings, migrate, and
+    // persist by comparing with the ORIGINAL snapshot.  No go/codex entry
+    // needs account work here, which is exactly the case where comparing
+    // against an intermediate value dropped the renamed layout.
+    const layout = JSON.stringify({columns: 3, providers: [
+        {id: 'claude', order: ['5h']},
+        {id: 'gemini:Aurora', order: ['Aurora 5h'], title: 'Mine', col: 1, row: 0},
+    ]});
+    const stored = {
+        layout,
+        poolOptions: [JSON.stringify({key: 'gemini', pool: 'Aurora', suffix: 'Aurora'})],
+        hiddenPools: [],
+        hiddenAccounts: [],
+        topbarMetrics: [],
+        metricOptions: ['gemini:Aurora 5h'],
+        hiddenMetrics: [],
+        codexWorkspaceIds: [],
+        statuses: [{key: 'gemini', state: 'ok',
+            metrics: [{label: 'Aurora models 5h', pool: 'Aurora models'}]}],
+    };
+    const migrated = migrateStoredLayout(stored);
+    assert.notEqual(migrated.layout, stored.layout);
+    const written = new Map();
+    const adapter = {
+        set_string: (key, value) => written.set(key, value),
+        set_strv: (key, value) => written.set(key, value),
+    };
+    persistMigratedSettings(adapter, stored, migrated);
+    assert.ok(written.has('popup-layout'), 'the renamed layout must be persisted');
+    assert.equal(written.get('popup-layout'), migrated.layout);
+    assert.ok(written.has('pool-options'));
+    assert.ok(written.has('metric-options'));
+    // The persisted settings render the renamed card with its label, order
+    // and position.
+    hydrate(baseData({
+        'popup-layout': written.get('popup-layout'),
+        'pool-options': written.get('pool-options'),
+        'metric-options': written.get('metric-options'),
+    }));
+    assert.deepEqual([...poolSplitProviders()], ['gemini']);
+    const card = state.layout.providers.find(provider => provider.id === 'gemini:Aurora_models');
+    assert.ok(card, 'the migrated card renders');
+    assert.equal(card.title, 'Mine');
+    assert.deepEqual(card.order, ['Aurora models 5h']);
+    assert.equal(card.col, 1);
+    // A second pass over the migrated values writes nothing.
+    const settled = {
+        ...stored,
+        layout: migrated.layout,
+        poolOptions: migrated.poolOptions,
+        metricOptions: migrated.metricOptions,
+    };
+    const second = new Map();
+    persistMigratedSettings(
+        {set_string: (key, value) => second.set(key, value),
+            set_strv: (key, value) => second.set(key, value)},
+        settled,
+        migrateStoredLayout(settled),
+    );
+    assert.equal(second.size, 0);
 });

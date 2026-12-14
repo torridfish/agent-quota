@@ -31,12 +31,8 @@ import {
     expandFailedWorkspaceStatuses,
     expandPoolStatuses,
     layoutGrid,
-    migrateAccountTitleHiddenEntries,
-    migrateAccountTitleLayoutJson,
-    migrateAccountTitleTopbarPins,
-    migrateBareAccountLayoutJson,
-    migrateBareProviderLayoutJson,
-    migratePoolNameSettings,
+    migrateStoredLayout,
+    persistMigratedSettings,
     LAYOUT_ID_SUFFIX_MAX,
     parseLayoutAtColumns,
     poolCardKey,
@@ -962,72 +958,24 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             return;
         this._migratingLayout = true;
         try {
-            const remembered = parseWorkspaceOptions(
-                this._settings.get_strv('codex-workspace-options')).map(option => option.id);
-            // A backend naming change renames saved pool cards and options
-            // before anything reads the layout this refresh.
-            const freshPoolsByKey = {};
-            for (const status of statuses) {
-                if (status.state !== 'ok')
-                    continue;
-                for (const metric of status.metrics ?? []) {
-                    if (typeof metric?.pool !== 'string' || !metric.pool)
-                        continue;
-                    const pools = freshPoolsByKey[status.key] ??= [];
-                    if (!pools.includes(metric.pool))
-                        pools.push(metric.pool);
-                }
-            }
-            const metricEntries = {
-                'hidden-metrics': this._settings.get_strv('hidden-metrics'),
-                'metric-options': this._settings.get_strv('metric-options'),
-                'topbar-metrics': this._settings.get_strv('topbar-metrics'),
+            // Snapshot BEFORE any migration: the write decision compares the
+            // final values with what was stored, never with an intermediate
+            // one.  A pool rename changes the layout even when the account
+            // migrations leave it unchanged.
+            const stored = {
+                layout: this._settings.get_string('popup-layout'),
+                poolOptions: this._settings.get_strv('pool-options'),
+                hiddenPools: this._settings.get_strv('hidden-pools'),
+                hiddenAccounts: this._settings.get_strv('hidden-accounts'),
+                topbarMetrics: this._settings.get_strv('topbar-metrics'),
+                metricOptions: this._settings.get_strv('metric-options'),
+                hiddenMetrics: this._settings.get_strv('hidden-metrics'),
+                codexWorkspaceIds: parseWorkspaceOptions(
+                    this._settings.get_strv('codex-workspace-options')).map(option => option.id),
+                statuses,
             };
-            const poolMigration = migratePoolNameSettings(
-                this._settings.get_string('popup-layout'),
-                this._settings.get_strv('pool-options'),
-                this._settings.get_strv('hidden-pools'),
-                freshPoolsByKey,
-                metricEntries,
-            );
-            for (const [listKey, entries] of Object.entries(poolMigration.metrics ?? {})) {
-                const stored = this._settings.get_strv(listKey);
-                if (entries.length !== stored.length
-                    || entries.some((value, index) => value !== stored[index]))
-                    this._settings.set_strv(listKey, entries);
-            }
-            const storedOptions = this._settings.get_strv('pool-options');
-            if (poolMigration.options.length !== storedOptions.length
-                || poolMigration.options.some((value, index) => value !== storedOptions[index]))
-                this._settings.set_strv('pool-options', poolMigration.options);
-            const storedHiddenPools = this._settings.get_strv('hidden-pools');
-            if (poolMigration.hidden.length !== storedHiddenPools.length
-                || poolMigration.hidden.some((value, index) => value !== storedHiddenPools[index]))
-                this._settings.set_strv('hidden-pools', poolMigration.hidden);
-            const current = poolMigration.layout;
-            const goAccounts = statuses
-                .filter(status => status.key === 'go' && status.workspace_id)
-                .map(status => ({
-                    title: typeof status.plan === 'string' ? status.plan : '',
-                    workspaceId: String(status.workspace_id),
-                }));
-            const goAccountIds = goAccounts.map(account => account.workspaceId);
-            // Title-based entries rename before the bare `go` entry moves, so
-            // the newer title entry keeps its account when both exist.
-            const titleMigrated = migrateAccountTitleLayoutJson(
-                migrateBareProviderLayoutJson(current, 'codex', remembered),
-                'go', goAccounts);
-            const migrated = migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds);
-            if (migrated !== current)
-                this._settings.set_string('popup-layout', migrated);
-            const hidden = this._settings.get_strv('hidden-accounts');
-            const migratedHidden = migrateAccountTitleHiddenEntries('go', goAccounts, hidden);
-            if (migratedHidden !== hidden)
-                this._settings.set_strv('hidden-accounts', migratedHidden);
-            const pins = this._settings.get_strv('topbar-metrics');
-            const migratedPins = migrateAccountTitleTopbarPins('go', goAccounts, pins);
-            if (migratedPins !== pins)
-                this._settings.set_strv('topbar-metrics', migratedPins);
+            persistMigratedSettings(
+                this._settings, stored, migrateStoredLayout(stored));
         } catch (error) {
             logError(error, 'agent-quota: layout id migration failed');
         } finally {
