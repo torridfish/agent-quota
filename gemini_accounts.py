@@ -29,7 +29,9 @@ STABLE_ID_RE = re.compile(r"^GEMINI_ID(?:_([1-9]\d*))?$")
 ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 # Also remove stale spellings such as _0 and _01 on save.
 ANY_ACCOUNT_KEY_RE = re.compile(r"GEMINI_(?:REFRESH_TOKEN|TITLE|ID)(?:_\d+)?")
-REFRESH_RESERVE_SECONDS = 0.05
+# A token exchange can use REQUEST_TIMEOUT (15 s) plus a write margin. Do not
+# start one when less than that remains before the account deadline.
+REFRESH_RESERVE_SECONDS = 16.0
 
 
 class GeminiAccountError(Exception):
@@ -48,9 +50,15 @@ def accounts_from_values(values: dict[str, str]) -> list[dict]:
             (ACCOUNT_KEY_RE, "key"), (ACCOUNT_TITLE_RE, "title"), (STABLE_ID_RE, "id")
         ):
             match = pattern.fullmatch(name)
-            if match and value:
-                index = int(match.group(1) or 1)
-                entries.setdefault(index, {})[field] = value
+            if not match or not value:
+                continue
+            if field == "id":
+                try:
+                    value = check_stable_id(value)
+                except ValueError:
+                    continue
+            index = int(match.group(1) or 1)
+            entries.setdefault(index, {})[field] = value
     accounts = []
     for index in sorted(entries):
         entry = entries[index]
@@ -85,12 +93,23 @@ def account_titles(accounts: list[dict]) -> list[str]:
     return titles
 
 
+def account_id(account: dict) -> str:
+    """One validated immutable id, or the refresh-token fingerprint fallback."""
+    raw = account.get("id")
+    if raw not in (None, ""):
+        try:
+            return check_stable_id(raw)
+        except ValueError:
+            pass
+    return key_fingerprint(str(account.get("key") or ""))
+
+
 def workspace_ids(accounts: list[dict]) -> list[str]:
     """Stable card identities across renames and refresh-token rotation."""
     seen: set[str] = set()
     ids = []
     for account in accounts:
-        base = str(account.get("id") or "").strip() or key_fingerprint(account["key"])
+        base = account_id(account)
         candidate = base
         counter = 2
         while candidate in seen:
@@ -234,23 +253,40 @@ def _write_accounts(
     return result
 
 
-def _line_key(values: dict[str, str], pattern: re.Pattern, index: int) -> str | None:
-    for name in values:
+def _field_key(
+    values: dict[str, str], pattern: re.Pattern, index: int, *, require_value: bool = True
+) -> str | None:
+    """The spelling that supplies a field at ``index`` to the loader.
+
+    The loader walks parsed assignments in order and overwrites the field, so
+    the LAST matching truthy spelling is effective. The writer replaces that
+    same line instead of a shadowed alias. Empty lines are used only for the
+    id fallback when no truthy spelling exists.
+    """
+    effective: str | None = None
+    for name, value in values.items():
         match = pattern.fullmatch(name)
-        if match and int(match.group(1) or 1) == index:
-            return name
-    return None
+        if not match or int(match.group(1) or 1) != index:
+            continue
+        if require_value and not value:
+            continue
+        effective = name
+    return effective
 
 
 def _render_refreshed_conf(
     text: str, values: dict[str, str], index: int,
     refresh_token: str, stable_id: str,
 ) -> str:
-    """Rewrite only one account's refresh token and stable id lines."""
-    key_name = _line_key(values, ACCOUNT_KEY_RE, index)
+    """Rewrite only the effective refresh-token line and stable id line."""
+    key_name = _field_key(values, ACCOUNT_KEY_RE, index)
     if key_name is None:
         raise GeminiAccountError("the Gemini account could not be located in gemini.conf")
-    id_name = _line_key(values, STABLE_ID_RE, index) or f"GEMINI_ID_{index}"
+    id_name = (
+        _field_key(values, STABLE_ID_RE, index)
+        or _field_key(values, STABLE_ID_RE, index, require_value=False)
+        or f"GEMINI_ID_{index}"
+    )
     try:
         check_secret_value(refresh_token)
         check_stable_id(stable_id)
@@ -261,14 +297,64 @@ def _render_refreshed_conf(
 
 
 def _find_saved_account(saved: list[dict], snapshot: dict) -> dict | None:
+    """Find the saved row for a refresh snapshot.
+
+    Saved ids and indexes resolve duplicate refresh tokens before a raw token
+    match can select the wrong row. Ambiguous explicit ids without a matching
+    index are refused. A concurrent rotation is found by its frozen id even
+    though its token already changed.
+    """
     key = str(snapshot.get("key") or "")
-    for account in saved:
-        if account["key"] == key:
-            return account
-    snapshot_id = str(snapshot.get("id") or "").strip() or key_fingerprint(key)
-    for account, workspace_id in zip(saved, workspace_ids(saved)):
-        if workspace_id == snapshot_id:
-            return account
+    index = snapshot.get("index")
+    valid_index = type(index) is int and index >= 1
+    raw_id = snapshot.get("id")
+    wanted_id = ""
+    if raw_id not in (None, ""):
+        try:
+            wanted_id = check_stable_id(raw_id)
+        except ValueError:
+            wanted_id = ""
+    snapshot_workspace = str(snapshot.get("workspace_id") or "")
+    resolved = list(zip(saved, workspace_ids(saved)))
+    if wanted_id:
+        matches = [
+            account for account in saved
+            if str(account.get("id") or "").strip() == wanted_id
+        ]
+        if valid_index:
+            for account in matches:
+                if account["index"] == index:
+                    return account
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            if snapshot_workspace:
+                by_workspace = [
+                    account for account, workspace in resolved
+                    if account in matches and workspace == snapshot_workspace
+                ]
+                if len(by_workspace) == 1:
+                    return by_workspace[0]
+            return None
+    if snapshot_workspace:
+        by_workspace = [
+            account for account, workspace in resolved
+            if workspace == snapshot_workspace
+        ]
+        if len(by_workspace) == 1:
+            return by_workspace[0]
+        return None
+    if valid_index:
+        for account in saved:
+            if account["index"] == index and account["key"] == key:
+                return account
+    key_matches = [account for account in saved if account["key"] == key]
+    if len(key_matches) == 1:
+        return key_matches[0]
+    wanted_id = wanted_id or key_fingerprint(key)
+    id_matches = [account for account, workspace_id in resolved if workspace_id == wanted_id]
+    if len(id_matches) == 1:
+        return id_matches[0]
     return None
 
 
@@ -296,7 +382,7 @@ def refresh_saved_account(
         if target["key"] != str(account.get("key") or ""):
             result["account"] = dict(target)
             return text
-        stable_id = str(target.get("id") or "").strip() or key_fingerprint(target["key"])
+        stable_id = account_id(target)
         # Validate the target lines before the exchange can consume the token.
         _render_refreshed_conf(text, values, target["index"], target["key"], stable_id)
         if deadline is not None and deadline - time.monotonic() < REFRESH_RESERVE_SECONDS:

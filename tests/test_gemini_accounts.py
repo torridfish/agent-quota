@@ -159,7 +159,7 @@ class GeminiAccountTests(unittest.TestCase):
         with patch.object(toml_edit, "file_lock", wraps=toml_edit.file_lock) as lock:
             updated = store.refresh_saved_account(
                 account, lambda token: ("access-new", "rotated-token"),
-                self.path, deadline=time.monotonic() + 5,
+                self.path, deadline=time.monotonic() + 20,
             )
             lock.assert_called_once_with(self.path)
         self.assertEqual(updated["key"], "rotated-token")
@@ -184,11 +184,129 @@ class GeminiAccountTests(unittest.TestCase):
         with self.assertRaises(store.GeminiAccountError) as error:
             store.refresh_saved_account(
                 account, lambda token: ("access-secret", bad_refresh),
-                self.path, deadline=time.monotonic() + 5,
+                self.path, deadline=time.monotonic() + 20,
             )
         self.assertNotIn(bad_refresh, str(error.exception))
         self.assertNotIn("access-secret", str(error.exception))
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_rotation_rewrites_the_effective_mixed_spelling(self):
+        import gemini_accounts as store
+
+        cases = [
+            (
+                "GEMINI_REFRESH_TOKEN_1=first\n"
+                "GEMINI_REFRESH_TOKEN=effective\n"
+                "GEMINI_ID_1=shadow-id\nGEMINI_ID=frozen-id\n",
+                "effective",
+                "GEMINI_REFRESH_TOKEN=rotated\n",
+                "GEMINI_REFRESH_TOKEN_1=first\n",
+                "GEMINI_ID=frozen-id\n",
+                "GEMINI_ID_1=shadow-id\n",
+            ),
+            (
+                "GEMINI_REFRESH_TOKEN=legacy\n"
+                "GEMINI_REFRESH_TOKEN_1=effective\n"
+                "GEMINI_ID=frozen-old\nGEMINI_ID_1=frozen-id\n",
+                "effective",
+                "GEMINI_REFRESH_TOKEN_1=rotated\n",
+                "GEMINI_REFRESH_TOKEN=legacy\n",
+                "GEMINI_ID_1=frozen-id\n",
+                "GEMINI_ID=frozen-old\n",
+            ),
+        ]
+        for original, effective, rotated, shadow_key, effective_id, shadow_id in cases:
+            with self.subTest(original=original):
+                self.path.write_text(original)
+                account = store.load_saved_accounts(self.path)[0]
+                exchanges = []
+
+                def exchange(token):
+                    exchanges.append(token)
+                    return "access", "rotated"
+
+                store.refresh_saved_account(
+                    account, exchange, self.path,
+                    deadline=time.monotonic() + 20,
+                )
+                loaded = store.load_saved_accounts(self.path)
+                text = self.path.read_text()
+                self.assertEqual(exchanges, [effective])
+                self.assertEqual(loaded[0]["key"], "rotated")
+                self.assertEqual(store.workspace_ids(loaded), ["frozen-id"])
+                self.assertIn(rotated, text)
+                self.assertIn(shadow_key, text)
+                self.assertIn(effective_id, text)
+                self.assertIn(shadow_id, text)
+
+    def test_refresh_that_cannot_fit_before_the_deadline_is_not_started(self):
+        import gemini_accounts as store
+
+        self.path.write_text(
+            "GEMINI_REFRESH_TOKEN_1=single-use\nGEMINI_TITLE_1=Work\n"
+        )
+        original = self.path.read_bytes()
+        account = store.load_saved_accounts(self.path)[0]
+        exchanges = []
+        with self.assertRaises(store.GeminiRefreshDeferred):
+            store.refresh_saved_account(
+                account, lambda token: exchanges.append(token) or ("access", "rotated"),
+                self.path, deadline=time.monotonic() + 1.0,
+            )
+        self.assertEqual(exchanges, [])
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_duplicate_tokens_refresh_their_own_saved_row(self):
+        import gemini_accounts as store
+
+        self.path.write_text(
+            "GEMINI_REFRESH_TOKEN_1=duplicate\nGEMINI_TITLE_1=One\n"
+            "GEMINI_REFRESH_TOKEN_2=duplicate\nGEMINI_TITLE_2=Two\n"
+        )
+        accounts = store.load_saved_accounts(self.path)
+        fingerprint = key_fingerprint("duplicate")
+        self.assertEqual(store.workspace_ids(accounts), [fingerprint, fingerprint + "#2"])
+        exchanges = []
+
+        def exchange(token):
+            exchanges.append(token)
+            return "access-two", "rotated-two"
+
+        updated = store.refresh_saved_account(
+            accounts[1], exchange, self.path, deadline=time.monotonic() + 20,
+        )
+        saved = store.load_saved_accounts(self.path)
+        text = self.path.read_text()
+        self.assertEqual(exchanges, ["duplicate"])
+        self.assertEqual(updated["key"], "rotated-two")
+        self.assertEqual(saved[0]["key"], "duplicate")
+        self.assertEqual(saved[1]["key"], "rotated-two")
+        self.assertEqual(saved[0]["title"], "One")
+        self.assertEqual(saved[1]["title"], "Two")
+        self.assertIn("GEMINI_REFRESH_TOKEN_1=duplicate\n", text)
+        self.assertIn("GEMINI_REFRESH_TOKEN_2=rotated-two\n", text)
+        self.assertEqual(store.workspace_ids(saved), [fingerprint, fingerprint + "#2"])
+
+    def test_invalid_saved_id_is_ignored_and_repaired_on_refresh(self):
+        import gemini_accounts as store
+
+        fingerprint = key_fingerprint("token")
+        self.path.write_text(
+            "GEMINI_REFRESH_TOKEN_1=token\nGEMINI_ID_1=../../escape\n"
+            "GEMINI_TITLE_1=Work\n"
+        )
+        account = store.load_saved_accounts(self.path)[0]
+        self.assertEqual(account["id"], "")
+        self.assertEqual(store.workspace_ids([account]), [fingerprint])
+        updated = store.refresh_saved_account(
+            account, lambda token: ("access", "rotated"),
+            self.path, deadline=time.monotonic() + 20,
+        )
+        text = self.path.read_text()
+        self.assertEqual(updated["id"], fingerprint)
+        self.assertIn(f"GEMINI_ID_1={fingerprint}\n", text)
+        self.assertNotIn("../../escape", text)
+        self.assertEqual(store.workspace_ids(store.load_saved_accounts(self.path)), [fingerprint])
 
     def test_oversized_existing_list_can_be_edited_but_cannot_grow(self):
         import gemini_accounts as store
