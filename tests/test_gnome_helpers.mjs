@@ -809,7 +809,12 @@ test('extension wires the hidden-metrics migration and the top bar icon', () => 
     // A pinned scope still reaches past hidden gauges; the unpinned scope
     // follows the popup, so hidden pool cards contribute nothing to the icon.
     assert.match(extensionSource,
-        /\? statuses\n\s*: filterHiddenPoolMetrics\(visible, this\._settings\.get_strv\('hidden-pools'\)\)/);
+        /\? statuses\n\s*: filterHiddenPoolMetrics\(\n\s*visible, this\._settings\.get_strv\('hidden-pools'\), this\._splitPoolKeys \?\? null\)/);
+    // Only providers that are split at render time filter the icon, so a
+    // stale hidden entry cannot hide a merged card's gauges.
+    assert.match(extensionSource, /this\._splitPoolKeys = new Set\(\[\.\.\.this\._poolSplit\]\n\s*\.filter\(key => this\._visiblePoolOptions\.some\(option => option\.key === key\)\)\)/);
+    // The popup expands exactly those keys (with the visible-pool fallback).
+    assert.match(extensionSource, /const splitForRender = this\._splitPoolKeys\n\s*\?\? new Set\(\[\.\.\.\(this\._poolSplit \?\? new Set\(\)\)\]/);
 });
 
 // --- mergeMetricOptions keeps gauges of providers the Layout editor removed ---

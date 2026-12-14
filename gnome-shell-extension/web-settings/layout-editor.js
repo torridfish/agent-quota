@@ -573,7 +573,16 @@ export function renderLayout(container) {
                 gaugeColumns: layout.columns,
             })
             : packLayout(seeded, metrics, {columns: layout.columns});
-        commit(next, cardSelectionSettings(nextIds));
+        const settings = cardSelectionSettings(nextIds);
+        // Re-adding the merged card of a provider whose pool cards were
+        // hidden shows every pool again: the stale hidden entries would
+        // otherwise filter its gauges out of the top-bar icon while the popup
+        // displays them.  Adding one pool card keeps the other entries.
+        if (!poolCardOf(providerId)) {
+            settings['hidden-pools'] = hiddenPoolsClearedFor(
+                cardProviderId(providerId), state.settings['hidden-pools'] ?? []);
+        }
+        commit(next, settings);
     };
 
     // Split one provider into per-pool cards, or merge its pool cards back

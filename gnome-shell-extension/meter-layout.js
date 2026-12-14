@@ -82,12 +82,21 @@ export function parseMetricOptions(options = []) {
 
 export function filterVisibleMetrics(statuses, hidden = []) {
     const hiddenSet = new Set(hidden ?? []);
-    return (statuses ?? []).map(status => ({
-        ...status,
-        metrics: (status.metrics ?? []).filter(metric =>
-            !isRetiredMetricLabel(status.key, metric.label) &&
-            !hiddenSet.has(`${status.key}:${metric.label}`)),
-    }));
+    return (statuses ?? []).map(status => {
+        const metrics = status.metrics ?? [];
+        // Whether the backend supplied pool identities has to survive the
+        // filtering: hiding every gauge of a split provider leaves an empty
+        // metric list, and that is not a legacy payload without pools.
+        const identified = status.has_pool_identities === true
+            || metrics.some(metric => typeof metric?.pool === 'string' && metric.pool);
+        return {
+            ...status,
+            metrics: metrics.filter(metric =>
+                !isRetiredMetricLabel(status.key, metric.label) &&
+                !hiddenSet.has(`${status.key}:${metric.label}`)),
+            ...(identified ? {has_pool_identities: true} : {}),
+        };
+    });
 }
 
 export function normalizeProviderOrder(order, allKeys = []) {
@@ -671,7 +680,12 @@ export function parsePoolOptions(entries) {
         if (typeof option.key !== 'string' || !option.key
             || typeof option.pool !== 'string' || !option.pool)
             continue;
-        result.push({key: option.key, pool: option.pool});
+        // An account-scoped entry remembers that ONE account reports the pool;
+        // a provider-wide entry (no `workspace`) applies to every account.
+        const workspace = typeof option.workspace === 'string' ? option.workspace : '';
+        result.push(workspace
+            ? {key: option.key, pool: option.pool, workspace}
+            : {key: option.key, pool: option.pool});
     }
     return result;
 }
@@ -680,52 +694,108 @@ export function parsePoolOptions(entries) {
  * Merge freshly reported quota pools into the remembered `pool-options`
  * strv (the stored JSON-string shape, returned in the same shape).
  *
- * Providers with an ok status this cycle are replaced by the pools their
- * metrics report, in first-appearance order; a provider whose fetch failed
- * or that is absent keeps what was remembered (absence is not evidence a
- * pool is gone).  An ok provider that reports no pools at all is pruned: the
- * backend owns the pool list, so an empty answer is a real answer.
- * Duplicates collapse to the first occurrence.  An empty status set leaves
- * `previous` unchanged.
+ * Every ok status of a provider contributes: a status WITHOUT a workspace id
+ * reports provider-wide pools (plain entries), and a status with one reports
+ * that account's pools (entries carrying `workspace`), so two accounts with
+ * different pool lists keep both and expansion can keep each account's cards
+ * to its own pools.  Accounts are emitted in sorted order, so a different
+ * fetch order produces the same list.  A provider (or one account of it)
+ * whose fetch failed or that is absent keeps what was remembered; an ok
+ * status that reports no pools at all prunes that scope: the backend owns the
+ * pool list, so an empty answer is a real answer.  An empty status set
+ * leaves `previous` unchanged.
  */
 export function mergePoolOptions(previous, statuses) {
     const list = statuses ?? [];
     if (!list.length)
         return [...(previous ?? [])];
-    // Per provider: the fresh pool list of an ok status, or null when the
-    // fetch failed (keep what is remembered), or undefined when absent (keep
-    // what is remembered too).
-    const answered = new Map();
+    const previousOptions = parsePoolOptions(previous);
+    const poolsOf = status => (status.metrics ?? [])
+        .map(metric => (typeof metric?.pool === 'string' ? metric.pool : ''))
+        .filter(Boolean);
+    const workspaceOf = status => (status?.workspace_id === undefined
+        || status?.workspace_id === null) ? '' : String(status.workspace_id);
+
+    const keys = [];
+    const byKey = new Map();
     for (const status of list) {
         const key = String(status?.key ?? '');
-        if (!key || answered.has(key))
+        if (!key)
             continue;
-        answered.set(key, status.state === 'ok'
-            ? (status.metrics ?? [])
-                .map(metric => (typeof metric?.pool === 'string' ? metric.pool : ''))
-                .filter(Boolean)
-            : null);
-    }
-    const fresh = [];
-    const freshSeen = new Set();
-    for (const [key, pools] of answered) {
-        if (!pools)
+        let entry = byKey.get(key);
+        if (!entry) {
+            // plain: pools of the provider-wide ok statuses; plainAnswered:
+            // whether such a status answered this cycle; accounts: workspace
+            // to that account's fresh pools.
+            entry = {ok: false, plain: [], plainAnswered: false, accounts: new Map()};
+            byKey.set(key, entry);
+            keys.push(key);
+        }
+        if (status.state !== 'ok')
             continue;
-        for (const pool of pools) {
-            const id = `${key}\n${pool}`;
-            if (freshSeen.has(id))
-                continue;
-            freshSeen.add(id);
-            fresh.push(JSON.stringify({key, pool}));
+        entry.ok = true;
+        const workspace = workspaceOf(status);
+        if (!workspace) {
+            entry.plainAnswered = true;
+            for (const pool of poolsOf(status)) {
+                if (!entry.plain.includes(pool))
+                    entry.plain.push(pool);
+            }
+            continue;
+        }
+        if (!entry.accounts.has(workspace))
+            entry.accounts.set(workspace, []);
+        const accountPools = entry.accounts.get(workspace);
+        for (const pool of poolsOf(status)) {
+            if (!accountPools.includes(pool))
+                accountPools.push(pool);
         }
     }
-    // A failed or absent provider keeps its remembered entries; an ok one
-    // without pools gets none.
-    const kept = parsePoolOptions(previous)
-        .filter(option => !answered.has(option.key) || answered.get(option.key) === null)
-        .filter(option => !freshSeen.has(`${option.key}\n${option.pool}`))
-        .map(option => JSON.stringify({key: option.key, pool: option.pool}));
-    return [...fresh, ...kept];
+
+    const result = [];
+    const seen = new Set();
+    const push = (key, pool, workspace) => {
+        const id = `${key}\n${workspace ?? ''}\n${pool}`;
+        if (seen.has(id))
+            return;
+        seen.add(id);
+        result.push(JSON.stringify(workspace ? {key, pool, workspace} : {key, pool}));
+    };
+    const previousOf = key => previousOptions.filter(option => option.key === key);
+
+    for (const key of keys) {
+        const entry = byKey.get(key);
+        const remembered = previousOf(key);
+        if (!entry.ok) {
+            // The whole provider failed: keep every remembered entry.
+            for (const option of remembered)
+                push(key, option.pool, option.workspace);
+            continue;
+        }
+        if (entry.plainAnswered) {
+            for (const pool of entry.plain)
+                push(key, pool, '');
+        }
+        const accounts = [...entry.accounts.keys()].sort();
+        for (const workspace of accounts) {
+            for (const pool of entry.accounts.get(workspace))
+                push(key, pool, workspace);
+        }
+        // An account that did not answer (failed) keeps its remembered pools.
+        for (const option of remembered) {
+            if (!option.workspace || entry.accounts.has(option.workspace))
+                continue;
+            push(key, option.pool, option.workspace);
+        }
+    }
+    // Providers absent from this cycle keep their remembered entries.
+    const present = new Set(keys);
+    for (const option of previousOptions) {
+        if (present.has(option.key))
+            continue;
+        push(option.key, option.pool, option.workspace);
+    }
+    return result;
 }
 
 /**

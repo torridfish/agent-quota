@@ -238,6 +238,46 @@ export function poolCardIds(key, pools, accountSuffixes = null) {
 }
 
 /**
+ * Distinct pool names across `poolOptions` (`{key, pool, workspace?}` objects),
+ * in first-appearance order.  This is the provider's identity namespace: the
+ * ids poolCardIds builds come from it, so membership filtering never changes
+ * them.
+ */
+export function poolNamesAcross(poolOptions) {
+    const names = [];
+    for (const option of poolOptions ?? []) {
+        if (!option || typeof option.pool !== 'string' || !option.pool)
+            continue;
+        if (!names.includes(option.pool))
+            names.push(option.pool);
+    }
+    return names;
+}
+
+/**
+ * Pools one workspace may show, from `poolOptions` entries of its provider.
+ *
+ * An entry without `workspace` applies to every account; an entry with one
+ * only to that account.  With no account-scoped entry at all (a merged
+ * provider, or storage written before account scoping) every entry applies.
+ * A provider-wide status (empty `workspaceId`) of an account-scoped provider
+ * keeps the union when no plain entry exists, because it reports the provider
+ * as a whole.
+ */
+export function poolNamesFor(poolOptions, workspaceId = '') {
+    const entries = (poolOptions ?? []).filter(option =>
+        option && typeof option.pool === 'string' && option.pool);
+    const workspace = String(workspaceId ?? '');
+    if (!entries.some(option => option.workspace))
+        return poolNamesAcross(entries);
+    const plain = entries.filter(option => !option.workspace);
+    if (!workspace)
+        return poolNamesAcross(plain.length ? plain : entries);
+    return poolNamesAcross(entries.filter(option =>
+        !option.workspace || option.workspace === workspace));
+}
+
+/**
  * Layout ids of the account cards of provider `key`, one per raw workspace id
  * in `workspaceIds`, with the same collision rules as assignLayoutIds (the
  * popup gives these cards ids from their statuses the same way).
@@ -849,18 +889,21 @@ export function expandFailedWorkspaceStatuses(statuses, key, remembered = [], se
  *
  * A provider key in `splitKeys` (the set poolSplitKeys computes from the
  * saved layout and the remembered pools) whose status is ok becomes one
- * status per visible pool listed for that key in `poolOptions`
- * (`{key, pool}` objects), in remembered order, each carrying only that
- * pool's metrics and `pool` set to its name, so withPoolLayoutIds gives it
- * the shared pool card id and the header shows the pool name.  A hidden pool
- * (`hidden-pools`) and a pool the backend no longer reports get no status,
- * even when the payload still carries metrics for them.  A pool whose
- * metrics were all filtered out (hidden-metrics) keeps its status with an
- * empty metric list, so its card keeps its empty state instead of
- * disappearing and a hidden pool's metrics never return through a fallback.
- * A payload that carries no pool identities at all (an older backend, or a
- * provider without pools) cannot be split and passes through unchanged, so
- * an upgrade can never blank a card.
+ * status per visible pool that account may show, from the `poolOptions`
+ * entries (`{key, pool, workspace?}` objects) of its provider, in remembered
+ * order.  Each status carries only that pool's metrics and `pool` set to its
+ * name, so withPoolLayoutIds gives it the shared pool card id and the header
+ * shows the pool name.  An entry without `workspace` applies to every
+ * account; one with it only to that account, so two accounts with different
+ * pool lists each keep only their own cards.  A hidden pool (`hidden-pools`)
+ * and a pool the backend no longer reports get no status, even when the
+ * payload still carries metrics for them.  A pool whose metrics were all
+ * filtered out (hidden-metrics) keeps its status with an empty metric list,
+ * so its card keeps its empty state instead of disappearing and a hidden
+ * pool's metrics never return through a fallback.  A payload that carries no
+ * pool identities at all (an older backend, or a provider without pools)
+ * cannot be split and passes through unchanged, so an upgrade can never
+ * blank a card.
  *
  * A failed status of a split provider becomes one placeholder per visible
  * remembered pool of that key, copying the failed status so its error stays
@@ -878,18 +921,17 @@ export function expandPoolStatuses(statuses, splitKeys = [], poolOptions = []) {
     const split = splitKeys instanceof Set ? splitKeys : new Set((splitKeys ?? []).map(String));
     if (!split.size)
         return list;
-    const poolsByKey = new Map();
+    const optionsByKey = new Map();
     for (const option of poolOptions ?? []) {
         if (!option || typeof option.key !== 'string' || typeof option.pool !== 'string'
             || !option.key || !option.pool || !split.has(option.key))
             continue;
-        let pools = poolsByKey.get(option.key);
-        if (!pools) {
-            pools = [];
-            poolsByKey.set(option.key, pools);
+        let options = optionsByKey.get(option.key);
+        if (!options) {
+            options = [];
+            optionsByKey.set(option.key, options);
         }
-        if (!pools.includes(option.pool))
-            pools.push(option.pool);
+        options.push(option);
     }
     const result = [];
     for (const status of list) {
@@ -898,35 +940,36 @@ export function expandPoolStatuses(statuses, splitKeys = [], poolOptions = []) {
             result.push(status);
             continue;
         }
-        if (status?.state !== 'ok') {
-            const pools = poolsByKey.get(key) ?? [];
-            if (!pools.length) {
-                result.push(status);
-                continue;
-            }
-            for (const pool of pools)
-                result.push({...status, pool, metrics: [], placeholder: true});
-            continue;
-        }
-        const metrics = status.metrics ?? [];
-        // A payload that carries no pool identities (an older backend, or a
-        // provider without pools) cannot be split: the merged status passes
-        // through unchanged.
-        const identified = metrics.some(metric =>
-            typeof metric?.pool === 'string' && metric.pool);
-        if (!identified) {
-            result.push(status);
-            continue;
-        }
-        const allowed = poolsByKey.get(key) ?? [];
+        const options = optionsByKey.get(key) ?? [];
+        // Pools this status may show.  An account-scoped pool list keeps a
+        // card to the account that reports it; with no scoping every pool
+        // applies (and the union keeps a status without a workspace id
+        // usable).
+        const allowed = poolNamesFor(options, status?.workspace_id ?? '');
         if (!allowed.length) {
             result.push(status);
             continue;
         }
-        // One status per VISIBLE pool, in remembered order, even when every
-        // metric of that pool was filtered out (hidden-metrics).  The card
-        // keeps its empty state; a hidden pool's metrics are never exposed
-        // through a fallback to the whole status.
+        if (status?.state !== 'ok') {
+            for (const pool of allowed)
+                result.push({...status, pool, metrics: [], placeholder: true});
+            continue;
+        }
+        const metrics = status.metrics ?? [];
+        // Whether the payload supplied pool identities must be readable even
+        // after every gauge was hidden (filterVisibleMetrics marks it), so a
+        // split provider with no visible gauges keeps its per-pool cards
+        // instead of collapsing to the merged card.
+        const identified = status.has_pool_identities === true
+            || metrics.some(metric => typeof metric?.pool === 'string' && metric.pool);
+        if (!identified) {
+            result.push(status);
+            continue;
+        }
+        // One status per pool this account may show, even when every metric
+        // of that pool was filtered out (hidden-metrics).  The card keeps its
+        // empty state; a hidden pool's metrics are never exposed through a
+        // fallback to the whole status.
         for (const pool of allowed) {
             result.push({
                 ...status,
@@ -939,22 +982,6 @@ export function expandPoolStatuses(statuses, splitKeys = [], poolOptions = []) {
     return result;
 }
 
-/**
- * Provider keys that are pool-split in the saved layout.
- *
- * `layoutRaw` is the saved `popup-layout` JSON.  A provider `key` is split
- * when the layout holds an entry with one of the ids poolCardIds generates
- * for its remembered pools - the plain `key:<pool suffix>` form, or the
- * `key:<account>@<pool>` form when `accountSuffixesByKey[key]` lists the
- * provider's resolved account suffixes.  Matching generated ids (never
- * parsing the saved suffix) keeps detection consistent with rendering even
- * when a pool name contains `@` or the composed parts were truncated.
- *
- * `poolOptions` is the parsed `pool-options` list.  The caller decides which
- * pools are visible (the editor and the popup exclude hidden pools before
- * calling), so a provider whose pool entries were all hidden does not count
- * as split and keeps its merged card.
- */
 /**
  * Provider keys that are pool-split in the saved layout.
  *

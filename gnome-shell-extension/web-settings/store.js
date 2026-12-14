@@ -17,6 +17,8 @@ import {
     parseLayout,
     poolCardIds,
     poolCardKey,
+    poolNamesAcross,
+    poolNamesFor,
     poolSplitKeys,
     PREVIEW_METRICS_UNAVAILABLE,
     providerGridSpan,
@@ -282,11 +284,10 @@ export function poolOptionsList(data = state.data) {
     return parsePoolOptions(data?.settings?.['pool-options'] ?? []);
 }
 
-/** Remembered pool names of `providerId`, in stored order. */
+/** Distinct pool names the provider remembers, across every account. */
 export function providerPoolNames(providerId, data = state.data) {
-    return poolOptionsList(data)
-        .filter(option => option.key === providerId)
-        .map(option => option.pool);
+    return poolNamesAcross(poolOptionsList(data)
+        .filter(option => option.key === providerId));
 }
 
 /**
@@ -327,7 +328,10 @@ export function visiblePoolNames(providerId, data = state.data, includeHidden = 
  * callers that render or enable cards filter them with visiblePoolNames.
  */
 export function poolCards(providerId, data = state.data) {
-    const pools = providerPoolNames(providerId, data);
+    const options = poolOptionsList(data).filter(option => option.key === providerId);
+    // Identity covers every remembered pool, so membership filtering never
+    // renumbers a card.
+    const pools = poolNamesAcross(options);
     if (!pools.length)
         return [];
     const accounts = accountOptions(providerId, data);
@@ -340,15 +344,17 @@ export function poolCards(providerId, data = state.data) {
             title: pool,
         }));
     }
-    // One card per (account, pool): the account suffixes are the ones the
-    // account cards use (accountLayoutIds), so the popup's composed ids match.
+    // One card per (account, pool) that account reports: the account suffixes
+    // are the ones the account cards use (accountLayoutIds), so the popup's
+    // composed ids match, and an account keeps only its own pools when the
+    // remembered list is account-scoped.
     const accountIds = accountLayoutIds(providerId, accounts.map(option => option.id));
     const suffixes = accountIds.map(id => id.slice(providerId.length + 1));
     const ids = poolCardIds(providerId, pools, suffixes);
     const provider = data?.providers?.find(item => item.id === providerId);
     const cards = [];
     accounts.forEach((account, index) => {
-        for (const pool of pools) {
+        for (const pool of poolNamesFor(options, account.id)) {
             cards.push({
                 id: ids.get(poolCardKey(suffixes[index], pool)),
                 providerId,
@@ -379,13 +385,34 @@ export function poolSplitProviders(data = state.data) {
         poolAccountSuffixes(data),
     );
     const hidden = new Set(hiddenPools(data).map(entry => `${entry.key}\n${entry.pool}`));
+    const savedIds = savedLayoutIds(data);
     for (const key of [...split]) {
         const visible = options.some(option =>
             option.key === key && !hidden.has(`${key}\n${option.pool}`));
-        if (!visible)
+        // An account-scoped list may leave a saved id of a (account, pool)
+        // pair no account reports any more; that alone must not keep the
+        // provider split in the editor.  poolCards is membership-aware.
+        const member = poolCards(key, data).some(card => savedIds.has(card.id));
+        if (!visible || !member)
             split.delete(key);
     }
     return split;
+}
+
+// The card ids the saved `popup-layout` holds, or an empty set.
+function savedLayoutIds(data = state.data) {
+    try {
+        const parsed = typeof data?.settings?.['popup-layout'] === 'string'
+            && data.settings['popup-layout']
+            ? JSON.parse(data.settings['popup-layout'])
+            : null;
+        const entries = Array.isArray(parsed?.providers) ? parsed.providers : [];
+        return new Set(entries
+            .map(entry => (typeof entry?.id === 'string' ? entry.id : ''))
+            .filter(Boolean));
+    } catch (_error) {
+        return new Set();
+    }
 }
 
 /**

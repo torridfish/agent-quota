@@ -33,6 +33,7 @@ const {
 
 const meters = await loadModule('meter-layout.js');
 const {
+    filterVisibleMetrics,
     mergePoolOptions,
     parsePoolOptions,
     poolMetricLabels,
@@ -348,6 +349,7 @@ globalThis.document = {getElementById: () => null};
 
 const store = await import('../gnome-shell-extension/web-settings/store.js');
 const {
+    addProviderEntry,
     buildLayout,
     cardProviderId,
     cardSelectionSettings,
@@ -356,6 +358,7 @@ const {
     hiddenPoolsClearedFor,
     hydrate,
     layoutCards,
+    legacyCardIds,
     mergeDisabledProviders,
     mergeProviderPools,
     metricMap,
@@ -884,4 +887,136 @@ test('splitting an account provider keeps hidden accounts hidden (finding 6)', (
     hydrate(splitData);
     assert.deepEqual(shownPoolCards('go', splitData).map(card => card.id).sort(), [...expected].sort());
     assert.deepEqual(enabledCardIds().sort(), ['claude', ...expected].sort());
+});
+
+// ---- Review round 4: visibility, empty gauge lists and per-account pools ----
+
+test('re-adding a merged provider shows every pool and keeps the icon critical (finding 1)', async () => {
+    const log = installServer();
+    const data = splitData();
+    hydrate(data);
+    // The editor's remove action, once per pool card.  Removing the last one
+    // turns the provider off; every pool stays recorded as hidden.
+    for (const cardId of ['gemini:Gemini', 'gemini:C_C']) {
+        const pool = poolCards('gemini').find(card => card.id === cardId).pool;
+        const removed = state.layout.providers.filter(provider => provider.id !== cardId);
+        await saveChange({
+            settings: {
+                ...cardSelectionSettings(removed.map(provider => provider.id)),
+                'hidden-pools': hiddenPoolsWith(
+                    'gemini', pool, state.settings['hidden-pools'] ?? [], true),
+            },
+            layout: {...state.layout, providers: removed},
+        });
+    }
+    assert.deepEqual([...poolSplitProviders()], []);
+    assert.deepEqual(enabledCardIds(), ['claude']);
+    // Re-add the merged provider from the tray: the editor clears its stale
+    // hidden entries, so the popup and the icon both see every pool again.
+    const merged = addProviderEntry(
+        state.layout, 'gemini', state.settings['popup-layout'], metricMap(), allIds, legacyCardIds());
+    await saveChange({
+        settings: {
+            ...cardSelectionSettings(['claude', 'gemini']),
+            'hidden-pools': hiddenPoolsClearedFor(
+                'gemini', state.settings['hidden-pools'] ?? []),
+        },
+        layout: merged,
+    });
+    const saved = log.finished.filter(entry => entry.path === '/api/layout').at(-1).payload;
+    assert.deepEqual(saved.settings['hidden-pools'], []);
+    assert.deepEqual(enabledCardIds(), ['claude', 'gemini']);
+    assert.deepEqual([...poolSplitProviders()], []);
+    // Exhausted quotas the merged card displays must colour the icon red,
+    // even when a stale hidden entry is still stored.
+    const statuses = [{key: 'gemini', state: 'ok', metrics: [
+        {label: 'Gemini 5h', pool: 'Gemini', pct: 0, remaining: 0, state: 'critical'},
+        {label: 'C/C 5h', pool: 'C/C', pct: 0, remaining: 0, state: 'critical'},
+    ]}];
+    const stale = [hiddenPoolEntry('gemini', 'Gemini'), hiddenPoolEntry('gemini', 'C/C')];
+    assert.equal(topbarIconState(filterHiddenPoolMetrics(statuses, stale, poolSplitProviders())), 'critical');
+    // While the provider IS split the same entries are honoured.
+    assert.deepEqual(filterHiddenPoolMetrics(statuses, stale, new Set(['gemini']))[0].metrics, []);
+});
+
+test('hiding every gauge keeps the split cards in the popup (finding 2)', () => {
+    const options = POOLS;
+    const status = {key: 'gemini', state: 'ok', metrics: [
+        {label: 'Gemini 5h', pool: 'Gemini'},
+        {label: 'C/C 5h', pool: 'C/C'},
+    ]};
+    // hidden-metrics removes both gauges; the pool identities must remain
+    // readable so the cards do not collapse into the merged one.
+    const visible = filterVisibleMetrics([status], ['gemini:Gemini 5h', 'gemini:C/C 5h']);
+    assert.deepEqual(visible[0].metrics, []);
+    assert.equal(visible[0].has_pool_identities, true);
+    const expanded = expandPoolStatuses(visible, new Set(['gemini']), options);
+    assert.deepEqual(expanded.map(entry => entry.pool), ['Gemini', 'C/C']);
+    assert.deepEqual(expanded.map(entry => entry.metrics), [[], []]);
+    assert.deepEqual(
+        withPoolLayoutIds(expanded, assignLayoutIds(expanded), options),
+        ['gemini:Gemini', 'gemini:C_C'],
+    );
+    // A payload that genuinely lacks pool identities still merges.
+    const legacy = filterVisibleMetrics([{key: 'gemini', state: 'ok', metrics: [{label: '5h'}]}], []);
+    assert.deepEqual(expandPoolStatuses(legacy, new Set(['gemini']), options), legacy);
+});
+
+test('accounts with different pool lists keep their own pools (finding 3)', () => {
+    const workspaceA = 'aaa111';
+    const workspaceB = 'bbb222';
+    const statusA = {key: 'go', workspace_id: workspaceA, state: 'ok',
+        metrics: [{label: 'A 5h', pool: 'A'}]};
+    const statusB = {key: 'go', workspace_id: workspaceB, state: 'ok',
+        metrics: [{label: 'B 5h', pool: 'B'}]};
+    const rememberedList = mergePoolOptions([], [statusA, statusB]);
+    const options = parsePoolOptions(rememberedList);
+    assert.deepEqual(options, [
+        {key: 'go', pool: 'A', workspace: workspaceA},
+        {key: 'go', pool: 'B', workspace: workspaceB},
+    ]);
+    // Fetch order does not change the remembered list.
+    assert.deepEqual(parsePoolOptions(mergePoolOptions([], [statusB, statusA])), options);
+    // Each account expands into its own pool only: no empty cross cards and
+    // no lost metric.
+    const expanded = expandPoolStatuses([statusA, statusB], ['go'], options);
+    assert.deepEqual(expanded.map(entry => [entry.workspace_id, entry.pool]), [
+        [workspaceA, 'A'],
+        [workspaceB, 'B'],
+    ]);
+    // A failed account keeps its remembered pools while the ok one refreshes.
+    const mixed = parsePoolOptions(mergePoolOptions(rememberedList, [
+        {key: 'go', workspace_id: workspaceA, state: 'ok', metrics: [{pool: 'A2'}]},
+        {key: 'go', workspace_id: workspaceB, state: 'net_err', metrics: []},
+    ]));
+    assert.deepEqual(mixed, [
+        {key: 'go', pool: 'A2', workspace: workspaceA},
+        {key: 'go', pool: 'B', workspace: workspaceB},
+    ]);
+    // A failed FIRST account does not stop the second from refreshing.
+    const reversed = parsePoolOptions(mergePoolOptions(rememberedList, [
+        {key: 'go', workspace_id: workspaceB, state: 'net_err', metrics: []},
+        {key: 'go', workspace_id: workspaceA, state: 'ok', metrics: [{pool: 'A2'}]},
+    ]));
+    assert.deepEqual(reversed, mixed);
+    // The editor builds one card per reported (account, pool) pair.
+    const data = goData({'pool-options': options.map(option => JSON.stringify(option))});
+    data.goAccounts = [
+        {title: 'A', workspaceId: workspaceA},
+        {title: 'B', workspaceId: workspaceB},
+    ];
+    const cards = poolCards('go', data);
+    assert.equal(cards.length, 2);
+    assert.deepEqual(cards.map(card => [card.workspaceId, card.pool]), [
+        [workspaceA, 'A'],
+        [workspaceB, 'B'],
+    ]);
+    // Their ids are the ones the popup composes for the same statuses.
+    const accountIds = accountLayoutIds('go', [workspaceA, workspaceB]);
+    const suffixMap = new Map([
+        [`go\n${workspaceA}`, accountIds[0].slice('go:'.length)],
+        [`go\n${workspaceB}`, accountIds[1].slice('go:'.length)],
+    ]);
+    const popup = withPoolLayoutIds(expanded, assignLayoutIds(expanded), options, suffixMap);
+    assert.deepEqual(popup.sort(), cards.map(card => card.id).sort());
 });

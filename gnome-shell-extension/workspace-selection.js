@@ -249,11 +249,19 @@ export function prunedHiddenPools(configuredEntries, remembered) {
  * the gauges the popup shows.  A status whose provider has no hidden pool is
  * returned as it is; a metric without a pool belongs to the merged card and
  * is kept.
+ *
+ * `splitKeys`, when given, limits the filtering to the providers that are
+ * split at render time: a provider that returned to its merged card displays
+ * every pool's gauges, so a stale hidden entry must not hide them from the
+ * consumer.
  */
-export function filterHiddenPoolMetrics(statuses, entries) {
+export function filterHiddenPoolMetrics(statuses, entries, splitKeys = null) {
     const list = statuses ?? [];
+    const limited = splitKeys instanceof Set ? splitKeys : null;
     const hiddenByKey = new Map();
     for (const entry of parseHiddenPoolEntries(entries)) {
+        if (limited && !limited.has(entry.key))
+            continue;
         let pools = hiddenByKey.get(entry.key);
         if (!pools) {
             pools = new Set();

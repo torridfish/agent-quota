@@ -407,6 +407,11 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             this._poolOptions,
             this._accountSuffixesByKey,
         );
+        // The split providers that still have a visible pool: only their
+        // cards render, so only their hidden pools may filter the gauges the
+        // popup shows (the icon and the popup use this one set).
+        this._splitPoolKeys = new Set([...this._poolSplit]
+            .filter(key => this._visiblePoolOptions.some(option => option.key === key)));
         statuses = filterHiddenAccounts(statuses, this._settings.get_strv('hidden-accounts'));
         this._rememberMetricOptions(statuses);
         this._rememberTopbarMetricOptions(statuses);
@@ -425,7 +430,8 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // for the failure.
         const iconScope = this._settings.get_strv('topbar-metrics').length
             ? statuses
-            : filterHiddenPoolMetrics(visible, this._settings.get_strv('hidden-pools'));
+            : filterHiddenPoolMetrics(
+                visible, this._settings.get_strv('hidden-pools'), this._splitPoolKeys ?? null);
         this._setIconState(this._iconState(iconScope));
         this._setErrorBadge(failed.length > 0);
 
@@ -584,8 +590,9 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // saved.
         const visiblePools = this._visiblePoolOptions
             ?? parsePoolOptions(this._settings.get_strv('pool-options'));
-        const splitForRender = new Set([...(this._poolSplit ?? new Set())]
-            .filter(key => visiblePools.some(option => option.key === key)));
+        const splitForRender = this._splitPoolKeys
+            ?? new Set([...(this._poolSplit ?? new Set())]
+                .filter(key => visiblePools.some(option => option.key === key)));
         const poolStatuses = expandPoolStatuses(
             statuses,
             splitForRender,
