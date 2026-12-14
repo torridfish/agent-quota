@@ -115,6 +115,24 @@ test('provider plan replaces the provider name and can hide org names', () => {
         providerPlan({key: 'codex', plan: 'Business (Studio)'}, false),
         'Business',
     );
+    // A saved Claude account title is the user's own text and is never
+    // rewritten, even when it ends in parentheses: two accounts titled
+    // "Work (EU)" and "Work (US)" must stay distinguishable.
+    assert.equal(
+        providerPlan({key: 'claude', plan: 'Work (EU)', workspace_id: 'fp-eu'}, false),
+        'Work (EU)',
+    );
+    assert.equal(
+        providerPlan({key: 'claude', plan: 'Work (US)', workspace_id: 'fp-us'}, false),
+        'Work (US)',
+    );
+    // The single browser account has no workspace id and keeps the old rule.
+    assert.equal(providerPlan({key: 'claude', plan: 'Team (Elsa Lab)'}, false), 'Team');
+    // A Codex workspace card still strips the workspace name.
+    assert.equal(
+        providerPlan({key: 'codex', plan: 'Business (Studio)', workspace_id: 'ws-1'}, false),
+        'Business',
+    );
     // Only Claude and Codex strip workspace suffixes.
     assert.equal(providerPlan({key: 'go', plan: 'Team (Studio)'}, false), 'Team (Studio)');
     assert.equal(providerPlan({key: 'gemini', plan: '', name: 'Gemini'}), 'Gemini');
@@ -1011,8 +1029,14 @@ test('the popup hides account cards and migrates the bare go entry to the first 
         /migrateBareAccountLayoutJson\(titleMigrated, 'go', goAccountIds\)/);
     assert.match(layoutModelSource,
         /migrateAccountTitleTopbarPins\(\s*'go', goAccounts, poolMigration\.metrics\['topbar-metrics'\]\)/);
+    // Claude saved accounts move the bare `claude` entry to their first
+    // account card with the same rule (their ids were never title-based).
+    assert.match(layoutModelSource, /status\?\.key === 'claude' && status\.workspace_id/);
+    assert.match(layoutModelSource,
+        /migrateBareAccountLayoutJson\([\s\S]*?'claude', claudeAccountIds\)/);
+    assert.doesNotMatch(layoutModelSource, /migrateAccountTitleLayoutJson\([^)]*'claude'/);
     // Account ids are fixed over every account before the hidden ones go.
-    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go'])");
+    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude'])");
     assert.ok(ids >= 0 && ids < hidden);
     // Pool-split statuses are expanded before ids are assigned, then the
     // shared pool mapping overrides their ids (the ids the layout page builds).

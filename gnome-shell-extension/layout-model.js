@@ -466,13 +466,22 @@ export function migrateStoredLayout({
             workspaceId: String(status.workspace_id),
         }));
     const goAccountIds = goAccounts.map(account => account.workspaceId);
+    // Claude saved accounts have the same stable fingerprint ids, but their
+    // ids were never title-based (multi-account support starts with
+    // fingerprints), so only the bare `claude` entry of the old single-browser
+    // layout moves to the first account's card.
+    const claudeAccountIds = statuses
+        .filter(status => status?.key === 'claude' && status.workspace_id)
+        .map(status => String(status.workspace_id));
     // Title-based entries rename before the bare `go` entry moves, so the
     // newer title entry keeps its account when both exist.
     const titleMigrated = migrateAccountTitleLayoutJson(
         migrateBareProviderLayoutJson(poolMigration.layout, 'codex', codexWorkspaceIds),
         'go', goAccounts);
     return {
-        layout: migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds),
+        layout: migrateBareAccountLayoutJson(
+            migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds),
+            'claude', claudeAccountIds),
         poolOptions: poolMigration.options,
         hiddenPools: poolMigration.hidden,
         hiddenAccounts: migrateAccountTitleHiddenEntries('go', goAccounts, hiddenAccounts),

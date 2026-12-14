@@ -377,10 +377,10 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                 .map(option => option.id),
             this._settings.get_strv('codex-workspaces'),
         );
-        // Account cards of other providers (OpenCode Go) that the user hid.
-        // Their layout ids are fixed first, over every account, so hiding one
-        // account never changes the id of another (see accountLayoutIdMap).
-        this._accountLayoutIds = accountLayoutIdMap(statuses, ['go']);
+        // Account cards of other providers (OpenCode Go, Claude) that the user
+        // hid.  Their layout ids are fixed first, over every account, so hiding
+        // one account never changes the id of another (see accountLayoutIdMap).
+        this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude']);
         // The resolved suffix of each account card id (`abc123` in
         // `go:abc123`).  A composed pool card reuses it, so an id with both an
         // account and a pool is `go:abc123@C_C` in the popup and in the page.
@@ -945,7 +945,8 @@ class AgentQuotaIndicator extends PanelMenu.Button {
      * so the account list is the Go statuses of this payload, which the
      * backend returns in saved-account order (a failed account still reports
      * its workspace id).  The settings page hands the entry to the first
-     * account of its `goAccounts` list, the same account.
+     * account of its `goAccounts` list, the same account.  Claude's saved
+     * session-key accounts use the same rule with `claudeAccounts`.
      *
      * Account cards also used to be keyed by title.  Their current ids are key
      * fingerprints, so saved title-based layout entries, hidden entries and

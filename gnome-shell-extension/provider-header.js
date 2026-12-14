@@ -14,6 +14,12 @@ export function providerPlan(status, showOrgName = true) {
     const plan = status?.plan || status?.name || '';
     if (showOrgName || !ORG_PLAN_PROVIDERS.has(status?.key))
         return plan;
+    // A saved Claude account title occupies the plan field, and it is the
+    // user's own text: "Work (EU)" must not become "Work" (it would then be
+    // indistinguishable from "Work (US)").  The single browser account has no
+    // workspace id and still gets the Claude org suffix removed.
+    if (status?.key === 'claude' && status.workspace_id)
+        return plan;
     return plan.replace(ORG_SUFFIX, '').trim();
 }
 

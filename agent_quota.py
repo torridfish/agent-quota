@@ -65,7 +65,10 @@ class ProviderMeta:
 # in registration order, which is also the table row order within each section.
 PROVIDER_META: dict[str, ProviderMeta] = {
     "claude": ProviderMeta(
-        "Claude", "Claude.ai 5h / 7d subscription windows (browser cookies)", "usage"
+        "Claude",
+        "Claude.ai 5h / 7d subscription windows (browser cookies, or multiple "
+        "session keys in claude.conf)",
+        "usage",
     ),
     "codex": ProviderMeta(
         "Codex", "ChatGPT Codex included usage limits (browser cookies)", "usage"
@@ -537,6 +540,12 @@ def _find_nested_value(raw, keys: set[str]):
 def _plan_claude(raw: dict) -> str:
     identity = raw.get("identity") or {}
     value = identity.get("plan")
+    if value not in (None, ""):
+        # A user-chosen account title (a saved session-key account) is shown
+        # verbatim; only the plan label from the API goes through plan-name
+        # formatting.
+        if identity.get("workspace_id"):
+            return str(value)
     plan = _format_plan_value(value)
     team_name = identity.get("team_name")
     if plan == "Team" and team_name:
@@ -1255,9 +1264,9 @@ def _maybe_prompt_for_go_accounts(console: Console) -> None:
             break
         # Same first-free default as the display layer, so leaving it blank
         # never creates a duplicate title.
-        default_title = account_titles([
-            *accounts, {"title": "", "index": number}
-        ])[-1]
+        default_title = account_titles(
+            [*accounts, {"title": "", "index": number}]
+        )[-1]
         used = {account["title"] for account in accounts}
         while True:
             try:
@@ -1286,6 +1295,101 @@ def _maybe_prompt_for_go_accounts(console: Console) -> None:
         console.print(f"  [red]✗[/] {exc}")
         return
     console.print(f"  [green]✓ saved[/] [dim]{GO_CONFIG_PATH}[/]")
+
+
+def _maybe_prompt_for_claude_accounts(console: Console) -> None:
+    """Prompt for one or more Claude session keys, each with a card title."""
+    from rich.markup import escape
+
+    from claude_accounts import (
+        CLAUDE_CONFIG_PATH,
+        MAX_ACCOUNTS,
+        account_titles,
+        check_title,
+        layout_accounts,
+        load_saved_accounts,
+        save_claude_accounts,
+    )
+
+    try:
+        saved = load_saved_accounts()
+    except (OSError, UnicodeDecodeError) as exc:
+        console.print(f"  [red]✗[/] could not read claude.conf: {exc}")
+        return
+    # The snapshot this prompt displayed.  Saving with it refuses the write if
+    # another session replaced the credential while the user was answering.
+    expected = layout_accounts(saved)
+    if saved:
+        titles = ", ".join(escape(title) for title in account_titles(saved))
+        console.print(f"  [dim]Saved Claude accounts: {titles}[/]")
+
+    if not Confirm.ask(
+        "  Replace all saved Claude session keys? "
+        "(the signed-in browser account is used when none are saved)",
+        default=False,
+    ):
+        return
+
+    accounts: list[dict] = []
+    console.print(
+        "  [dim]Enter each session key and a title. Leave the key blank to finish.[/]"
+    )
+    while len(accounts) < MAX_ACCOUNTS:
+        number = len(accounts) + 1
+        used_keys = {account["key"] for account in accounts}
+        while True:
+            key = Prompt.ask(
+                f"  Session key {number}",
+                password=True,
+                default="",
+                show_default=False,
+            ).strip()
+            if not key:
+                break
+            if key in used_keys:
+                console.print("  [red]✗[/] this session key is already entered")
+                continue
+            try:
+                toml_edit.check_secret_value(key)
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+                continue
+            break
+        if not key:
+            break
+        # Same first-free default as the display layer, so leaving it blank
+        # never creates a duplicate title.
+        default_title = account_titles(
+            [*accounts, {"title": "", "index": number}]
+        )[-1]
+        used = {account["title"] for account in accounts}
+        while True:
+            try:
+                title = check_title(
+                    Prompt.ask(f"  Title {number}", default=default_title)
+                ) or default_title
+                if title in used:
+                    raise ValueError(f"title already used: {escape(title)}")
+                break
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+        accounts.append({"key": key, "title": title})
+
+    if not accounts and not saved:
+        console.print("  [yellow]No change.[/]")
+        return
+    if not accounts and not Confirm.ask(
+        "  Remove all saved Claude accounts?", default=False
+    ):
+        console.print("  [yellow]No change.[/]")
+        return
+
+    try:
+        save_claude_accounts(accounts, expected=expected)
+    except (ConfigError, OSError, ValueError) as exc:
+        console.print(f"  [red]✗[/] {exc}")
+        return
+    console.print(f"  [green]✓ saved[/] [dim]{CLAUDE_CONFIG_PATH}[/]")
 
 
 def _maybe_prompt_for_gemini_labels(console: Console) -> None:
@@ -1381,6 +1485,8 @@ def run_setup() -> int:
             enabled.append(key)
             if key == "go":
                 _maybe_prompt_for_go_accounts(console)
+            elif key == "claude":
+                _maybe_prompt_for_claude_accounts(console)
             elif key == "gemini":
                 _maybe_prompt_for_gemini_labels(console)
             else:
@@ -1660,6 +1766,9 @@ def fetch_all(
     accumulate extra threads.
     """
     provider_browsers = provider_browsers or {}
+    # Publish the deadline for providers that fan out internally (see
+    # common.ACTIVE_PROVIDER_TIMEOUT).
+    common.ACTIVE_PROVIDER_TIMEOUT = timeout
     started_at = time.time()
     pre_existing = _snapshot_updating_markers(providers)
     results: dict[str, list[ProviderStatus]] = {}
@@ -1728,6 +1837,7 @@ def fetch_all(
             )
         ]
 
+    common.ACTIVE_PROVIDER_TIMEOUT = None
     return [status for key in providers for status in results[key]]
 
 
