@@ -1,0 +1,139 @@
+"""Tests for saved Gemini refresh tokens and settings edits."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import toml_edit
+from go_accounts import key_fingerprint
+
+
+class GeminiAccountTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "gemini.conf"
+
+    def test_loads_numbered_tokens_in_numeric_order(self):
+        import gemini_accounts as store
+
+        self.assertEqual(store.GEMINI_CONFIG_PATH, Path.home() / ".config/agent-quota/gemini.conf")
+        self.assertEqual(store.load_saved_accounts(self.path), [])
+        self.path.write_text(
+            "GEMINI_REFRESH_TOKEN_10=last==\nGEMINI_TITLE_10=Work\n"
+            "GEMINI_TITLE_3=orphan\nGEMINI_REFRESH_TOKEN_3=  \n"
+            "GEMINI_REFRESH_TOKEN_2=old\nGEMINI_REFRESH_TOKEN_2= first \n"
+            "GEMINI_REFRESH_TOKEN_01=ignored\nGEMINI_REFRESH_TOKEN_0=ignored\n"
+        )
+        self.assertEqual(store.load_saved_accounts(self.path), [
+            {"key": "first", "title": "", "index": 2},
+            {"key": "last==", "title": "Work", "index": 10},
+        ])
+
+    def test_titles_skip_reserved_names(self):
+        from gemini_accounts import account_titles
+
+        self.assertEqual(account_titles([{}, {}, {}]), ["Gemini", "Gemini 2", "Gemini 3"])
+        self.assertEqual(account_titles([{}, {"title": "Gemini"}, {}, {"title": "Gemini 3"}]),
+                         ["Gemini 2", "Gemini", "Gemini 4", "Gemini 3"])
+
+    def test_layout_exposes_only_titles_indexes_and_distinct_fingerprints(self):
+        import gemini_accounts as store
+
+        accounts = [{"key": "private-token", "index": i} for i in (1, 4)]
+        fingerprint = key_fingerprint("private-token")
+        self.assertEqual(store.workspace_ids(accounts), [fingerprint, fingerprint + "#2"])
+        self.assertEqual(store.layout_accounts(accounts), [
+            {"index": 1, "title": "Gemini", "workspaceId": fingerprint},
+            {"index": 4, "title": "Gemini 2", "workspaceId": fingerprint + "#2"},
+        ])
+
+    def test_save_prunes_stale_lines_and_keeps_labels_and_comments(self):
+        import gemini_accounts as store
+
+        labels = b"# keep\r\nGEMINI_PLAN=Pro\r\nGEMINI_USER=user@example.org\r\nOTHER=yes\r\n"
+        self.path.write_bytes(labels + (
+            b"GEMINI_REFRESH_TOKEN=legacy\r\nGEMINI_TITLE=legacy\r\n"
+            b"GEMINI_REFRESH_TOKEN_01=wrong\r\nGEMINI_TITLE_0=wrong\r\n"
+            b"GEMINI_REFRESH_TOKEN_1=old\r\nGEMINI_REFRESH_TOKEN_1=duplicate\r\n"
+            b"GEMINI_TITLE_1=obsolete\r\nGEMINI_REFRESH_TOKEN_9=gone\r\nGEMINI_TITLE_9=gone\r\n"
+        ))
+        store.save_gemini_accounts([{"key": " new "}], self.path)
+        self.assertEqual(self.path.read_bytes(), labels + b"GEMINI_REFRESH_TOKEN_1=new\r\n")
+        store.save_gemini_accounts([], self.path)
+        self.assertEqual(self.path.read_bytes(), labels)
+
+    def test_locked_atomic_edits_renumber_and_keep_identity(self):
+        import gemini_accounts as store
+
+        with patch.object(toml_edit, "file_lock", wraps=toml_edit.file_lock) as lock:
+            store.save_gemini_accounts([{"key": "drop"}, {"key": "keep"}], self.path)
+            lock.assert_called_once_with(self.path)
+            lock.reset_mock()
+            before = store.layout_accounts(store.load_saved_accounts(self.path))
+            with self.path.open() as old:
+                result = store.update_gemini_accounts(
+                    [{"index": 2, "title": " Work "}, {"key": "added"}], before, self.path
+                )
+                self.assertIn("GEMINI_REFRESH_TOKEN_1=drop", old.read())
+            lock.assert_called_once_with(self.path)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        saved = store.load_saved_accounts(self.path)
+        self.assertEqual(saved, [
+            {"index": 1, "key": "keep", "title": "Work"},
+            {"index": 2, "key": "added", "title": ""},
+        ])
+        self.assertEqual(result, store.layout_accounts(saved))
+        self.assertEqual(result[0]["workspaceId"], before[1]["workspaceId"])
+
+    def test_stale_snapshot_cannot_remove_a_replaced_token(self):
+        import gemini_accounts as store
+
+        before = store.update_gemini_accounts([{"key": "original"}], [], self.path)
+        store.save_gemini_accounts([{"key": "replacement"}], self.path, expected=before)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            store.update_gemini_accounts([], before, self.path)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            store.save_gemini_accounts([], self.path, expected=before)
+        with self.assertRaises(ValueError):
+            store.update_gemini_accounts([], None, self.path)
+        self.assertEqual(store.load_saved_accounts(self.path)[0]["key"], "replacement")
+
+    def test_invalid_edits_are_atomic_and_errors_hide_tokens(self):
+        import gemini_accounts as store
+
+        token = "private-refresh-token"
+        snapshot = store.update_gemini_accounts([{"key": token}], [], self.path)
+        original = self.path.read_bytes()
+        for entries in (
+            [{"index": token}], [{"index": token, "title": "bad\nname"}],
+            [{"index": True}], [{"index": 1}, {"index": 1}],
+            [{"index": 1, "key": token}], [{"index": 1}, {"key": token}],
+            [{"key": " "}], [{"key": token + "\u2028bad"}],
+            [{"key": "other"}, {"key": token, "title": "a\nb"}],
+            [{"key": token, "title": "Work"}, {"key": "other", "title": "Work"}],
+        ):
+            with self.subTest(entries=entries), self.assertRaises(ValueError) as error:
+                store.update_gemini_accounts(entries, snapshot, self.path)
+            self.assertNotIn(token, str(error.exception))
+            self.assertEqual(self.path.read_bytes(), original)
+        with self.assertRaises(ValueError) as error:
+            store.save_gemini_accounts([{"index": token, "key": ""}], self.path)
+        self.assertNotIn(token, str(error.exception))
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_oversized_existing_list_can_be_edited_but_cannot_grow(self):
+        import gemini_accounts as store
+
+        self.assertEqual(store.MAX_ACCOUNTS, 10)
+        accounts = [{"key": str(i)} for i in range(store.MAX_ACCOUNTS + 1)]
+        with self.assertRaises(ValueError):
+            store.save_gemini_accounts(accounts, self.path)
+        self.path.write_text("".join(
+            f"GEMINI_REFRESH_TOKEN_{i}={i}\n" for i in range(1, len(accounts) + 1)
+        ))
+        store.save_gemini_accounts(accounts, self.path)
+        snapshot = store.layout_accounts(store.load_saved_accounts(self.path))
+        with self.assertRaises(ValueError):
+            store.update_gemini_accounts(accounts + [{"key": "extra"}], snapshot, self.path)
