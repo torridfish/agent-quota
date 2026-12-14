@@ -134,7 +134,12 @@ def _redact_context(match: re.Match[str]) -> str:
     label, value, rest = match.groups()
     normalized = label.lower().replace("_", "").replace("-", "")
     if normalized not in _ALWAYS_SECRET_LABELS and not _looks_secret(value):
-        return match.group(0)
+        # This clause starts with ordinary prose (or a date). Keep the match
+        # text but scan its remainder, so a later explicit credential label
+        # (`Session 2026-04-14 other=1 password summerhouse`) is not swallowed
+        # by this match and left unredacted.
+        head = match.group(0)[: len(match.group(0)) - len(rest)]
+        return head + redact_secrets(rest)
     # Drop unlabelled trailing tokens, but keep a recognizable following
     # assignment (`other=1`); the assignment pass redacts it if it is itself a
     # credential. Re-run the full redaction on the tail so a later credential

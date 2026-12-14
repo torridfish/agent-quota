@@ -779,6 +779,35 @@ class ZaiMetadataCredentialTests(unittest.TestCase):
         self.assertNotIn("abc123", status.error)
         self.assert_output_clean([status], "summerhouse", "abc123")
 
+    def test_date_prefix_password_in_provider_error_is_scrubbed(self) -> None:
+        from providers import zai
+
+        response = {
+            "success": False,
+            "msg": (
+                "Session 2026-04-14 other=1 "
+                "password summerhouse sessionKey=abc123"
+            ),
+        }
+
+        def fetch(browsers):
+            with mock.patch(
+                "urllib.request.urlopen", return_value=self.response(response)
+            ):
+                return zai.get_zai_quota(self.OPAQUE)
+
+        provider = _Provider(
+            name="Z.ai", mode="usage", fetch=fetch,
+            adapt=agent_quota._adapt_zai, plan=agent_quota._plan_zai,
+        )
+        (status,) = agent_quota.fetch_one("zai", provider, None)
+        # The date and the safe assignment survive; both credentials do not.
+        self.assertIn("Session 2026-04-14", status.error)
+        self.assertIn("other=1", status.error)
+        self.assertNotIn("summerhouse", status.error)
+        self.assertNotIn("abc123", status.error)
+        self.assert_output_clean([status], "summerhouse", "abc123")
+
 
 class DeepSeekBalancePrecisionTests(unittest.TestCase):
     """Round 3, finding 3: valid balances keep their precision."""
@@ -942,6 +971,48 @@ class ProseRedactionTests(unittest.TestCase):
             agent_quota.write_state_file(target, payload)
             written = target.read_text(encoding="utf-8")
         self.assertNotIn("summerhouse", written)
+
+    def test_date_prefix_does_not_hide_a_later_password(self) -> None:
+        redacted = agent_quota.redact_secrets(
+            "API error: Session 2026-04-14 other=1 "
+            "password summerhouse sessionKey=abc123"
+        )
+        self.assertIn("Session 2026-04-14", redacted)
+        self.assertIn("other=1", redacted)
+        self.assertNotIn("summerhouse", redacted)
+        self.assertNotIn("abc123", redacted)
+
+    def test_expired_token_prose_does_not_hide_a_later_password(self) -> None:
+        redacted = agent_quota.redact_secrets(
+            "API error: token expired other=1 "
+            "password summerhouse sessionKey=abc123"
+        )
+        self.assertIn("token expired", redacted)
+        self.assertIn("other=1", redacted)
+        self.assertNotIn("summerhouse", redacted)
+        self.assertNotIn("abc123", redacted)
+
+    def test_date_prefix_password_is_absent_from_json_and_state_file(self) -> None:
+        status = ProviderStatus(
+            key="zai", name="Z.ai", mode="usage", state="auth_err",
+            error=(
+                "API error: Session 2026-04-14 other=1 "
+                "password summerhouse sessionKey=abc123"
+            ),
+        )
+        payload = agent_quota._status_json([status])
+        text = json.dumps(payload)
+        error = payload["statuses"][0]["error"]
+        self.assertIn("Session 2026-04-14", error)
+        self.assertIn("other=1", error)
+        self.assertNotIn("summerhouse", text)
+        self.assertNotIn("abc123", text)
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            agent_quota.write_state_file(target, payload)
+            written = target.read_text(encoding="utf-8")
+        self.assertNotIn("summerhouse", written)
+        self.assertNotIn("abc123", written)
 
 
 class DecimalBoundTests(unittest.TestCase):
