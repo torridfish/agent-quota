@@ -2018,3 +2018,143 @@ class CodexSetupLockedGuardTests(unittest.TestCase):
             captured["kwargs"]["expected_credentials"],
             codex_accounts.credential_snapshot(saved),
         )
+
+
+class CodexMidFetchDuplicateTests(unittest.TestCase):
+    def test_a_duplicate_added_during_the_fetch_is_not_substituted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=a1\n"
+                "CODEX_REFRESH_TOKEN_1=r1\n"
+                "CODEX_ID_1=unique-at-start\n"
+                "CODEX_TITLE_1=Alpha\n",
+            )
+            snapshot = codex_accounts.load_saved_accounts(path)
+            # During the fetch another writer adds B with the SAME id, rotates
+            # A to index 2, and puts B at A's old index 1.
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=b1\n"
+                "CODEX_REFRESH_TOKEN_1=rb1\n"
+                "CODEX_ID_1=unique-at-start\n"
+                "CODEX_TITLE_1=Beta\n"
+                "CODEX_ACCESS_TOKEN_2=a1-rotated\n"
+                "CODEX_REFRESH_TOKEN_2=r1-rotated\n"
+                "CODEX_ID_2=unique-at-start\n"
+                "CODEX_TITLE_2=Alpha\n",
+            )
+            exchanges = []
+
+            def exchange(refresh_token):
+                exchanges.append(refresh_token)
+                return "fresh-a", "rotated-a"
+
+            result = codex_accounts.refresh_saved_account(
+                snapshot[0],
+                exchange,
+                path,
+                ambiguous_ids=codex_accounts.ambiguous_account_ids(snapshot),
+            )
+            text = path.read_text(encoding="utf-8")
+        # The id is ambiguous in the file now: no fallback may hand B's
+        # credentials to A's refresh.
+        self.assertIsNone(result)
+        self.assertEqual(exchanges, [])
+        self.assertNotIn("fresh-a", text)
+
+    def test_the_current_file_duplicate_set_is_enough_without_the_snapshot_set(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=a1\nCODEX_REFRESH_TOKEN_1=r1\n"
+                "CODEX_ID_1=dup\nCODEX_TITLE_1=Alpha\n",
+            )
+            snapshot = codex_accounts.load_saved_accounts(path)
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=b1\nCODEX_REFRESH_TOKEN_1=rb1\n"
+                "CODEX_ID_1=dup\nCODEX_TITLE_1=Beta\n"
+                "CODEX_ACCESS_TOKEN_2=a1-\nCODEX_REFRESH_TOKEN_2=r1-\n"
+                "CODEX_ID_2=dup\nCODEX_TITLE_2=Alpha\n",
+            )
+            exchanges = []
+
+            def exchange(refresh_token):
+                exchanges.append(refresh_token)
+                return "fresh-a", "rotated-a"
+
+            result = codex_accounts.refresh_saved_account(
+                snapshot[0], exchange, path, ambiguous_ids=set()
+            )
+        self.assertIsNone(result)
+        self.assertEqual(exchanges, [])
+
+    def test_the_provider_retry_never_uses_a_mid_fetch_duplicate_header(self) -> None:
+        headers_used = []
+
+        def script(call):
+            method, url, headers = call
+            if url == "https://chatgpt.com/":
+                return FakeResponse(200, {})
+            auth = headers.get("Authorization")
+            headers_used.append(auth)
+            if auth == "Bearer a1":
+                return FakeResponse(401, {})
+            return FakeResponse(200, {"plan_type": "pro"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=a1\nCODEX_REFRESH_TOKEN_1=r1\n"
+                "CODEX_ID_1=unique-at-start\nCODEX_TITLE_1=Alpha\n",
+            )
+            snapshot = codex_accounts.load_saved_accounts(path)
+            # B appears with A's id while A's fetch is in flight.
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=b1\nCODEX_REFRESH_TOKEN_1=rb1\n"
+                "CODEX_ID_1=unique-at-start\nCODEX_TITLE_1=Beta\n"
+                "CODEX_ACCESS_TOKEN_2=a1-\nCODEX_REFRESH_TOKEN_2=r1-\n"
+                "CODEX_ID_2=unique-at-start\nCODEX_TITLE_2=Alpha\n",
+            )
+            with mock.patch.object(codex_accounts, "CODEX_CONFIG_PATH", path), \
+                    mock.patch.object(codex, "get_cached_or_fetch", self_passthrough_cache()), \
+                    mock.patch.object(codex.requests, "Session", return_value=FakeSession(script)), \
+                    mock.patch.object(codex.time, "sleep"):
+                usages = codex._fetch_codex_account_usages_uncached(snapshot)
+        self.assertIn("_error", usages[0])
+        # The only request for A used A's token; B's token was never adopted.
+        self.assertNotIn("Bearer b1", headers_used)
+
+
+class CodexSetupMergeTests(unittest.TestCase):
+    def test_entering_one_accounts_access_with_anothers_refresh_is_refused(self) -> None:
+        import agent_quota
+
+        saved = [
+            {"key": "a1", "refresh_token": "r1", "account_id": "acc-a",
+             "title": "Alpha", "id": "card-a", "index": 1},
+            {"key": "a2", "refresh_token": "r2", "account_id": "acc-b",
+             "title": "Beta", "id": "card-b", "index": 2},
+        ]
+        saves = []
+        console = mock.Mock()
+
+        def capture(accounts, **kwargs):
+            saves.append(accounts)
+
+        with mock.patch.object(agent_quota, "Console", return_value=console), \
+                mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
+                mock.patch.object(agent_quota, "Prompt") as prompt, \
+                mock.patch.object(codex_accounts, "load_saved_accounts", return_value=saved), \
+                mock.patch.object(codex_accounts, "save_codex_accounts", side_effect=capture):
+            # A's access token with B's refresh token.
+            prompt.ask.side_effect = ["a1", "r2", "Merged", ""]
+            agent_quota._maybe_prompt_for_codex_accounts(console)
+        self.assertEqual(saves, [])
+        printed = " ".join(str(call) for call in console.print.call_args_list)
+        self.assertIn("different saved accounts", printed)

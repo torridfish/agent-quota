@@ -654,7 +654,13 @@ def refresh_saved_account(
     def edit(text: str) -> str:
         values = parse_conf(text)
         saved = accounts_from_values(values)
-        target = _find_saved_account(saved, account, ambiguous_ids)
+        # A duplicate can APPEAR in the file while the fetch is in flight
+        # (another writer adds or renumbers an account with the same id), so
+        # the guard is the union of the snapshot's ambiguities and the ones
+        # the current file holds, not just the snapshot's.
+        live_ambiguous = ambiguous_account_ids(saved)
+        ambiguous = set(ambiguous_ids or ()) | live_ambiguous
+        target = _find_saved_account(saved, account, ambiguous)
         if target is None:
             return text
         if not _same_tokens(target, account):
