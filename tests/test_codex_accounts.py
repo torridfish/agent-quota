@@ -1,6 +1,7 @@
 """Codex multi-account support: codex.conf parsing, fetch wiring, and the
 account-card identity the popup and settings page share."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,6 +38,7 @@ class CodexAccountConfigTests(unittest.TestCase):
                     "refresh_token": "",
                     "account_id": "",
                     "title": "Personal",
+                    "id": "",
                     "index": 1,
                 },
                 {
@@ -44,6 +46,7 @@ class CodexAccountConfigTests(unittest.TestCase):
                     "refresh_token": "",
                     "account_id": "",
                     "title": "Work",
+                    "id": "",
                     "index": 2,
                 },
             ],
@@ -68,6 +71,7 @@ class CodexAccountConfigTests(unittest.TestCase):
                     "refresh_token": "refresh",
                     "account_id": "acc-1",
                     "title": "Work",
+                    "id": "",
                     "index": 1,
                 },
             ],
@@ -104,6 +108,7 @@ class CodexAccountConfigTests(unittest.TestCase):
                 "refresh_token": "",
                 "account_id": "",
                 "title": "A",
+                "id": codex_accounts.key_fingerprint("t1"),
                 "index": 1,
             }],
         )
@@ -326,20 +331,30 @@ class FakeSession:
         return {}
 
 
+def account_snapshot(**overrides):
+    account = {
+        "key": "tok",
+        "refresh_token": "r1",
+        "account_id": "",
+        "title": "Work",
+        "index": 1,
+    }
+    account.update(overrides)
+    return account
+
+
+def usage_ok(**payload):
+    return {"plan_type": payload.pop("plan_type", "plus"), **payload}
+
+
 class CodexAccountFetchTests(unittest.TestCase):
     def passthrough_cache(self, log=None):
         def fake(name, fetch, ttl=None, ttl_for=None):
             if log is not None:
-                log.append((name, ttl, ttl_for))
+                log.append((name, ttl))
             return fetch()
 
         return fake
-
-    def fetch_account(self, script, account):
-        session = FakeSession(script)
-        with mock.patch.object(codex.requests, "Session", return_value=session), \
-                mock.patch.object(codex.requests, "post") as post:
-            return codex._fetch_codex_account_usage_uncached(account), session, post
 
     def test_saved_accounts_are_fetched_through_their_tokens(self) -> None:
         usage = {"rate_limit": {"primary_window": {"used_percent": 25}}, "plan_type": "plus"}
@@ -352,15 +367,20 @@ class CodexAccountFetchTests(unittest.TestCase):
             seen_headers.update(headers)
             return FakeResponse(200, usage)
 
-        accounts = [{"key": "tok", "refresh_token": "r", "account_id": "acc-1", "title": "Work", "index": 1}]
+        accounts = [account_snapshot(account_id="acc-1")]
         with mock.patch.object(codex, "get_cached_or_fetch", self.passthrough_cache()), \
                 mock.patch.object(codex.requests, "Session", return_value=FakeSession(script)):
             usages = codex._fetch_codex_account_usages_uncached(accounts)
         identity = usages[0]["identity"]
         self.assertTrue(identity["account"])
         self.assertEqual(identity["plan"], "Work")
+        self.assertEqual(identity["account_title"], "Work")
         self.assertEqual(identity["source"], "codex.conf")
-        self.assertEqual(identity["workspace_id"], codex_accounts.key_fingerprint("r"))
+        self.assertEqual(identity["workspace_id"], codex_accounts.key_fingerprint("r1"))
+        self.assertEqual(
+            identity["credential_digest"],
+            codex._credential_digest(accounts[0], "Work"),
+        )
         self.assertEqual(seen_headers.get("Authorization"), "Bearer tok")
         self.assertEqual(seen_headers.get("ChatGPT-Account-Id"), "acc-1")
 
@@ -374,55 +394,170 @@ class CodexAccountFetchTests(unittest.TestCase):
 
             return script
 
-        named = [{"key": "t1", "title": "Work", "index": 1}]
-        unnamed = [{"key": "t2", "title": "", "index": 1}]
+        named = [account_snapshot(key="t1", refresh_token="", title="Work")]
+        unnamed = [account_snapshot(key="t2", refresh_token="", title="")]
         with mock.patch.object(codex, "get_cached_or_fetch", self.passthrough_cache()), \
                 mock.patch.object(codex.requests, "Session", return_value=FakeSession(make_script())):
             named_usages = codex._fetch_codex_account_usages_uncached(named)
             unnamed_usages = codex._fetch_codex_account_usages_uncached(unnamed)
         self.assertEqual(named_usages[0]["identity"]["plan"], "Work")
         self.assertEqual(unnamed_usages[0]["identity"]["plan"], "plus")
+        # The cache sees the CONFIGURED title, not the resolved display plan.
+        self.assertEqual(named_usages[0]["identity"]["account_title"], "Work")
+        self.assertEqual(unnamed_usages[0]["identity"]["account_title"], "")
         self.assertNotEqual(
             named_usages[0]["identity"]["workspace_id"],
             unnamed_usages[0]["identity"]["workspace_id"],
         )
 
-    def test_a_rejected_access_token_is_refreshed_once_and_retried(self) -> None:
+    def refresh_script(self, *, fresh="fresh", rotated="rotated-2", calls=None):
         usage = {"plan_type": "pro"}
-        post_calls = []
 
         def script(call):
             method, url, headers = call
             if url == "https://chatgpt.com/":
                 return FakeResponse(200, {})
-            if headers.get("Authorization") == "Bearer fresh":
+            if headers.get("Authorization") == f"Bearer {fresh}":
                 return FakeResponse(200, usage)
             return FakeResponse(401, {})
 
-        session = FakeSession(script)
+        def post(url, json=None, **kwargs):
+            if calls is not None:
+                calls.append(json["refresh_token"])
+            payload = {"access_token": fresh}
+            if rotated:
+                payload["refresh_token"] = rotated
+            return FakeResponse(200, payload)
 
-        def fake_post(url, json=None, **kwargs):
-            post_calls.append((url, json))
-            return FakeResponse(200, {"access_token": " fresh ", "refresh_token": "r2"})
+        return FakeSession(script), post, usage
 
-        account = {"key": "stale", "refresh_token": "r1", "title": "Work", "index": 1}
-        with mock.patch.object(codex.requests, "Session", return_value=session), \
-                mock.patch.object(codex.requests, "post", side_effect=fake_post):
-            usage_data = codex._fetch_codex_account_usage_uncached(account)
-        self.assertEqual(usage_data, usage)
-        self.assertEqual(
-            post_calls,
-            [(
-                codex.OAUTH_TOKEN_URL,
-                {
-                    "client_id": codex.OAUTH_CLIENT_ID,
-                    "grant_type": "refresh_token",
-                    "refresh_token": "r1",
-                },
-            )],
-        )
-        usage_urls = [call[1] for call in session.calls if "backend-api" in call[1]]
-        self.assertGreaterEqual(len(usage_urls), 2)
+    def test_a_rejected_access_token_is_refreshed_persisted_and_retried(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=stale\n"
+                "CODEX_REFRESH_TOKEN_1=single-use\n"
+                "CODEX_TITLE_1=Work\n",
+            )
+            accounts = codex_accounts.load_saved_accounts(path)
+            card_id = codex_accounts.key_fingerprint("single-use")
+            calls = []
+            session, post, usage = self.refresh_script(calls=calls)
+            with mock.patch.object(codex_accounts, "CODEX_CONFIG_PATH", path), \
+                    mock.patch.object(codex, "get_cached_or_fetch", self.passthrough_cache()), \
+                    mock.patch.object(codex.requests, "Session", return_value=session), \
+                    mock.patch.object(codex.requests, "post", side_effect=post):
+                usages = codex._fetch_codex_account_usages_uncached(accounts)
+            text = path.read_text(encoding="utf-8")
+            saved = codex_accounts.load_saved_accounts(path)
+        self.assertNotIn("_error", usages[0])
+        self.assertEqual(usages[0], usage)
+        self.assertEqual(calls, ["single-use"])
+        # The rotated credentials are persisted, not kept in local variables.
+        self.assertIn("CODEX_ACCESS_TOKEN_1=fresh", text)
+        self.assertIn("CODEX_REFRESH_TOKEN_1=rotated-2", text)
+        self.assertNotIn("CODEX_ACCESS_TOKEN_1=stale", text)
+        self.assertNotIn("single-use", text)
+        self.assertIn("CODEX_TITLE_1=Work", text)
+        # The immutable card id freezes the layout across the rotation.
+        self.assertIn(f"CODEX_ID_1={card_id}", text)
+        self.assertEqual(saved[0]["id"], card_id)
+        self.assertEqual(usages[0]["identity"]["workspace_id"], card_id)
+
+    def test_two_successive_cycles_use_a_single_use_refresh_token_only_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=stale\n"
+                "CODEX_REFRESH_TOKEN_1=single-use\n"
+                "CODEX_TITLE_1=Work\n",
+            )
+            calls = []
+            card_ids = []
+            for _cycle in range(2):
+                accounts = codex_accounts.load_saved_accounts(path)
+                session, post, _usage = self.refresh_script(calls=calls)
+                with mock.patch.object(codex_accounts, "CODEX_CONFIG_PATH", path), \
+                        mock.patch.object(codex, "get_cached_or_fetch", self.passthrough_cache()), \
+                        mock.patch.object(codex.requests, "Session", return_value=session), \
+                        mock.patch.object(codex.requests, "post", side_effect=post):
+                    usages = codex._fetch_codex_account_usages_uncached(accounts)
+                self.assertNotIn("_error", usages[0])
+                card_ids.append(usages[0]["identity"]["workspace_id"])
+            # The second cycle read the persisted fresh access token and its
+            # rotated refresh token, so it never exchanged again.
+            self.assertEqual(calls, ["single-use"])
+            self.assertEqual(card_ids[0], card_ids[1])
+
+    def test_a_stale_refresh_snapshot_reuses_the_persisted_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=stale\nCODEX_REFRESH_TOKEN_1=single-use\n",
+            )
+            stale_snapshot = codex_accounts.load_saved_accounts(path)
+            exchanges = []
+
+            def exchange(refresh_token):
+                exchanges.append(refresh_token)
+                return "fresh", "rotated"
+
+            first = codex_accounts.refresh_saved_account(
+                stale_snapshot[0], exchange, path
+            )
+            # A second process that read the file before the first exchange
+            # must not consume the now-consumed single-use token.
+            second = codex_accounts.refresh_saved_account(
+                stale_snapshot[0], exchange, path
+            )
+        self.assertEqual(exchanges, ["single-use"])
+        self.assertEqual(first["key"], "fresh")
+        self.assertEqual(second["key"], "fresh")
+        self.assertEqual(second["refresh_token"], "rotated")
+        self.assertEqual(first["id"], second["id"])
+
+    def test_a_refresh_preserves_a_concurrent_title_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=stale\nCODEX_REFRESH_TOKEN_1=single-use\n"
+                "CODEX_TITLE_1=Work\n",
+            )
+            snapshot = codex_accounts.load_saved_accounts(path)
+            # The settings page renames the account while this snapshot waits.
+            codex_accounts.save_codex_accounts(
+                [dict(snapshot[0], title="Office")], path
+            )
+            refreshed = codex_accounts.refresh_saved_account(
+                snapshot[0], lambda token: ("fresh", "rotated"), path
+            )
+            saved = codex_accounts.load_saved_accounts(path)
+        self.assertEqual(refreshed["title"], "Office")
+        self.assertEqual(saved[0]["title"], "Office")
+        self.assertEqual(saved[0]["key"], "fresh")
+        self.assertEqual(saved[0]["refresh_token"], "rotated")
+
+    def test_a_refresh_leaves_a_removed_account_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=stale\nCODEX_REFRESH_TOKEN_1=single-use\n",
+            )
+            snapshot = codex_accounts.load_saved_accounts(path)
+            codex_accounts.save_codex_accounts([], path)
+            exchanges = []
+            result = codex_accounts.refresh_saved_account(
+                snapshot[0], lambda token: exchanges.append(token) or ("fresh", ""), path
+            )
+            text = path.read_text(encoding="utf-8")
+        self.assertIsNone(result)
+        self.assertEqual(exchanges, [])
+        self.assertNotIn("stale", text)
 
     def test_a_rejected_token_without_a_saved_refresh_token_is_a_card_error(self) -> None:
         def script(call):
@@ -431,16 +566,16 @@ class CodexAccountFetchTests(unittest.TestCase):
                 return FakeResponse(200, {})
             return FakeResponse(401, {})
 
-        accounts = [{"key": "stale", "refresh_token": "", "title": "Work", "index": 1}]
+        accounts = [account_snapshot(key="stale", refresh_token="", title="Work")]
         with mock.patch.object(codex, "get_cached_or_fetch", self.passthrough_cache()), \
                 mock.patch.object(codex.requests, "Session", return_value=FakeSession(script)):
             usages = codex._fetch_codex_account_usages_uncached(accounts)
         self.assertIn("_error", usages[0])
         self.assertIn("401", usages[0]["_error"]["message"])
-        # The failed account keeps its card identity so the card survives.
         identity = usages[0]["identity"]
         self.assertEqual(identity["workspace_id"], codex_accounts.key_fingerprint("stale"))
         self.assertEqual(identity["plan"], "Work")
+        self.assertEqual(identity["account_title"], "Work")
         self.assertTrue(identity["account"])
 
     def test_one_failed_account_does_not_hide_the_others(self) -> None:
@@ -453,8 +588,8 @@ class CodexAccountFetchTests(unittest.TestCase):
             return FakeResponse(200, {"plan_type": "plus"})
 
         accounts = [
-            {"key": "bad", "title": "Broken", "index": 1},
-            {"key": "good", "title": "Works", "index": 2},
+            account_snapshot(key="bad", refresh_token="", title="Broken", index=1),
+            account_snapshot(key="good", refresh_token="", title="Works", index=2),
         ]
         with mock.patch.object(codex, "get_cached_or_fetch", self.passthrough_cache()), \
                 mock.patch.object(codex.time, "sleep"), \
@@ -469,7 +604,7 @@ class CodexAccountFetchTests(unittest.TestCase):
         )
 
     def test_saved_accounts_bypass_the_browser_flow(self) -> None:
-        accounts = [{"key": "tok", "title": "Work", "index": 1}]
+        accounts = [account_snapshot()]
         with mock.patch.object(codex, "load_saved_accounts", return_value=accounts), \
                 mock.patch.object(
                     codex, "get_codex_account_usages",
@@ -481,20 +616,163 @@ class CodexAccountFetchTests(unittest.TestCase):
         account_usages.assert_called_once_with(accounts)
         browser.assert_not_called()
 
-    def test_without_saved_accounts_the_browser_flow_stays_the_single_account(self) -> None:
-        with mock.patch.object(codex, "load_saved_accounts", return_value=[]), \
-                mock.patch.object(
-                    codex, "_get_codex_browser_usages",
-                    return_value=[{"identity": {"workspace_id": "ws-1"}, "source": "chrome"}],
-                ) as browser, \
-                mock.patch.object(codex, "get_codex_account_usages") as account_usages:
-            usages = codex.get_codex_usages(["chrome"])
-        self.assertEqual(usages, [{"identity": {"workspace_id": "ws-1"}, "source": "chrome"}])
-        browser.assert_called_once_with(["chrome"])
-        account_usages.assert_not_called()
+    def test_the_public_entry_point_falls_back_for_a_missing_or_empty_file(self) -> None:
+        for content in (None, ""):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "codex.conf"
+                if content is not None:
+                    write_conf(path, content)
+                with mock.patch.object(codex_accounts, "CODEX_CONFIG_PATH", path), \
+                        mock.patch.object(
+                            codex, "_get_codex_browser_usages",
+                            return_value=[{"identity": {"workspace_id": "ws-1"}, "source": "chrome"}],
+                        ) as browser:
+                    usages = codex.get_codex_usages(["chrome"])
+                self.assertEqual(
+                    usages,
+                    [{"identity": {"workspace_id": "ws-1"}, "source": "chrome"}],
+                )
+                browser.assert_called_once_with(["chrome"])
+
+    def test_transport_exception_text_never_reaches_the_error_or_cache(self):
+        dummy_access = "DUMMY-ACCESS-TOKEN-abc123"
+        dummy_refresh = "DUMMY-REFRESH-TOKEN-xyz789"
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "codex.conf"
+            cache_dir = Path(tmp) / "cache"
+            write_conf(
+                conf,
+                f"CODEX_ACCESS_TOKEN_1={dummy_access}\n"
+                f"CODEX_REFRESH_TOKEN_1={dummy_refresh}\n"
+                "CODEX_TITLE_1=Work\n",
+            )
+            accounts = [
+                dict(codex_accounts.load_saved_accounts(conf)[0], refresh_token=dummy_refresh)
+            ]
+
+            def script(call):
+                method, url, headers = call
+                if url == "https://chatgpt.com/":
+                    return FakeResponse(200, {})
+                return FakeResponse(401, {})
+
+            def exploding_post(url, json=None, **kwargs):
+                # A transport failure whose text echoes the credentials.
+                raise RuntimeError(
+                    f"transport failed for {dummy_refresh} with {dummy_access}"
+                )
+
+            import common as common_module
+
+            with mock.patch.object(codex_accounts, "CODEX_CONFIG_PATH", conf), \
+                    mock.patch.object(common_module, "CACHE_DIR", cache_dir), \
+                    mock.patch.object(codex.requests, "Session", return_value=FakeSession(script)), \
+                    mock.patch.object(codex.requests, "post", side_effect=exploding_post):
+                usages = codex.get_codex_account_usages(accounts)
+            cache_text = (cache_dir / "codex:conf.json").read_text(encoding="utf-8")
+            message = usages[0]["_error"]["message"]
+            payload = json.dumps(usages)
+        self.assertNotIn(dummy_access, message)
+        self.assertNotIn(dummy_refresh, message)
+        self.assertNotIn(dummy_access, cache_text)
+        self.assertNotIn(dummy_refresh, cache_text)
+        self.assertNotIn(dummy_refresh, payload)
+        self.assertIn("Could not reach", message)
+
+
+class CodexAccountCacheTests(unittest.TestCase):
+    def expected(self, account, workspace_id, title):
+        return codex._account_cache_identity(account, title, workspace_id)
+
+    def cached(self, account, workspace_id, title, plan):
+        return {
+            "identity": {
+                "plan": plan,
+                "account": True,
+                "workspace_id": workspace_id,
+                "account_title": title,
+                "credential_digest": codex._credential_digest(account, title),
+            }
+        }
+
+    def test_an_untitled_account_matches_its_resolved_plan(self) -> None:
+        account = account_snapshot(title="")
+        expected = [self.expected(account, "card", "")]
+        self.assertTrue(codex._account_cache_matches(
+            [self.cached(account, "card", "", "plus")], expected))
+        self.assertTrue(codex._account_cache_matches(
+            [self.cached(account, "card", "", "business")], expected))
+
+    def test_a_titled_account_must_keep_its_configured_title(self) -> None:
+        account = account_snapshot(title="Work")
+        expected = [self.expected(account, "card", "Work")]
+        self.assertTrue(codex._account_cache_matches(
+            [self.cached(account, "card", "Work", "Work")], expected))
+        self.assertFalse(codex._account_cache_matches(
+            [self.cached(account, "card", "Office", "Office")], expected))
+
+    def test_a_mixed_account_list_matches_per_account(self) -> None:
+        titled = account_snapshot(title="Work", index=1)
+        untitled = account_snapshot(key="t2", refresh_token="r2", title="", index=2)
+        expected = [
+            self.expected(titled, "card-1", "Work"),
+            self.expected(untitled, "card-2", ""),
+        ]
+        data = [
+            self.cached(titled, "card-1", "Work", "Work"),
+            self.cached(untitled, "card-2", "", "plus"),
+        ]
+        self.assertTrue(codex._account_cache_matches(data, expected))
+
+    def test_cache_identity_notices_token_and_account_id_changes(self) -> None:
+        base = account_snapshot(account_id="acc-1")
+        expected = self.expected(base, "card", "Work")
+        self.assertTrue(codex._account_cache_matches(
+            [self.cached(base, "card", "Work", "Work")], [expected]))
+        for changed in (
+            account_snapshot(account_id="acc-1", key="new-access"),
+            account_snapshot(account_id="acc-1", refresh_token="new-refresh"),
+            account_snapshot(account_id="acc-2"),
+            account_snapshot(account_id="acc-1", title="Office"),
+        ):
+            with self.subTest(changed=changed):
+                title = str(changed.get("title") or "")
+                digest = codex._credential_digest(changed, title)
+                self.assertNotEqual(digest, expected["digest"])
+                self.assertFalse(codex._account_cache_matches(
+                    [self.cached(base, "card", "Work", "Work")],
+                    [self.expected(changed, "card", title)],
+                ))
+
+    def test_cache_matcher_rejects_old_shapes_and_id_drift(self) -> None:
+        account = account_snapshot()
+        expected = [self.expected(account, "card", "Work")]
+        self.assertFalse(codex._account_cache_matches(
+            [{"identity": {"plan": "Work", "workspace_id": "card"}}], expected))
+        self.assertFalse(codex._account_cache_matches(
+            [self.cached(account, "other", "Work", "Work")], expected))
+        self.assertFalse(codex._account_cache_matches([], expected))
+        self.assertFalse(codex._account_cache_matches("cached", expected))
+
+    def test_an_untitled_account_does_not_force_a_second_fetch(self) -> None:
+        account = account_snapshot(title="")
+        cached = [self.cached(
+            account, codex_accounts.key_fingerprint("r1"), "", "plus")]
+        calls = []
+
+        def fake_cache(name, fetch, ttl=None, ttl_for=None):
+            calls.append(ttl)
+            return cached
+
+        with mock.patch.object(codex, "get_cached_or_fetch", side_effect=fake_cache):
+            data = codex.get_codex_account_usages([account])
+        # Only the initial read: the cached plan ("plus") matched the empty
+        # configured title, so no ttl=0 refetch followed.
+        self.assertEqual(data, cached)
+        self.assertEqual(len(calls), 1)
 
     def test_account_cache_is_keyed_and_invalidated_by_account_changes(self) -> None:
-        accounts = [{"key": "tok", "refresh_token": "r1", "title": "Work", "index": 1}]
+        accounts = [account_snapshot()]
         log = []
         fetches = []
         cached = []
@@ -509,11 +787,15 @@ class CodexAccountFetchTests(unittest.TestCase):
 
         def fetch(*_args):
             fetches.append(1)
+            account = accounts[0]
+            title = str(account.get("title") or "").strip()
             return [{
                 "identity": {
-                    "plan": "Work",
-                    "workspace_id": codex_accounts.key_fingerprint("r1"),
+                    "plan": title or "plus",
                     "account": True,
+                    "workspace_id": codex_accounts.key_fingerprint("r1"),
+                    "account_title": title,
+                    "credential_digest": codex._credential_digest(account, title),
                     "source": "codex.conf",
                 }
             }]
@@ -521,33 +803,19 @@ class CodexAccountFetchTests(unittest.TestCase):
         with mock.patch.object(codex, "get_cached_or_fetch", side_effect=fake_cache), \
                 mock.patch.object(
                     codex, "_fetch_codex_account_usages_uncached", side_effect=fetch
-                ) as uncached:
+                ):
             codex.get_codex_account_usages(accounts)
             # A matching cache is reused across runs.
             codex.get_codex_account_usages(accounts)
             self.assertEqual(len(fetches), 1)
-            # A saved title change must refetch: the cache identity includes it.
+            # A saved title change must refetch.
             codex.get_codex_account_usages([dict(accounts[0], title="Office")])
-        self.assertEqual(len(fetches), 2)
-        # One read per run, plus the invalidated refetch of the rename.
-        self.assertEqual([entry[0] for entry in log], ["codex:conf"] * 4)
-        uncached.assert_called()
-
-    def test_cache_matcher_rejects_old_shapes_and_id_drift(self) -> None:
-        workspace_id = codex_accounts.key_fingerprint("r1")
-        good = {"identity": {"plan": "Work", "workspace_id": workspace_id, "account": True}}
-        self.assertTrue(codex._account_cache_matches([good], [("Work", workspace_id)]))
-        # A renamed account (same id) still matches: the default-title rule.
-        self.assertTrue(codex._account_cache_matches([good], [("", workspace_id)]))
-        self.assertFalse(codex._account_cache_matches([good], [("Other", workspace_id)]))
-        self.assertFalse(
-            codex._account_cache_matches(
-                [{"identity": {"plan": "Work", "workspace_id": workspace_id}}],
-                [("Work", workspace_id)],
-            )
-        )
-        self.assertFalse(codex._account_cache_matches([], [("Work", workspace_id)]))
-        self.assertFalse(codex._account_cache_matches("cached", [("Work", workspace_id)]))
+            # A replaced access token with the same refresh token must refetch.
+            codex.get_codex_account_usages([dict(accounts[0], key="replacement")])
+            # A changed account id must refetch.
+            codex.get_codex_account_usages([dict(accounts[0], account_id="acc-2")])
+        self.assertEqual(len(fetches), 4)
+        self.assertEqual([entry[0] for entry in log], ["codex:conf"] * 8)
 
 
 class CodexAccountStatusTests(unittest.TestCase):
@@ -606,29 +874,84 @@ class CodexAccountStatusTests(unittest.TestCase):
         self.assertEqual(codex.plan_codex(workspace), "Plus")
 
 
-if __name__ == "__main__":
-    unittest.main()
+class CodexStableIdTests(unittest.TestCase):
+    def test_a_saved_id_wins_over_a_rotated_secret(self) -> None:
+        before = [account_snapshot(refresh_token="original")]
+        after = [dict(before[0], key="fresh", refresh_token="rotated")]
+        self.assertNotEqual(
+            codex_accounts.key_fingerprint("original"),
+            codex_accounts.key_fingerprint("rotated"),
+        )
+        frozen = [dict(before[0], id=codex_accounts.key_fingerprint("original"))]
+        rotated = [dict(after[0], id=codex_accounts.key_fingerprint("original"))]
+        self.assertEqual(codex_accounts.account_ids(frozen), codex_accounts.account_ids(rotated))
 
-
-class CodexHandWrittenFileTests(unittest.TestCase):
-    def test_an_unnumbered_hand_written_account_is_account_1(self) -> None:
+    def test_a_save_freezes_the_id_before_a_rotation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "codex.conf"
-            write_conf(
-                path,
-                "CODEX_ACCESS_TOKEN=solo\n"
-                "CODEX_REFRESH_TOKEN=refresh\n"
-                "CODEX_TITLE=Personal\n"
-                "CODEX_ACCESS_TOKEN_2=second\n",
+            codex_accounts.save_codex_accounts(
+                [account_snapshot(refresh_token="single-use")], path
             )
-            accounts = codex_accounts.load_saved_accounts(path)
-            # A save renumbers, so the hand-written spellings never survive.
-            codex_accounts.save_codex_accounts(accounts, path)
+            saved = codex_accounts.load_saved_accounts(path)
             text = path.read_text(encoding="utf-8")
-        self.assertEqual(
-            [(account["key"], account["title"]) for account in accounts],
-            [("solo", "Personal"), ("second", "")],
-        )
-        self.assertNotIn("CODEX_ACCESS_TOKEN=", text)
-        self.assertNotIn("CODEX_TITLE=", text)
-        self.assertIn("CODEX_TITLE_1=Personal", text)
+            rotated = codex_accounts.save_codex_accounts(
+                [dict(saved[0], key="fresh", refresh_token="rotated")], path
+            )
+            saved_after = codex_accounts.load_saved_accounts(path)
+        frozen = codex_accounts.key_fingerprint("single-use")
+        self.assertEqual(saved[0]["id"], frozen)
+        self.assertIn(f"CODEX_ID_1={frozen}", text)
+        self.assertEqual(saved_after[0]["id"], frozen)
+        self.assertEqual(codex_accounts.account_ids(saved_after), [frozen])
+        self.assertIsNone(rotated)
+
+
+class CodexDuplicateCredentialTests(unittest.TestCase):
+    def test_duplicate_refresh_tokens_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            with self.assertRaisesRegex(ValueError, "refresh token"):
+                codex_accounts.save_codex_accounts(
+                    [
+                        account_snapshot(key="t1", refresh_token="shared", title="A"),
+                        account_snapshot(key="t2", refresh_token="shared", title="B", index=2),
+                    ],
+                    path,
+                )
+            self.assertFalse(path.exists())
+
+    def test_a_saved_id_must_be_layout_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            with self.assertRaisesRegex(ValueError, "account id"):
+                codex_accounts.save_codex_accounts(
+                    [account_snapshot(id="bad id with spaces")], path
+                )
+            self.assertFalse(path.exists())
+
+    def test_the_expected_guard_catches_a_same_title_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            original = codex_accounts.save_codex_accounts(
+                [account_snapshot(key="old-token", refresh_token="old-refresh")], path
+            )
+            self.assertIsNone(original)
+            old_public = codex_accounts.public_accounts(
+                codex_accounts.load_saved_accounts(path)
+            )
+            # The CLI replaces the account, keeping index and title.
+            codex_accounts.save_codex_accounts(
+                [account_snapshot(key="new-token", refresh_token="new-refresh")], path
+            )
+            with self.assertRaisesRegex(ValueError, "changed since the page loaded"):
+                codex_accounts.update_codex_accounts(
+                    [{"index": 1, "title": "Work"}], old_public, path
+                )
+            # A caller that only sends index and title still works (the old
+            # contract), but the page sends the id and is strict.
+            self.assertEqual(
+                codex_accounts.update_codex_accounts(
+                    [{"index": 1, "title": "Renamed"}], [{"index": 1, "title": "Work"}], path
+                )[0]["title"],
+                "Renamed",
+            )

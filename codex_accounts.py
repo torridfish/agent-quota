@@ -4,11 +4,18 @@ The provider reads one or more access tokens from
 ``~/.config/agent-quota/codex.conf``.  Each account is a
 ``CODEX_ACCESS_TOKEN_<n>`` line (the ChatGPT access token, for example from
 ``~/.codex/auth.json``) plus an optional ``CODEX_REFRESH_TOKEN_<n>``, an
-optional ``CODEX_ACCOUNT_ID_<n>`` (the ``ChatGPT-Account-Id`` header value)
-and an optional ``CODEX_TITLE_<n>``.  Numbered lines that are not part of the
-saved list are removed on save, so removing an account never leaves its
-tokens behind.  With no saved tokens the browser-cookie sign-in is used (that
-fallback lives in providers/codex.py, which owns the cookie flow).
+optional ``CODEX_ACCOUNT_ID_<n>`` (the ``ChatGPT-Account-Id`` header value),
+an optional ``CODEX_TITLE_<n>`` and an immutable ``CODEX_ID_<n>`` card
+identifier.  Numbered lines that are not part of the saved list are removed
+on save, so removing an account never leaves its tokens behind.  With no
+saved tokens the browser-cookie sign-in is used (that fallback lives in
+providers/codex.py, which owns the cookie flow).
+
+``CODEX_ID_<n>`` is written on the next save for an account that does not
+have one yet.  It keeps the card identity across a refresh-token rotation,
+which the OAuth exchange performs automatically: before that, the id was the
+fingerprint of the refresh token, so a rotated token would have moved the
+card.  An id is never derived from a title.
 
 The Codex CLI can hold only one sign-in at a time (``~/.codex/auth.json`` is
 replaced by every ``codex login``), so a second account cannot be read from
@@ -47,11 +54,17 @@ ACCESS_TOKEN_RE = re.compile(r"^CODEX_ACCESS_TOKEN(?:_([1-9]\d*))?$")
 REFRESH_TOKEN_RE = re.compile(r"^CODEX_REFRESH_TOKEN(?:_([1-9]\d*))?$")
 ACCOUNT_ID_RE = re.compile(r"^CODEX_ACCOUNT_ID(?:_([1-9]\d*))?$")
 ACCOUNT_TITLE_RE = re.compile(r"^CODEX_TITLE(?:_([1-9]\d*))?$")
+STABLE_ID_RE = re.compile(r"^CODEX_ID(?:_([1-9]\d*))?$")
 # Anything that looks like an account line, including stale spellings such as
 # `_0` or `_01`, so a save can remove them.
 ANY_ACCOUNT_KEY_RE = re.compile(
-    r"^CODEX_(?:ACCESS_TOKEN|REFRESH_TOKEN|ACCOUNT_ID|TITLE)(?:_\d+)?$"
+    r"^CODEX_(?:ACCESS_TOKEN|REFRESH_TOKEN|ACCOUNT_ID|TITLE|ID)(?:_\d+)?$"
 )
+# A persisted card id must survive the layout-id grammar in layout-model.js /
+# settings_server.py, so it never needs sanitising when it becomes
+# `codex:<id>`.  `#` is reserved for the collision suffix account_ids adds for
+# a hand-edited duplicate.
+ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:@+=-]{1,64}$")
 MAX_ACCOUNTS = 10
 MAX_TITLE_LENGTH = 40
 
@@ -70,6 +83,7 @@ def accounts_from_values(values: dict[str, str]) -> list[dict]:
             (REFRESH_TOKEN_RE, "refresh_token"),
             (ACCOUNT_ID_RE, "account_id"),
             (ACCOUNT_TITLE_RE, "title"),
+            (STABLE_ID_RE, "id"),
         ):
             match = pattern.match(key)
             if match and value:
@@ -87,6 +101,7 @@ def accounts_from_values(values: dict[str, str]) -> list[dict]:
                 "refresh_token": entry.get("refresh_token", ""),
                 "account_id": entry.get("account_id", ""),
                 "title": entry.get("title", ""),
+                "id": entry.get("id", ""),
                 "index": index,
             }
         )
@@ -96,18 +111,26 @@ def accounts_from_values(values: dict[str, str]) -> list[dict]:
 def load_saved_accounts(config_path: Path | None = None) -> list[dict]:
     """Accounts saved in codex.conf, in index order.
 
-    Each item is ``{"key", "refresh_token", "account_id", "title", "index"}``;
-    an empty title means "use the default".  Returns an empty list when the
-    file is missing or holds no access token.
+    Each item is ``{"key", "refresh_token", "account_id", "title", "id",
+    "index"}``; an empty title means "use the default", an empty id means the
+    account has not been saved since ids were introduced.  Returns an empty
+    list when the file is missing or holds no access token.
     """
     return accounts_from_values(read_conf(config_path or CODEX_CONFIG_PATH))
 
 
 def public_accounts(accounts: list[dict]) -> list[dict]:
-    """The account list as the settings page sees it: titles only, never tokens."""
+    """The account list as the settings page sees it: never tokens.
+
+    ``workspaceId`` is the immutable card id, so a settings tab can detect
+    that an account with the same index and title was replaced under it (see
+    ``_check_expected``).
+    """
     return [
-        {"index": account["index"], "title": title}
-        for account, title in zip(accounts, account_titles(accounts))
+        {"index": account["index"], "title": title, "workspaceId": stable_id}
+        for account, title, stable_id in zip(
+            accounts, account_titles(accounts), account_ids(accounts)
+        )
     ]
 
 
@@ -149,18 +172,21 @@ def _account_secret(account: dict) -> str:
 def account_ids(accounts: list[dict]) -> list[str]:
     """Stable layout ids, one per saved account.
 
-    Each account is identified by the fingerprint of its refresh token (or,
-    when none is saved, of its access token), not by its title, so renaming
-    an account keeps its saved layout card, gauge columns, gauge order,
-    hidden entries and top-bar pins.  A token that appears twice in a
-    hand-edited file still gets distinct ids.  Replacing both tokens changes
-    the id: it is a different credential, and the fingerprint is the only
-    stable identity that never includes the token itself.
+    A saved ``CODEX_ID_<n>`` wins: the OAuth refresh rotates the refresh token,
+    and the card must not move because of it.  An account saved before ids
+    existed falls back to the fingerprint of its refresh token (or, when none
+    is saved, of its access token); the next save writes that fingerprint as
+    the permanent id.  Titles are never part of an id, so renaming an account
+    keeps its saved layout card, gauge columns, gauge order, hidden entries
+    and top-bar pins.  A duplicate id or token in a hand-edited file still
+    gets distinct ids, and no id ever includes the token itself.
     """
     seen: set[str] = set()
     ids: list[str] = []
     for account in accounts:
-        fingerprint = key_fingerprint(_account_secret(account))
+        fingerprint = str(account.get("id") or "").strip() or key_fingerprint(
+            _account_secret(account)
+        )
         candidate = fingerprint
         counter = 2
         while candidate in seen:
@@ -209,12 +235,35 @@ def _optional_token(value: object, label: str) -> str:
     return token
 
 
+def check_stable_id(value: object) -> str:
+    """One immutable card id: layout-suffix-safe, never derived from a title."""
+    if not isinstance(value, str):
+        raise ValueError("the account id must be a string")
+    stable_id = value.strip()
+    if not stable_id:
+        raise ValueError("the account id must not be empty")
+    if not ACCOUNT_ID_PATTERN.match(stable_id):
+        raise ValueError(
+            "the account id may use letters, digits and ._@+=- only, up to 64"
+        )
+    return stable_id
+
+
 def _checked_accounts(accounts: list[dict], limit: int = MAX_ACCOUNTS) -> list[dict]:
-    """Validated copy: non-empty access tokens, valid and unique titles."""
+    """Validated copy: tokens, immutable ids and unique titles.
+
+    An account without a saved id gets the fingerprint of its secret now, so
+    the file freezes the card identity before any later token rotation.  Two
+    accounts may not share an access token, a non-empty refresh token or an
+    id; sharing a refresh token would let two accounts consume each other's
+    single-use token on refresh.
+    """
     if len(accounts) > limit:
         raise ValueError(f"at most {limit} accounts")
     checked: list[dict] = []
     token_owner: dict[str, str] = {}
+    refresh_owner: dict[str, str] = {}
+    id_owner: dict[str, str] = {}
     for position, account in enumerate(accounts, 1):
         if not isinstance(account, dict):
             raise ValueError("each account must be an object")
@@ -224,6 +273,12 @@ def _checked_accounts(accounts: list[dict], limit: int = MAX_ACCOUNTS) -> list[d
             refresh = _optional_token(account.get("refresh_token"), "the refresh token")
             account_id = _optional_token(account.get("account_id"), "the account id")
             title = check_title(account.get("title", ""))
+            saved_id = account.get("id")
+            stable_id = (
+                check_stable_id(saved_id)
+                if saved_id not in (None, "")
+                else key_fingerprint(refresh or access)
+            )
         except ValueError as error:
             raise ValueError(f"{label}: {error}") from error
         owner = token_owner.get(access)
@@ -232,12 +287,24 @@ def _checked_accounts(accounts: list[dict], limit: int = MAX_ACCOUNTS) -> list[d
                 raise ValueError(f"{label}: this access token is already saved as {owner}")
             raise ValueError(f"{label}: the same access token is listed twice")
         token_owner[access] = label
+        if refresh:
+            owner = refresh_owner.get(refresh)
+            if owner is not None:
+                if owner.startswith("account "):
+                    raise ValueError(f"{label}: this refresh token is already saved as {owner}")
+                raise ValueError(f"{label}: the same refresh token is listed twice")
+            refresh_owner[refresh] = label
+        owner = id_owner.get(stable_id)
+        if owner is not None:
+            raise ValueError(f"{label}: this account id is already used by {owner}")
+        id_owner[stable_id] = label
         checked.append(
             {
                 "key": access,
                 "refresh_token": refresh,
                 "account_id": account_id,
                 "title": title,
+                "id": stable_id,
                 "index": position,
             }
         )
@@ -280,6 +347,7 @@ def merge_entries(existing: list[dict], entries: list[dict]) -> list[dict]:
                     "refresh_token": by_index[index].get("refresh_token", ""),
                     "account_id": by_index[index].get("account_id", ""),
                     "title": title,
+                    "id": by_index[index].get("id", ""),
                     "index": index,
                 }
             )
@@ -312,6 +380,9 @@ def _render_conf(text: str, values: dict[str, str], accounts: list[dict]) -> str
     updates: dict[str, str] = {}
     for position, account in enumerate(accounts, 1):
         updates[f"CODEX_ACCESS_TOKEN_{position}"] = account["key"]
+        # The id freezes the card identity before a token rotation can change
+        # every other account line.
+        updates[f"CODEX_ID_{position}"] = account["id"]
         # An optional line is written only when set; an existing one becomes
         # stale below and is removed, so clearing it in the page clears it
         # from the file.
@@ -335,12 +406,121 @@ def _render_conf(text: str, values: dict[str, str], accounts: list[dict]) -> str
 
 
 def _check_expected(text: str, expected: object) -> None:
+    """Refuse a page edit whose rendered list no longer matches the file.
+
+    ``expected`` entries carry ``index``, ``title`` and (when the page sent
+    it) ``workspaceId``.  The id catches an account that the CLI replaced
+    while keeping the same index and title; entries without an id still work,
+    so a caller written before ids existed is only as strict as before.
+    """
     if expected is None:
         return
-    if expected != public_accounts(accounts_from_values(parse_conf(text))):
-        raise ValueError(
-            "Codex accounts changed since the page loaded; reload and retry"
+    current = public_accounts(accounts_from_values(parse_conf(text)))
+    if isinstance(expected, list) and len(expected) == len(current):
+        for want, have in zip(expected, current):
+            if not isinstance(want, dict):
+                break
+            if want.get("index") != have["index"]:
+                break
+            if want.get("title") != have["title"]:
+                break
+            if "workspaceId" in want and want["workspaceId"] != have["workspaceId"]:
+                break
+        else:
+            return
+    raise ValueError(
+        "Codex accounts changed since the page loaded; reload and retry"
+    )
+
+
+def _find_saved_account(saved: list[dict], account: dict) -> dict | None:
+    """The saved entry that belongs to `account`, by id first, then tokens.
+
+    The caller's snapshot may predate the save of an id, so a saved id that
+    equals the snapshot's derived id still matches.
+    """
+    wanted_id = str(account.get("id") or "").strip() or key_fingerprint(
+        _account_secret(account)
+    )
+    for item in saved:
+        item_id = str(item.get("id") or "").strip() or key_fingerprint(
+            _account_secret(item)
         )
+        if item_id == wanted_id:
+            return item
+    for item in saved:
+        if (
+            item["key"] == account.get("key")
+            and item["refresh_token"] == account.get("refresh_token", "")
+        ):
+            return item
+    return None
+
+
+def _same_tokens(saved: dict, account: dict) -> bool:
+    return (
+        saved["key"] == account.get("key")
+        and saved["refresh_token"] == account.get("refresh_token", "")
+    )
+
+
+def refresh_saved_account(
+    account: dict, exchange, config_path: Path | None = None
+) -> dict | None:
+    """Refresh one saved account under the credential-file lock, then persist it.
+
+    ``exchange(refresh_token)`` performs the network exchange and returns the
+    new ``(access_token, refresh_token_or_None)``.  It runs while the
+    credential-file lock is held, so two processes (CLI and GNOME) can never
+    exchange the same single-use refresh token at the same time.
+
+    The lock is taken before the file is read.  When another process already
+    replaced the tokens, its saved values are returned without an exchange.
+    The new tokens are written only when the saved tokens still equal the
+    snapshot that asked for the refresh (compare-and-swap), so a concurrent
+    rename, removal or re-paste is never overwritten.  Returns the saved
+    account after the call, or ``None`` when it is no longer saved.
+    """
+    path = config_path or CODEX_CONFIG_PATH
+    result: dict[str, dict | None] = {"account": None}
+
+    def edit(text: str) -> str:
+        values = parse_conf(text)
+        saved = accounts_from_values(values)
+        target = _find_saved_account(saved, account)
+        if target is None:
+            return text
+        position = saved.index(target)
+        if not _same_tokens(target, account):
+            # Another writer already refreshed or replaced these credentials.
+            result["account"] = target
+            return text
+        if not target["refresh_token"]:
+            result["account"] = target
+            return text
+        access_token, refresh_token = exchange(target["refresh_token"])
+        updated = dict(target, key=access_token)
+        if refresh_token:
+            updated["refresh_token"] = refresh_token
+        if not updated.get("id"):
+            # Freeze the id the card rendered with before the rotation, so
+            # the saved layout, hidden entries and pins keep their card.
+            updated["id"] = key_fingerprint(_account_secret(target))
+        updated_accounts = [
+            updated if item is target else item for item in saved
+        ]
+        checked = _checked_accounts(
+            [
+                dict(item, id=item.get("id") or key_fingerprint(_account_secret(item)))
+                for item in updated_accounts
+            ],
+            limit=max(MAX_ACCOUNTS, len(saved)),
+        )
+        result["account"] = checked[position]
+        return _render_conf(text, values, checked)
+
+    edit_secret_file(path, edit)
+    return result["account"]
 
 
 def save_codex_accounts(

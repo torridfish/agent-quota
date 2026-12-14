@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 import os
 import sys
@@ -13,6 +14,7 @@ from codex_accounts import (
     account_ids,
     account_titles,
     load_saved_accounts,
+    refresh_saved_account,
 )
 from common import (
     finite_float,
@@ -91,14 +93,21 @@ def load_codex_accounts(config_path=None):
     return load_saved_accounts(config_path)
 
 
-def _refresh_access_token(refresh_token: str) -> dict:
+class _RefreshRejected(RuntimeError):
+    """The OAuth exchange rejected the refresh token (HTTP 4xx)."""
+
+
+def _exchange_refresh_token(refresh_token: str) -> tuple[str, str]:
     """Exchange a Codex CLI refresh token for a fresh access token.
 
-    This mirrors the refresh request the Codex CLI itself makes.  The error
-    message never carries a token.
+    Mirrors the refresh request the Codex CLI itself makes and returns
+    ``(access_token, refresh_token)``, where the refresh token is ``""`` when
+    the response did not rotate it.  Every raised message is controlled: no
+    exception text from the transport is ever echoed, because it may carry
+    the token that was sent.
     """
     try:
-        resp = requests.post(
+        response = requests.post(
             OAUTH_TOKEN_URL,
             json={
                 "client_id": OAUTH_CLIENT_ID,
@@ -108,18 +117,30 @@ def _refresh_access_token(refresh_token: str) -> dict:
             impersonate="chrome",
             timeout=15,
         )
-        resp.raise_for_status()
-        payload = resp.json()
-    except Exception as e:
-        raise RuntimeError(f"Could not refresh the Codex access token: {e}") from e
+    except Exception:
+        raise RuntimeError(
+            "Could not reach the Codex token refresh endpoint"
+        ) from None
+    status = getattr(response, "status_code", None)
+    if status != 200:
+        code = status if isinstance(status, int) else "unknown"
+        if isinstance(status, int) and 400 <= status < 500:
+            raise _RefreshRejected(
+                f"Codex token refresh failed (HTTP {code}): the refresh token "
+                "was rejected. Sign in again and paste fresh tokens into "
+                "codex.conf."
+            )
+        raise RuntimeError(f"Codex token refresh failed (HTTP {code})")
+    try:
+        payload = response.json()
+    except Exception:
+        raise RuntimeError("Codex token refresh returned an invalid response") from None
     access = payload.get("access_token") if isinstance(payload, dict) else None
     if not isinstance(access, str) or not access.strip():
-        raise RuntimeError("The Codex token refresh response has no access token")
-    fresh = {"access_token": access.strip()}
+        raise RuntimeError("Codex token refresh returned no access token")
     rotated = payload.get("refresh_token")
-    if isinstance(rotated, str) and rotated.strip():
-        fresh["refresh_token"] = rotated.strip()
-    return fresh
+    refresh = rotated.strip() if isinstance(rotated, str) and rotated.strip() else ""
+    return access.strip(), refresh
 
 
 def _account_usage_headers(access_token: str, account_id: str) -> dict[str, str]:
@@ -157,19 +178,39 @@ def _get_account_usage(http, headers: dict[str, str]) -> dict:
     )
 
 
+def _safe_request_error(error: Exception) -> str:
+    """A controlled reason for a failed request; never the exception text.
+
+    The transport's message can echo the URL, headers or a token in a future
+    library version, so only a status code or the exception's class name is
+    kept.
+    """
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return f"HTTP {status}"
+    name = type(error).__name__
+    if "timeout" in name.lower():
+        return "timeout"
+    if "ssl" in name.lower() or "tls" in name.lower():
+        return "TLS error"
+    return "network error"
+
+
 def _fetch_codex_account_usage_uncached(account: dict) -> dict:
     """Fetch usage for one saved Codex account (one access token).
 
-    On a 401, a saved refresh token is exchanged once for a fresh access
-    token and the usage request is retried.  A fresh Cloudflare challenge
-    cookie collected by the warm-up request stays in the same session.
+    On a 401, the saved refresh token is exchanged once, under the
+    credential-file lock (see codex_accounts.refresh_saved_account), and the
+    usage request is retried with its own budget: transient failures before
+    that point never consume the single post-refresh attempt.  The rotated
+    tokens are persisted, so the next run does not need another exchange.
     """
     access_token = str(account["key"])
     refresh_token = str(account.get("refresh_token") or "")
     account_id = str(account.get("account_id") or "")
     refreshed = False
-    last_error: Exception | None = None
-    for attempt in range(ACCOUNTS_REQUEST_ATTEMPTS):
+    transient_attempts = 0
+    while True:
         http = requests.Session(impersonate="chrome")
         try:
             http.get(CHATGPT_HOME_URL, headers=BASE_HEADERS, timeout=10)
@@ -177,50 +218,124 @@ def _fetch_codex_account_usage_uncached(account: dict) -> dict:
                 http, _account_usage_headers(access_token, account_id)
             )
         except _TokenRejected:
-            if refresh_token and not refreshed:
-                fresh = _refresh_access_token(refresh_token)
-                access_token = fresh["access_token"]
-                if "refresh_token" in fresh:
-                    refresh_token = fresh["refresh_token"]
-                refreshed = True
-                continue
-            raise _FatalAccountError(
-                "401 Unauthorized from the Codex usage endpoint: the access "
-                "token was rejected and no working refresh token is saved. "
-                "Sign in again and paste fresh tokens into codex.conf."
-            ) from None
-        except Exception as e:
-            last_error = e
-            if attempt < ACCOUNTS_REQUEST_ATTEMPTS - 1:
-                time.sleep(attempt + 1)
-    raise RuntimeError(f"Request failed: {last_error}")
+            if refreshed:
+                raise _FatalAccountError(
+                    "401 Unauthorized after a token refresh: the new access "
+                    "token was rejected too. Sign in again and paste fresh "
+                    "tokens into codex.conf."
+                ) from None
+            if not refresh_token:
+                raise _FatalAccountError(
+                    "401 Unauthorized from the Codex usage endpoint: no "
+                    "refresh token is saved. Sign in again and paste fresh "
+                    "tokens into codex.conf."
+                ) from None
+            try:
+                updated = refresh_saved_account(account, _exchange_refresh_token)
+            except Exception as error:
+                # Echo only this module's and the credential module's
+                # controlled exception types; a future transport error that
+                # carries request data becomes a generic message.
+                reason = (
+                    str(error)
+                    if isinstance(error, (RuntimeError, ValueError, OSError))
+                    else "Codex token refresh failed"
+                )
+                raise _FatalAccountError(reason) from None
+            if updated is None:
+                raise _FatalAccountError(
+                    "The Codex account was removed from codex.conf while its "
+                    "token was being refreshed."
+                ) from None
+            refreshed = True
+            access_token = str(updated["key"])
+            refresh_token = str(updated.get("refresh_token") or "")
+            account_id = str(updated.get("account_id") or "") or account_id
+            # A successful exchange always earns one usage request, even when
+            # the transient budget is already spent.
+            continue
+        except Exception as error:
+            transient_attempts += 1
+            if transient_attempts >= ACCOUNTS_REQUEST_ATTEMPTS:
+                raise RuntimeError(
+                    f"Codex usage request failed ({_safe_request_error(error)})"
+                ) from None
+            time.sleep(transient_attempts)
 
 
-def _failed_account_identity(title: str, workspace_id: str) -> dict:
+def _credential_digest(account: dict, title: str) -> str:
+    """Digest of every authentication input plus the configured title.
+
+    The cache must notice a replaced access token, a rotated refresh token, a
+    changed account id or a renamed account, without keeping any of those
+    values in the cache file.  It is not the layout id: the id stays stable
+    across a rotation, the digest deliberately does not.
+    """
+    material = "\x00".join(
+        (
+            str(account.get("key") or ""),
+            str(account.get("refresh_token") or ""),
+            str(account.get("account_id") or ""),
+            str(title or ""),
+        )
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+def _account_cache_identity(account: dict, title: str, workspace_id: str) -> dict[str, str]:
     return {
-        "plan": title,
+        "workspaceId": workspace_id,
+        "title": str(title or ""),
+        "digest": _credential_digest(account, title),
+    }
+
+
+def _failed_account_identity(
+    display_title: str, workspace_id: str, configured_title: str, digest: str
+) -> dict:
+    return {
+        "plan": display_title,
         "team_name": "",
         "user_name": "",
         "account_name": "",
         "workspace_id": workspace_id,
+        "account_title": configured_title,
+        "credential_digest": digest,
         "source": "codex.conf",
         "account": True,
     }
 
 
-def _account_identity(usage_data: dict, title: str, workspace_id: str) -> dict:
+def _account_identity(
+    usage_data: dict, configured_title: str, workspace_id: str, digest: str
+) -> dict:
     identity = _extract_codex_identity(usage_data, {})
     # A saved title is the display name; without one the plan from the usage
-    # payload is shown.  workspace_id is the refresh-token fingerprint, so
-    # layout ids, hidden entries and top-bar pins survive a title change, and
+    # payload is shown.  workspace_id is the immutable card id, so layout ids,
+    # hidden entries and top-bar pins survive renames and token rotation;
+    # account_title and credential_digest identify the cache entry, and
     # account=True marks the card as an account, never a workspace.
     identity["workspace_id"] = workspace_id
+    identity["account_title"] = configured_title
+    identity["credential_digest"] = digest
     identity["source"] = "codex.conf"
     identity["account"] = True
     identity.setdefault("plan", "")
-    if title:
-        identity["plan"] = title
+    if configured_title:
+        identity["plan"] = configured_title
     return identity
+
+
+def _account_error_message(error: Exception) -> str:
+    """The cached/user-facing error text for one failed account.
+
+    Only this module's controlled exceptions are echoed; anything else (a
+    future transport error carrying request data, for example) becomes a
+    generic message.
+    """
+    if isinstance(error, (RuntimeError, ValueError, OSError)):
+        return str(error)
+    return "Codex account fetch failed"
 
 
 def _fetch_codex_account_usages_uncached(accounts: list[dict]) -> list[dict]:
@@ -231,44 +346,53 @@ def _fetch_codex_account_usages_uncached(accounts: list[dict]) -> list[dict]:
         # A defaulted title ("Codex 2") is only the label of a failed card; a
         # healthy card without a saved title keeps the plan the usage
         # payload reports.
-        saved_title = str(account.get("title") or "").strip()
+        configured_title = str(account.get("title") or "").strip()
+        digest = _credential_digest(account, configured_title)
         try:
             usage_data = _fetch_codex_account_usage_uncached(account)
-        except Exception as e:
+        except Exception as error:
             # One rejected token must not hide the other accounts.  Keep one
             # item per account so the cache stays valid and the failed card
             # can show its own error instead of disappearing.
             usages.append(
                 {
-                    "identity": _failed_account_identity(title, workspace_id),
-                    "_error": {"message": str(e)},
+                    "identity": _failed_account_identity(
+                        title, workspace_id, configured_title, digest
+                    ),
+                    "_error": {"message": _account_error_message(error)},
                 }
             )
             continue
-        usage_data["identity"] = _account_identity(usage_data, saved_title, workspace_id)
+        usage_data["identity"] = _account_identity(
+            usage_data, configured_title, workspace_id, digest
+        )
         usages.append(usage_data)
     return usages
 
 
-def _account_cache_matches(data: object, expected: list[tuple[str, str]]) -> bool:
+def _account_cache_matches(data: object, expected: list[dict]) -> bool:
     """Whether a cached account list still matches the saved accounts.
 
-    The workspace id must always match (it is the card identity); the title
-    only matters when one is saved, because a default title is resolved from
-    the usage payload.  A list written before the account flag existed is
-    stale too.
+    A cached entry is valid only when its immutable workspace id, its
+    CONFIGURED title (an untitled account resolves its display plan from the
+    usage payload, so the plan must not be compared) and its credential
+    digest all match, and when it was written in account mode.  Anything
+    else - a replaced token, a changed account id, a rename, a pre-fix cache
+    entry - forces a refetch.
     """
     if not isinstance(data, list) or len(data) != len(expected):
         return False
-    for item, (title, workspace_id) in zip(data, expected):
+    for item, want in zip(data, expected):
         identity = item.get("identity") if isinstance(item, dict) else None
         if not isinstance(identity, dict):
             return False
         if not identity.get("account"):
             return False
-        if str(identity.get("workspace_id") or "") != workspace_id:
+        if str(identity.get("workspace_id") or "") != want["workspaceId"]:
             return False
-        if title and identity.get("plan") != title:
+        if str(identity.get("account_title") or "") != want["title"]:
+            return False
+        if str(identity.get("credential_digest") or "") != want["digest"]:
             return False
     return True
 
@@ -286,8 +410,10 @@ def _account_ttl_for(data: list[dict]) -> int:
 def get_codex_account_usages(accounts: list[dict]) -> list[dict]:
     """Fetch every saved Codex account through its own access token."""
     expected = [
-        (title, workspace_id)
-        for title, workspace_id in zip(account_titles(accounts), account_ids(accounts))
+        _account_cache_identity(
+            account, str(account.get("title") or "").strip(), workspace_id
+        )
+        for account, workspace_id in zip(accounts, account_ids(accounts))
     ]
 
     def fetch() -> list[dict]:
