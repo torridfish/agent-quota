@@ -587,6 +587,29 @@ class CodexAccountStoreTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"# \xff\nCODEX_ACCESS_TOKEN_1=tok\n")
 
 
+class ZenWorkspaceStoreTests(unittest.TestCase):
+    def test_requires_current_snapshot_including_workspace_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = server.SecretStore([{"id": "zen"}], Path(tmp))
+            entry = {"workspaceId": "wrk_123", "title": "Work"}
+            saved = store.set_zen_workspaces([entry], [])
+            self.assertEqual(saved, [{"index": 1, **entry}])
+            for expected in (None, [], [{**saved[0], "workspaceId": "wrk_456"}],
+                             [{**saved[0], "title": "Old"}]):
+                with self.subTest(expected=expected), self.assertRaises(ValueError):
+                    store.set_zen_workspaces([], expected)
+                self.assertEqual(store.zen_workspaces(), saved)
+            self.assertEqual(store.set_zen_workspaces([], saved), [])
+            self.assertEqual(store.zen_workspaces(), [])
+
+    def test_provider_without_zen_has_no_workspaces(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = server.SecretStore([], Path(tmp))
+            self.assertEqual(store.zen_workspaces(), [])
+            with self.assertRaises(ValueError):
+                store.set_zen_workspaces([], [])
+
+
 class ClaudeAccountStoreTests(unittest.TestCase):
     def store(self, directory: Path, providers=None) -> "server.SecretStore":
         return server.SecretStore(
@@ -3066,6 +3089,26 @@ class ConfigErrorReportingTests(unittest.TestCase):
             self.assertEqual(state["settings"]["hidden-metrics"], ["claude:7d"])
             self.assertEqual(state["metricOptions"], {"claude": ["7d"]})
 
+    def test_zen_state_excludes_legacy_and_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self.app(Path(tmp) / "config.toml")
+            app.secrets = server.SecretStore([{"id": "zen"}], Path(tmp))
+            path = Path(tmp) / "zen.conf"
+            path.write_text("WORKSPACE_ID=wrk_legacy\nAPI_KEY=private-value\n")
+            self.assertEqual(app.state()["zenWorkspaces"], [])
+            saved = app.secrets.set_zen_workspaces([{"workspaceId": "wrk_123"}], [])
+            state = app.state()
+            self.assertEqual(saved, [{"index": 1, "workspaceId": "wrk_123", "title": ""}])
+            self.assertEqual(state["zenWorkspaces"], saved)
+            self.assertIsNone(state["zenWorkspacesError"])
+            self.assertNotIn("private-value", json.dumps(state))
+            self.assertNotIn("wrk_legacy", json.dumps(state))
+            with mock.patch.object(server, "load_saved_workspaces", side_effect=OSError("private-value")):
+                state = app.state()
+            self.assertEqual(state["zenWorkspaces"], [])
+            self.assertTrue(state["zenWorkspacesError"])
+            self.assertNotIn("private-value", json.dumps(state))
+
     def test_state_includes_the_gemini_labels(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             app = self.app(Path(temporary) / "config.toml")
@@ -3409,6 +3452,30 @@ class SettingsErrorHttpTests(unittest.TestCase):
             "error": "/x/zai.conf could not be read: nope",
             "code": "credential_unreadable",
         })
+
+    def test_zen_workspaces_route_saves_and_rejects_stale_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = mock.Mock(secrets=server.SecretStore([{"id": "zen"}], Path(tmp)))
+            entry = {"workspaceId": "wrk_123", "title": "Work"}
+            route = "/api/zen-workspaces"
+            status, payload = self.post(app, route, {"workspaces": [entry], "expected": []})
+            self.assertEqual(status, 200)
+            self.assertEqual(payload, {"ok": True, "workspaces": [{"index": 1, **entry}]})
+            status, _ = self.post(app, route, {"workspaces": [], "expected": []})
+            self.assertEqual(status, 400)
+            self.assertEqual(app.secrets.zen_workspaces(), payload["workspaces"])
+
+    def test_zen_workspace_errors_do_not_echo_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = mock.Mock(secrets=server.SecretStore([{"id": "zen"}], Path(tmp)))
+            for error, code in ((ValueError("private-value"), 400),
+                                (server.SecretFileUnreadable("private-value"), 500)):
+                with mock.patch.object(server, "update_zen_workspaces", side_effect=error):
+                    status, payload = self.post(app, "/api/zen-workspaces", {"workspaces": [], "expected": []})
+                self.assertEqual(status, code)
+                self.assertNotIn("private-value", json.dumps(payload))
+                if code == 500:
+                    self.assertEqual(payload["code"], "credential_unreadable")
 
     def test_gemini_labels_route_saves_and_returns_the_labels(self) -> None:
         app = mock.Mock()
@@ -3757,7 +3824,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 15)
+        self.assertEqual(server.SERVER_VERSION, 16)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)
