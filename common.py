@@ -78,15 +78,24 @@ _ASSIGNED_SECRET_RE = re.compile(
     rf"(?i)\b({_SECRET_LABEL})\b[\"']?\s*[=:]\s*[\"']?([^\s,;\"'&#]+)"
 )
 
-# A labelled credential in prose (`invalid token ABC123`). Its value is only
-# redacted when it looks like a credential, so ordinary words ("token
-# expired") stay readable. `rest` covers further words in the same clause, so
-# a second token after the first is not left behind either; a recognizable
+# A labelled credential in prose (`invalid token ABC123`). Its value may be
+# quoted. One or more further credential labels may sit between the first one
+# and the real value (`token password summerhouse`); the chain is redacted as
+# one credential. The value is only redacted when it looks like a credential,
+# so ordinary words ("token expired") stay readable; a recognizable
 # subsequent assignment is kept and redacted by its own pass.
+_QUOTED_VALUE_RE = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
+_LABEL_CHAIN_RE = rf"(?:{_SECRET_LABEL})(?:[ \t]+(?:{_SECRET_LABEL}))*"
 _CONTEXT_SECRET_RE = re.compile(
-    rf"(?i)\b({_SECRET_LABEL})\b[ \t]+([^\s,;\"'&#]+)((?:[ \t]+[^\s,;\"'&#]+)*)"
+    rf"(?i)\b({_LABEL_CHAIN_RE})\b[ \t]+"
+    r"(\"[^\"\\]*(?:\\.[^\"\\]*)*\"|'[^'\\]*(?:\\.[^'\\]*)*'"
+    r"|[^=\s,;\"'&#]+(?![\w=:]))((?:[ \t]+[^\s,;\"'&#]+)*)"
 )
 _ASSIGNMENT_START_RE = re.compile(r"\s+[A-Za-z_][\w.-]*\s*=")
+
+# Only a display-name label followed by a date stays readable; a date after a
+# real credential label (`access_token 2026-04-14`) is a value.
+_DATE_DISPLAY_LABELS = frozenset({"session"})
 
 # Well-known credential shapes, labelled or not.
 _SECRET_SHAPE_RES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -107,11 +116,10 @@ def _looks_secret(value: str) -> bool:
     """Heuristic for an unlabelled-but-labelled-context value.
 
     Digit or symbol, all-caps, or long mixed case: the shapes a key or token
-    takes. A plain word ("expired", "available") stays readable.
+    takes. A plain word ("expired", "available") stays readable. A date is
+    handled by the scanner, which exempts it only for display-name labels.
     """
     if len(value) < 6:
-        return False
-    if _DATE_LIKE_RE.fullmatch(value):
         return False
     if any(char.isdigit() or char in "_-./+=~:" for char in value):
         return True
@@ -130,23 +138,56 @@ def _redact_quoted(match: re.Match[str]) -> str:
     return f"{match.group(1)}=[redacted]"
 
 
-def _redact_context(match: re.Match[str]) -> str:
-    label, value, rest = match.groups()
-    normalized = label.lower().replace("_", "").replace("-", "")
-    if normalized not in _ALWAYS_SECRET_LABELS and not _looks_secret(value):
-        # This clause starts with ordinary prose (or a date). Keep the match
-        # text but scan its remainder, so a later explicit credential label
-        # (`Session 2026-04-14 other=1 password summerhouse`) is not swallowed
-        # by this match and left unredacted.
-        head = match.group(0)[: len(match.group(0)) - len(rest)]
-        return head + redact_secrets(rest)
-    # Drop unlabelled trailing tokens, but keep a recognizable following
-    # assignment (`other=1`); the assignment pass redacts it if it is itself a
-    # credential. Re-run the full redaction on the tail so a later credential
-    # in the same clause (`other=1 password secret`) is not skipped.
-    later = _ASSIGNMENT_START_RE.search(rest)
-    tail = redact_secrets(rest[later.start() :]) if later else ""
-    return f"{label} [redacted]{tail}"
+def _normalized_labels(chain: str) -> list[str]:
+    """The labels of a context match, normalized for comparison."""
+    return [
+        part.lower().replace("_", "").replace("-", "") for part in chain.split()
+    ]
+
+
+def _redact_context_pass(text: str) -> str:
+    """One iterative scan for prose credentials.
+
+    Walks the text left to right, never recursing: a match whose value is kept
+    (ordinary prose, or a display-name date) resumes the scan inside the
+    remainder, and a redacted match resumes after its kept assignment. This
+    replaces the round-7 mutual recursion, which hit the Python stack at a
+    few kilobytes of repeated non-secret prose.
+    """
+    pieces: list[str] = []
+    pos = 0
+    while True:
+        match = _CONTEXT_SECRET_RE.search(text, pos)
+        if not match:
+            pieces.append(text[pos:])
+            return "".join(pieces)
+        pieces.append(text[pos : match.start()])
+        chain = match.group(1)
+        value = match.group(2)
+        rest = match.group(3) or ""
+        labels = _normalized_labels(chain)
+        if (
+            labels == ["session"]
+            and value[0] not in "\"'"
+            and _DATE_LIKE_RE.fullmatch(value)
+        ):
+            # A display name followed by a date is not a credential; keep it
+            # and continue scanning inside the remainder.
+            pieces.append(text[match.start() : match.end(2)])
+            pos = match.end(2)
+            continue
+        if any(label in _ALWAYS_SECRET_LABELS for label in labels) or _looks_secret(
+            value
+        ):
+            pieces.append(text[match.start() : match.end(1)] + " [redacted]")
+            # Keep a recognizable following assignment (`other=1`) for the
+            # assignment pass; drop unlabelled trailing tokens.
+            later = _ASSIGNMENT_START_RE.search(rest)
+            pos = match.start(3) + later.start() if later else match.end()
+            continue
+        # Ordinary prose: keep the match and resume inside the remainder.
+        pieces.append(text[match.start() : match.end(2)])
+        pos = match.end(2)
 
 
 def redact_secrets(text: str) -> str:
@@ -159,7 +200,7 @@ def redact_secrets(text: str) -> str:
     text = _AUTH_HEADER_RE.sub(r"\1=[redacted]", text)
     text = _COOKIE_HEADER_RE.sub(r"\1=[redacted]", text)
     text = _QUOTED_SECRET_RE.sub(_redact_quoted, text)
-    text = _CONTEXT_SECRET_RE.sub(_redact_context, text)
+    text = _redact_context_pass(text)
     text = _ASSIGNED_SECRET_RE.sub(_redact_assigned, text)
     for pattern, replacement in _SECRET_SHAPE_RES:
         text = pattern.sub(replacement, text)

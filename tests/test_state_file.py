@@ -910,6 +910,73 @@ class RecursiveRedactionTests(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(payload))
 
 
+class ContextScannerTests(unittest.TestCase):
+    """Round 8: iterative scanning, label chains, quoted values, date scope."""
+
+    def test_repeated_prose_does_not_recurse(self) -> None:
+        # 500 repetitions is ~7 KB, which raised RecursionError when the
+        # scanner used mutual recursion.
+        redacted = agent_quota.redact_secrets("token expired " * 500)
+        self.assertEqual(len(redacted), 7000)
+
+    def test_long_repeated_prose_scans_in_linear_time(self) -> None:
+        import time as _time
+
+        start = _time.monotonic()
+        redacted = agent_quota.redact_secrets("token expired " * 4000)
+        elapsed = _time.monotonic() - start
+        self.assertEqual(len(redacted), 56000)
+        self.assertLess(elapsed, 5.0)
+
+    def test_adjacent_labels_redact_the_real_value(self) -> None:
+        for text in (
+            "token password summerhouse",
+            "Session password summerhouse",
+        ):
+            with self.subTest(text=text):
+                redacted = agent_quota.redact_secrets("API error: " + text)
+                self.assertNotIn("summerhouse", redacted)
+                self.assertIn("[redacted]", redacted)
+
+    def test_quoted_password_value_is_redacted(self) -> None:
+        redacted = agent_quota.redact_secrets('API error: password "summerhouse"')
+        self.assertNotIn("summerhouse", redacted)
+        self.assertIn("[redacted]", redacted)
+
+    def test_finding_two_shapes_never_reach_json_or_state_file(self) -> None:
+        status = ProviderStatus(
+            key="zai", name="Z.ai", mode="usage", state="auth_err",
+            error=(
+                "API error: token password summerhouse; "
+                'Session password summerhouse; password "summerhouse"'
+            ),
+        )
+        payload = agent_quota._status_json([status])
+        text = json.dumps(payload)
+        self.assertNotIn("summerhouse", text)
+        self.assertIn("[redacted]", text)
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            agent_quota.write_state_file(target, payload)
+            written = target.read_text(encoding="utf-8")
+        self.assertNotIn("summerhouse", written)
+
+    def test_credential_label_with_date_is_redacted(self) -> None:
+        # The date exemption is for display-name prose (Session <date>), not
+        # for a credential label followed by a date.
+        for text in ("access_token 2026-04-14", "key 2026-04-14"):
+            with self.subTest(text=text):
+                redacted = agent_quota.redact_secrets(text)
+                self.assertNotIn("2026-04-14", redacted)
+                self.assertIn("[redacted]", redacted)
+
+    def test_display_label_with_date_stays_readable(self) -> None:
+        self.assertEqual(
+            agent_quota.redact_secrets("Session 2026-04-14"),
+            "Session 2026-04-14",
+        )
+
+
 class ProseRedactionTests(unittest.TestCase):
     """Second-opinion P2-2 / P3-2: sessionKey and prose tails."""
 
