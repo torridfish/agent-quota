@@ -26,6 +26,7 @@ import {
     layoutGrid,
     migrateAccountTitleHiddenEntries,
     migrateAccountTitleLayoutJson,
+    migrateAccountTitleTopbarPins,
     migrateBareAccountLayoutJson,
     migrateBareProviderLayoutJson,
     parseLayoutAtColumns,
@@ -134,7 +135,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             // Our own layout-id migration writes: the render that triggered
             // them reads the migrated values itself, a nested render would
             // duplicate the menu items.
-            if ((key === 'popup-layout' || key === 'hidden-accounts') && this._migratingLayout)
+            if ((key === 'popup-layout' || key === 'hidden-accounts' || key === 'topbar-metrics') && this._migratingLayout)
                 return;
             if (key === 'refresh-seconds') {
                 this._scheduleRefresh();
@@ -818,10 +819,10 @@ class AgentQuotaIndicator extends PanelMenu.Button {
      * account of its `goAccounts` list, the same account.
      *
      * Account cards also used to be keyed by title.  Their current ids are key
-     * fingerprints, so saved title-based layout entries and hidden entries are
-     * renamed here, with the same account list (title plus current id).  This
-     * is a one-time upgrade: once the ids are fingerprints, a title change no
-     * longer touches them.
+     * fingerprints, so saved title-based layout entries, hidden entries and
+     * top-bar pins are renamed here, with the same account list (title plus
+     * current id).  This is a one-time upgrade: once the ids are fingerprints,
+     * a title change no longer touches them.
      */
     _migrateWorkspaceLayoutIds(statuses = []) {
         if (this._migratingLayout)
@@ -849,6 +850,10 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             const migratedHidden = migrateAccountTitleHiddenEntries('go', goAccounts, hidden);
             if (migratedHidden !== hidden)
                 this._settings.set_strv('hidden-accounts', migratedHidden);
+            const pins = this._settings.get_strv('topbar-metrics');
+            const migratedPins = migrateAccountTitleTopbarPins('go', goAccounts, pins);
+            if (migratedPins !== pins)
+                this._settings.set_strv('topbar-metrics', migratedPins);
         } catch (error) {
             logError(error, 'agent-quota: layout id migration failed');
         } finally {

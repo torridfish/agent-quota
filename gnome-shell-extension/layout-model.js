@@ -214,6 +214,63 @@ export function migrateAccountTitleHiddenEntries(key, accounts, entries) {
     return changed ? migrated : configured;
 }
 
+/**
+ * `topbar-metrics` pin entries of `key` rewritten from the legacy title-based
+ * account scope to the current key-fingerprint scope.  A pin is
+ * `<provider>:<account>:<label>`; the bare `<provider>:<label>` pin of a
+ * provider with no account id is kept.  Old entries that match no current
+ * account are dropped as orphans, and entries already using a current id keep
+ * their place.  `accounts` is `{title, workspaceId}` in saved order.  Returns
+ * `pins` itself when nothing changes.
+ */
+export function migrateAccountTitleTopbarPins(key, accounts, pins) {
+    const list = accountIdAccounts(accounts);
+    const configured = pins ?? [];
+    if (!list.length)
+        return configured;
+    const oldIds = legacyAccountWorkspaceIds(list);
+    const mapping = [];
+    const current = [];
+    oldIds.forEach((oldId, index) => {
+        const newId = String(list[index].workspaceId);
+        current.push(`${key}:${newId}:`);
+        if (oldId !== newId)
+            mapping.push([`${key}:${oldId}:`, `${key}:${newId}:`]);
+    });
+    // Longest old id first, so a title that contains ':' cannot shadow a
+    // longer account id.
+    mapping.sort((a, b) => b[0].length - a[0].length);
+    const present = new Set(configured.map(String));
+    const migrated = [];
+    let changed = false;
+    for (const entry of configured) {
+        const text = String(entry);
+        // A bare provider pin has no account scope, so it is not ours to
+        // rewrite or prune.  Only `<provider>:<account>:<label>` is scoped.
+        if (!text.startsWith(`${key}:`) || !text.slice(key.length + 1).includes(':')) {
+            migrated.push(entry);
+            continue;
+        }
+        const hit = mapping.find(([prefix]) => text.startsWith(prefix));
+        if (hit) {
+            changed = true;
+            const target = hit[1] + text.slice(hit[0].length);
+            if (present.has(target))
+                continue;
+            present.add(target);
+            migrated.push(target);
+            continue;
+        }
+        if (current.some(prefix => text.startsWith(prefix))) {
+            migrated.push(entry);
+            continue;
+        }
+        // A scoped Go pin with no current account is a leftover title entry.
+        changed = true;
+    }
+    return changed ? migrated : configured;
+}
+
 function hasWorkspaceId(status) {
     const id = status?.workspace_id;
     return id !== undefined && id !== null && String(id) !== '';

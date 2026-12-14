@@ -8,6 +8,7 @@ import {
     MAX_LAYOUT_ROW,
     migrateAccountTitleHiddenEntries,
     migrateAccountTitleLayoutJson,
+    migrateAccountTitleTopbarPins,
     normalizeLayoutColumns,
     normalizeMetricOrder,
     packLayout,
@@ -854,9 +855,9 @@ export function hydrate(data) {
 const MAX_LOAD_ATTEMPTS = 3;
 
 // Settings that still use the title-based account ids from before #45.  The
-// current ids are key fingerprints, so the saved layout entries and hidden
-// entries are renamed to the ids of the accounts the server reports.  Returns
-// the changed keys, or null when nothing needs a write.
+// current ids are key fingerprints, so the saved layout entries, hidden
+// entries and top-bar pins are renamed to the ids of the accounts the server
+// reports.  Returns the changed keys, or null when nothing needs a write.
 function accountTitleIdChanges(data) {
     const accounts = Array.isArray(data?.goAccounts) ? data.goAccounts : [];
     if (!accounts.length)
@@ -866,12 +867,94 @@ function accountTitleIdChanges(data) {
     const layout = migrateAccountTitleLayoutJson(savedLayout, 'go', accounts);
     const savedHidden = settings['hidden-accounts'];
     const hidden = migrateAccountTitleHiddenEntries('go', accounts, savedHidden ?? []);
+    const savedPins = settings['topbar-metrics'];
+    const pins = migrateAccountTitleTopbarPins('go', accounts, savedPins ?? []);
     const changes = {};
     if (layout !== savedLayout)
-        changes['popup-layout'] = layout;
+        changes.layout = layout;
     if (!sameValue(hidden, savedHidden ?? []))
-        changes['hidden-accounts'] = hidden;
+        changes.hidden = hidden;
+    if (!sameValue(pins, savedPins ?? []))
+        changes.pins = pins;
     return Object.keys(changes).length ? changes : null;
+}
+
+// Persist a one-time account-id migration.  `popup-layout` is only accepted by
+// the layout endpoint (POST /api/layout), which takes the layout object plus
+// the settings it may carry next to it (hidden-accounts here); the plain
+// settings endpoint rejects it as extension-owned.  Top-bar pins live in a
+// user-facing key, so they go through the settings endpoint.
+async function persistAccountIdChanges(changes) {
+    const previous = {
+        'popup-layout': state.settings['popup-layout'],
+        'hidden-accounts': state.settings['hidden-accounts'],
+        'topbar-metrics': state.settings['topbar-metrics'],
+    };
+    const applied = {};
+    if (changes.layout !== undefined) {
+        state.settings['popup-layout'] = changes.layout;
+        applied['popup-layout'] = changes.layout;
+    }
+    if (changes.hidden !== undefined) {
+        state.settings['hidden-accounts'] = changes.hidden;
+        applied['hidden-accounts'] = changes.hidden;
+    }
+    if (changes.pins !== undefined) {
+        state.settings['topbar-metrics'] = changes.pins;
+        applied['topbar-metrics'] = changes.pins;
+    }
+    state.layout = buildLayout();
+    setSaving(1);
+    let succeeded = false;
+    try {
+        await enqueue(async () => {
+            let unmirrored = null;
+            try {
+                if (changes.layout !== undefined) {
+                    const layoutSettings = changes.hidden === undefined
+                        ? {} : {'hidden-accounts': changes.hidden};
+                    try {
+                        await api.layout(JSON.parse(changes.layout), layoutSettings);
+                    } catch (error) {
+                        // A config_not_persisted answer means dconf has the
+                        // write; only the config.toml mirror failed. Keep it.
+                        if (!isConfigNotPersisted(error))
+                            throw error;
+                        unmirrored = error;
+                    }
+                    committed['popup-layout'] = changes.layout;
+                    if (changes.hidden !== undefined)
+                        committed['hidden-accounts'] = changes.hidden;
+                } else if (changes.hidden !== undefined) {
+                    await api.setting('hidden-accounts', changes.hidden);
+                    committed['hidden-accounts'] = changes.hidden;
+                }
+                if (changes.pins !== undefined) {
+                    await api.setting('topbar-metrics', changes.pins);
+                    committed['topbar-metrics'] = changes.pins;
+                }
+                if (unmirrored)
+                    noteConfigNotPersisted(unmirrored);
+                else
+                    succeeded = true;
+            } catch (error) {
+                for (const [key, value] of Object.entries(applied)) {
+                    if (!sameValue(state.settings[key], value))
+                        continue;
+                    state.settings[key] = previous[key];
+                }
+                state.layout = buildLayout();
+                needsReload = true;
+                showToast(error.message, true);
+                emit('save-error', {error});
+                emit('rollback', {});
+            }
+        });
+    } catch (_error) {
+        return;
+    } finally {
+        setSaving(-1, succeeded);
+    }
 }
 
 // Fetch a server snapshot that cannot predate a queued write: wait for the
@@ -901,13 +984,13 @@ export async function loadState() {
         const migrated = data === null ? null : accountTitleIdChanges(data);
         if (data !== null)
             hydrate(data);
-        // Persist the one-time id migration through the normal save path, so a
-        // rejected write rolls back and reloads like any other setting.  The
-        // ids are fingerprints after this, so later title changes write none.
-        if (migrated) {
-            for (const [key, value] of Object.entries(migrated))
-                await saveSetting(key, value);
-        }
+        // Persist the one-time id migration through the endpoint each key
+        // actually accepts (layout through /api/layout, pins through
+        // /api/settings); a rejected write rolls back and reloads like any
+        // other setting.  The ids are fingerprints after this, so later title
+        // changes write none.
+        if (migrated)
+            await persistAccountIdChanges(migrated);
         emit('reload', {});
     } catch (error) {
         state.error = error.message;

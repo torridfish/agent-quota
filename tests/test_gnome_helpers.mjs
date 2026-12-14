@@ -561,7 +561,7 @@ test('widget layout schema and renderer are wired', () => {
     // trigger a nested render.
     assert.match(extensionSource, /migrateBareProviderLayoutJson\(/);
     assert.match(extensionSource,
-        /\(key === 'popup-layout' \|\| key === 'hidden-accounts'\) && this\._migratingLayout/);
+        /\(key === 'popup-layout' \|\| key === 'hidden-accounts' \|\| key === 'topbar-metrics'\) && this\._migratingLayout/);
     assert.match(extensionSource, /layoutGrid\(/);
     assert.match(extensionSource, /agent-quota-widget-card/);
     assert.match(extensionSource, /Clutter\.FixedLayout/);
@@ -981,6 +981,9 @@ test('the popup hides account cards and migrates the bare go entry to the first 
     assert.match(body.slice(0, 1600), /status\.key === 'go' && status\.workspace_id/);
     assert.match(body.slice(0, 1600), /migrateBareAccountLayoutJson\(/);
     assert.match(body.slice(0, 1600), /'go', goAccounts\)/);
+    // Top-bar pins follow the same migration in the same pass.
+    assert.match(body.slice(0, 2400), /migrateAccountTitleTopbarPins\('go', goAccounts, pins\)/);
+    assert.match(body.slice(0, 2400), /set_strv\('topbar-metrics', migratedPins\)/);
     // Account ids are fixed over every account before the hidden ones go.
     const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go'])");
     assert.ok(ids >= 0 && ids < hidden);

@@ -1373,6 +1373,40 @@ class SetLayoutTests(unittest.TestCase):
             self.assertEqual(app.backend.values["layout-gap"], 8)
             self.assertEqual(tomllib.loads(path.read_text())["gnome"]["layout-gap"], 8)
 
+    def test_account_title_migration_write_is_accepted(self) -> None:
+        # The payload the settings-page migration sends: renamed fingerprint
+        # ids plus hidden-accounts, exactly as POST /api/layout accepts.
+        work = go_accounts.key_fingerprint("k1")
+        home = go_accounts.key_fingerprint("k2")
+        layout = {
+            "version": 1,
+            "columns": 3,
+            "providers": [
+                {"id": f"go:{work}", "gaugeColumns": 2, "order": ["5h", "7d"], "col": 1, "row": 2},
+                {"id": f"go:{home}", "gaugeColumns": 1, "order": ["30d"], "col": 0, "row": 0},
+                {"id": "claude", "gaugeColumns": 1, "order": []},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self.app(Path(temporary) / "config.toml")
+            app.provider_ids = {"claude", "go"}
+            app.set_layout({
+                "layout": layout,
+                "settings": {"hidden-accounts": [f"go:{home}"]},
+            })
+            stored = json.loads(app.backend.values["popup-layout"])
+            self.assertEqual(stored["version"], 1)
+            self.assertEqual(stored["columns"], 3)
+            self.assertEqual(
+                [entry["id"] for entry in stored["providers"]],
+                [f"go:{work}", f"go:{home}", "claude"],
+            )
+            self.assertEqual(stored["providers"][0]["gaugeColumns"], 2)
+            self.assertEqual(stored["providers"][0]["order"], ["5h", "7d"])
+            self.assertEqual(stored["providers"][0]["col"], 1)
+            self.assertEqual(stored["providers"][0]["row"], 2)
+            self.assertEqual(app.backend.values["hidden-accounts"], [f"go:{home}"])
+
     def test_hidden_metrics_and_workspaces_are_one_batch_and_one_file_write(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "config.toml"

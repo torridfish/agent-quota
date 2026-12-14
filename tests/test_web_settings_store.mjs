@@ -2514,6 +2514,7 @@ test('loadState migrates title-based go layout and hidden entries once', async (
     ];
     const serverState = goData({
         'hidden-accounts': ['go:Home lab', 'zen:x'],
+        'topbar-metrics': [`go:Work:5h`, `go:Home lab:7d`, `go:Old:5h`, 'zen:x', 'go:30d'],
         'popup-layout': JSON.stringify({
             version: 1, columns: 3,
             providers: [
@@ -2522,7 +2523,12 @@ test('loadState migrates title-based go layout and hidden entries once', async (
             ],
         }),
     }, accounts);
-    const log = installServer({serverState});
+    // The plain settings endpoint owns no popup-layout write: the layout goes
+    // through POST /api/layout, exactly as the real server requires.
+    const log = installServer({
+        serverState,
+        fail: entry => entry.path === '/api/settings' && entry.payload?.key === 'popup-layout',
+    });
     await store.loadState();
     const persisted = JSON.parse(state.settings['popup-layout']);
     assert.deepEqual(persisted.providers, [
@@ -2530,14 +2536,68 @@ test('loadState migrates title-based go layout and hidden entries once', async (
         {id: `go:${home}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
     ]);
     assert.deepEqual(state.settings['hidden-accounts'], [`go:${home}`, 'zen:x']);
+    assert.deepEqual(state.settings['topbar-metrics'], [
+        `go:${work}:5h`, `go:${home}:7d`, 'zen:x', 'go:30d',
+    ]);
+    const layoutWrite = log.finished.find(entry => entry.path === '/api/layout');
+    assert.ok(layoutWrite, 'the migrated layout goes through the layout endpoint');
+    assert.deepEqual(layoutWrite.payload.layout, {
+        version: 1, columns: 3,
+        providers: [
+            {id: `go:${work}`, gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+            {id: `go:${home}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+        ],
+    });
+    assert.deepEqual(layoutWrite.payload.settings, {'hidden-accounts': [`go:${home}`, 'zen:x']});
     assert.deepEqual(
         log.finished.filter(entry => entry.path === '/api/settings')
             .map(entry => entry.payload.key),
-        ['popup-layout', 'hidden-accounts']);
+        ['topbar-metrics']);
     // The ids are fingerprints now, so a second load writes nothing.
     const migratedState = structuredClone(serverState);
     migratedState.settings = structuredClone(state.settings);
     const again = installServer({serverState: migratedState});
     await store.loadState();
     assert.equal(again.finished.length, 0);
+});
+
+test('loadState migrates duplicate-title and sanitizer-collision ids end to end', async () => {
+    // The plain settings endpoint rejects popup-layout, as the real one does.
+    const fail = entry => entry.path === '/api/settings' && entry.payload?.key === 'popup-layout';
+    const cases = [
+        {
+            accounts: [
+                {title: 'Work', workspaceId: 'aaaaaa111111'},
+                {title: 'Work', workspaceId: 'bbbbbb222222'},
+            ],
+            saved: ['go:Work', 'go:Work#bbbbbb'],
+            expected: ['go:aaaaaa111111', 'go:bbbbbb222222'],
+        },
+        {
+            accounts: [
+                {title: 'a_b', workspaceId: '111111111111'},
+                {title: 'a b', workspaceId: '222222222222'},
+            ],
+            // 'a b' sorts before 'a_b', so it owned the plain suffix before.
+            saved: ['go:a_b#2', 'go:a_b'],
+            expected: ['go:111111111111', 'go:222222222222'],
+        },
+    ];
+    for (const [index, item] of cases.entries()) {
+        const serverState = goData({
+            'popup-layout': JSON.stringify({version: 1, columns: 3, providers: item.saved.map((id, position) => ({
+                id, gaugeColumns: 1, order: ['5h'], col: position, row: 0,
+            }))}),
+        }, item.accounts);
+        const log = installServer({serverState, fail});
+        await store.loadState();
+        assert.deepEqual(
+            JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id),
+            item.expected, `case ${index}`);
+        const layoutWrite = log.finished.find(entry => entry.path === '/api/layout');
+        assert.ok(layoutWrite, `case ${index}: the migrated layout is persisted`);
+        assert.deepEqual(
+            layoutWrite.payload.layout.providers.map(provider => provider.id),
+            item.expected, `case ${index}`);
+    }
 });

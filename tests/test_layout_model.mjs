@@ -1071,3 +1071,31 @@ test('title-based hidden account entries migrate to the key fingerprints', async
     assert.equal(migrateAccountTitleHiddenEntries('go', accounts, entries), entries);
     assert.equal(migrateAccountTitleHiddenEntries('go', [], entries), entries);
 });
+
+test('top-bar pins migrate to the fingerprint scope and stale entries are dropped', async () => {
+    const {migrateAccountTitleTopbarPins} = await layoutModule;
+    const accounts = [
+        {title: 'Work', workspaceId: '6ab9f1eb8f7d'},
+        {title: 'Home lab', workspaceId: '015f7e6bc5ae'},
+    ];
+    const pins = [
+        'go:Work:5h',
+        'go:Home lab:7d',
+        'go:6ab9f1eb8f7d:5h',
+        'go:Old:5h',
+        'go:30d',
+        'zen:x:Balance',
+    ];
+    assert.deepEqual(migrateAccountTitleTopbarPins('go', accounts, pins), [
+        // The old Work pin maps to the fingerprint entry that is already
+        // listed, so the duplicate is dropped instead of saved twice.
+        'go:015f7e6bc5ae:7d',
+        'go:6ab9f1eb8f7d:5h',
+        'go:30d',
+        'zen:x:Balance',
+    ]);
+    const migrated = migrateAccountTitleTopbarPins('go', accounts, pins);
+    assert.equal(migrateAccountTitleTopbarPins('go', accounts, migrated), migrated);
+    // A provider with no account id leaves the pins alone.
+    assert.equal(migrateAccountTitleTopbarPins('go', [], pins), pins);
+});
