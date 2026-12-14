@@ -617,17 +617,26 @@ export function planLayoutImport(text, {
     // The imported width never wins: the popup keeps the user's maximum.  A
     // legacy bare codex entry goes to the first workspace.
     const adapted = adaptSavedLayout(text, {cardIds, columns, metrics, legacyCardId});
-    const listed = new Set(JSON.parse(adapted).providers
-        .filter(entry => entry && typeof entry === 'object')
-        .map(entry => entry.id));
+    const adaptedEntries = JSON.parse(adapted).providers
+        .filter(entry => entry && typeof entry === 'object' && typeof entry.id === 'string');
+    const listed = new Set(adaptedEntries.map(entry => entry.id));
+    // Presence of the field matters, not its parsed value: parseLayout drops an
+    // empty title, so an omitted field and an explicit "" would otherwise be
+    // indistinguishable.  Keep the first entry for an id, as parseLayout does.
+    const importedEntries = new Map();
+    for (const entry of adaptedEntries) {
+        if (!importedEntries.has(entry.id))
+            importedEntries.set(entry.id, entry);
+    }
     const matched = enabledIds.filter(id => listed.has(id)).length;
     if (!matched)
         return {error: 'none of the cards in the file is shown in the popup.'};
     const parsedLayout = parseLayout(adapted, enabledIds, metrics, {columns, gaugeColumns: columns});
     // An import restores what the file contains; it is not a request to reset
     // the rest.  A card the file omits keeps its current gauge shape, order
-    // and custom label, and a card the file lists without a title keeps its
-    // current label (files from before custom labels have no title field).
+    // and custom label.  A card the file lists without a title field keeps its
+    // current label (files from before custom labels have no title field), but
+    // an explicit empty title clears the override.
     const previous = new Map((currentLayout?.providers ?? []).map(provider => [provider.id, provider]));
     const merged = parsedLayout.providers.map(provider => {
         const saved = previous.get(provider.id);
@@ -639,7 +648,10 @@ export function planLayoutImport(text, {
             if (Array.isArray(saved.order))
                 next.order = [...saved.order];
         }
-        if (!('title' in provider) && saved.title)
+        const imported = importedEntries.get(provider.id);
+        const hasTitleField = Boolean(imported
+            && Object.prototype.hasOwnProperty.call(imported, 'title'));
+        if (!hasTitleField && saved.title)
             next.title = saved.title;
         return next;
     });

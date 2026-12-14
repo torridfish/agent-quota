@@ -88,6 +88,24 @@ export function cardDisplayTitle(gridProvider, card) {
     return gridProvider.title || card.title;
 }
 
+/** The label currently committed for one card, or '' when it has none. */
+export function committedCardTitle(layout, providerId) {
+    return layout?.providers?.find(provider => provider.id === providerId)?.title ?? '';
+}
+
+/**
+ * The result of one label field edit: the normalised title, whether it differs
+ * from the committed one, and the layout to save (null when nothing changed).
+ * A cancelled edit (Escape returns to the committed title) therefore commits
+ * nothing and adds no history entry.
+ */
+export function cardTitleEdit(layout, providerId, value) {
+    const previous = committedCardTitle(layout, providerId);
+    const next = setProviderTitle(layout, providerId, value);
+    const title = committedCardTitle(next, providerId);
+    return {title, changed: title !== previous, layout: title === previous ? null : next};
+}
+
 /**
  * `layout` with the labels currently typed in the editor applied.  Export reads
  * this, so a label typed but not yet blurred is still in the downloaded file;
@@ -1050,18 +1068,16 @@ export function renderLayout(container) {
     }
 
     const setCardTitle = (providerId, value) => {
-        const next = setProviderTitle(layout, providerId, value);
-        const before = layout.providers.find(item => item.id === providerId)?.title ?? '';
-        const after = next.providers.find(item => item.id === providerId)?.title ?? '';
-        if (before !== after) {
+        const edit = cardTitleEdit(layout, providerId, value);
+        if (edit.changed) {
             // Re-rendering here would remove the card controls during the
             // blur that an Export or Import click causes, so the click would
             // never arrive.  Update the previews this edit affects instead;
             // the next ordinary edit renders the whole panel.
-            commit(next, {}, {render: false});
+            commit(edit.layout, {}, {render: false});
             refreshCardTitlePreviews();
         }
-        return after;
+        return edit.title;
     };
 
     // A title typed but not yet committed (the Export button is clicked while
@@ -1097,7 +1113,9 @@ export function renderLayout(container) {
                 event.preventDefault();
                 input.blur();
             } else if (event.key === 'Escape') {
-                input.value = custom;
+                // The committed title may have changed since this field was
+                // rendered (Enter commits without a re-render).
+                input.value = committedCardTitle(layout, gridProvider.id);
                 input.blur();
             }
         });

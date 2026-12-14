@@ -19,7 +19,7 @@ const {previewSetting, previewedSettings, clearPreview, hasPreview} = store;
 // The editor module runs its module-level bookkeeping on import and only
 // touches the DOM inside its render functions, so its pure helpers load here.
 const {createEditHistory} = await import('../gnome-shell-extension/web-settings/edit-history.js');
-const {snapshot, cardWidthControls, cardDisplayTitle, layoutExportJson, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
+const {snapshot, cardWidthControls, cardDisplayTitle, cardTitleEdit, committedCardTitle, layoutExportJson, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -1957,6 +1957,26 @@ test('export applies a label that is still being typed', () => {
     assert.ok(!('title' in cleared.providers[0]));
 });
 
+test('Escape restores the latest committed label and cancels without a save', () => {
+    const base = {
+        version: 1, columns: 3,
+        providers: [{id: 'claude', gaugeColumns: 1, order: ['5h']}],
+    };
+    // Work was committed without a re-render, so the field still holds the
+    // value it captured when it was rendered (which was empty).
+    const saved = layoutModel.setProviderTitle(base, 'claude', 'Work');
+    assert.equal(committedCardTitle(saved, 'claude'), 'Work');
+
+    const cancel = cardTitleEdit(saved, 'claude', committedCardTitle(saved, 'claude'));
+    assert.equal(cancel.title, 'Work');
+    assert.equal(cancel.changed, false);
+    assert.equal(cancel.layout, null, 'a cancelled edit commits nothing');
+
+    const edit = cardTitleEdit(saved, 'claude', 'Unfinished');
+    assert.equal(edit.changed, true);
+    assert.equal(committedCardTitle(edit.layout, 'claude'), 'Unfinished');
+});
+
 test('planLayoutImport applies positions only and never selects providers', () => {
     const metrics = new Map();
     const base = {
@@ -2015,6 +2035,15 @@ test('a partial import keeps current labels and gauge state for cards it omits',
         {id: 'codex', col: 0, row: 0, gaugeColumns: 2, order: ['5h', '7d'], title: 'Imported'},
     ]}), options);
     assert.equal(titled.layout.providers.find(provider => provider.id === 'codex').title, 'Imported');
+    // An explicit empty title is a request to clear the override, while an
+    // omitted title keeps it.  Whitespace behaves like empty.
+    for (const title of ['', '   ']) {
+        const cleared = store.planLayoutImport(JSON.stringify({providers: [
+            {id: 'codex', col: 0, row: 0, gaugeColumns: 2, order: ['5h', '7d'], title},
+        ]}), options);
+        const codex = cleared.layout.providers.find(provider => provider.id === 'codex');
+        assert.ok(!('title' in codex), `explicit ${JSON.stringify(title)} clears the label`);
+    }
 });
 
 test('planLayoutImport rejects files that are not layouts, without a layout', () => {
