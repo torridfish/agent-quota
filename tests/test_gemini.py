@@ -1,12 +1,16 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from rich.console import Console
+
+import common
+from go_accounts import key_fingerprint
 
 from agent_quota import (
     _WindowUsageLine,
@@ -17,7 +21,9 @@ from agent_quota import (
     _plan_gemini,
     _status_json,
     _user_gemini,
+    fetch_all,
     fetch_one,
+    render_tables,
 )
 from providers import antigravity
 from providers.antigravity import (
@@ -860,7 +866,7 @@ class GetUsageTests(unittest.TestCase):
             # An entry that an older version cached still carries its identity.
             "identity": {"plan": "pro", "email": "old@example.com", "source": "agy oauth"},
         }
-        with mock.patch.object(
+        with mock.patch.object(antigravity, "CONFIG_PATH", Path(os.devnull)), mock.patch.object(
             antigravity, "get_cached_or_fetch", return_value=cached_usage
         ) as cached, mock.patch.object(
             antigravity,
@@ -885,6 +891,258 @@ class GetUsageTests(unittest.TestCase):
             status = fetch_one("gemini", provider, None)[0]
 
         self.assertEqual((status.plan, status.user, status.source), ("Pro", "me@example.com", "agy cli"))
+
+
+class PostRecorder:
+    """Thread-safe HTTP stub without MagicMock's serialising call lock."""
+
+    def __init__(self, handler):
+        self.side_effect = handler
+        self.call_args_list = []
+        self._lock = threading.Lock()
+
+    def __call__(self, url, **kwargs):
+        with self._lock:
+            self.call_args_list.append(mock.call(url, **kwargs))
+            handler = self.side_effect
+        return handler(url, **kwargs)
+
+    @property
+    def call_count(self):
+        return len(self.call_args_list)
+
+    def reset_mock(self):
+        self.call_args_list.clear()
+
+    def assert_not_called(self):
+        assert not self.call_args_list
+
+
+class SavedGeminiUsageTests(unittest.TestCase):
+    client = "GEMINI_CLIENT_ID=client-id\nGEMINI_CLIENT_SECRET=client-secret\n"
+    work = "GEMINI_REFRESH_TOKEN_1=refresh-work\nGEMINI_TITLE_1=Work (EU)\n"
+    home = "GEMINI_REFRESH_TOKEN_2=refresh-home\n"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cache = Path(temp.name) / "cache"
+        self.path = Path(temp.name) / "gemini.conf"
+        self.path.write_text(self.client + self.work + self.home)
+        self.enterContext(mock.patch.object(antigravity, "CONFIG_PATH", self.path))
+        self.enterContext(mock.patch.object(common, "CACHE_DIR", self.cache))
+        self.enterContext(mock.patch.object(antigravity, "CACHE_TTL", 120))
+        self.enterContext(mock.patch.object(antigravity, "ACCOUNT_FETCH_DEADLINE", 20.0))
+        self.agy = self.enterContext(mock.patch.object(antigravity, "_run_agy_usage", return_value=_cli_result()))
+        self.post = PostRecorder(self.respond)
+        self.enterContext(mock.patch("curl_cffi.requests.post", new=self.post))
+        self.provider = _build_providers()["gemini"]
+
+    @staticmethod
+    def response(payload, status=200):
+        return mock.Mock(status_code=status, json=lambda: payload)
+
+    def respond(self, url, **kwargs):
+        if url == "https://oauth2.googleapis.com/token":
+            token = kwargs["data"]["refresh_token"]
+            return self.response({"access_token": token.replace("refresh", "access"), "expires_in": 3600})
+        owner = kwargs["headers"]["Authorization"].split("-")[-1]
+        if url.endswith(":loadCodeAssist"):
+            return self.response({"cloudaicompanionProject": owner})
+        if url.endswith(":retrieveUserQuotaSummary") and kwargs["json"] == {"project": owner}:
+            return self.response({"groups": [{"displayName": "Gemini Models", "buckets": [{
+                "bucketId": "gemini-5h", "remainingFraction": 0.25 if owner == "work" else 0.8,
+                "resetTime": "1970-01-01T00:00:00Z",
+            }]}]})
+        raise AssertionError("Unexpected quota request")
+
+    def cards(self):
+        return _status_json(fetch_one("gemini", self.provider, None))["statuses"]
+
+    def test_saved_accounts_use_independent_credentials_and_keep_titles_on_cache_hits(self):
+        cards = self.cards()
+        self.agy.assert_not_called()
+        self.assertEqual([c["plan"] for c in cards], ["Work (EU)", "Gemini"])
+        self.assertEqual([c["metrics"][0]["remaining"] for c in cards], [25, 80])
+        for card, owner in zip(cards, ("work", "home")):
+            fingerprint = key_fingerprint(f"refresh-{owner}")
+            self.assertEqual(card["key"], "gemini")
+            self.assertTrue(card["account"])
+            self.assertEqual(card["workspace_id"], fingerprint)
+            self.assertEqual(card["key_fingerprint"], fingerprint)
+            self.assertEqual(card["identity"]["account_title"], card["plan"])
+            self.assertEqual(card["source"], "oauth")
+            self.assertEqual(card["freshness"]["file"], "gemini-accounts.json")
+            self.assertEqual(card["metrics"][0]["pool"], "Gemini")
+            token_file = self.cache / f"gemini-token-{fingerprint}.json"
+            self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(token_file.read_text())["access_token"], f"access-{owner}")
+            self.assertNotIn("refresh-", token_file.read_text())
+        for call in self.post.call_args_list:
+            self.assertFalse(call.kwargs["allow_redirects"])
+            self.assertGreaterEqual(call.kwargs["timeout"], 0.001)
+            if "data" in call.kwargs:
+                self.assertEqual(call.kwargs["data"]["client_secret"], "client-secret")
+                self.assertEqual(call.kwargs["data"]["client_id"], "client-id")
+                self.assertEqual(call.kwargs["data"]["grant_type"], "refresh_token")
+        self.path.write_text(self.client + self.work.replace("Work (EU)", "LAB (US)") + self.home)
+        self.post.reset_mock()
+        renamed = self.cards()
+        self.assertEqual(renamed[0]["plan"], "LAB (US)")
+        self.assertEqual(renamed[0]["workspace_id"], cards[0]["workspace_id"])
+        self.assertFalse(any("data" in call.kwargs for call in self.post.call_args_list))
+        self.path.write_text("GEMINI_PLAN=Pro\n")
+        fallback, = self.cards()
+        self.assertEqual((fallback["key"], fallback["workspace_id"], fallback["plan"]), ("gemini", "", "Pro"))
+        self.assertFalse(fallback["account"])
+        self.assertEqual(self.agy.call_count, 1)
+        self.assertEqual(list(self.cache.glob("gemini-token-*.json")), [])
+
+    def test_cache_rejects_replaced_accounts_and_expired_access_tokens(self):
+        self.cards()
+        path = self.cache / f"gemini-token-{key_fingerprint('refresh-home')}.json"
+        cached = json.loads(path.read_text())
+        cached["expires_at"] = time.time() + 1
+        path.write_text(json.dumps(cached))
+        self.path.write_text(self.client + self.work.replace("refresh-work", "refresh-new") + self.home)
+        self.post.reset_mock()
+        self.assertEqual(self.cards()[0]["workspace_id"], key_fingerprint("refresh-new"))
+        self.assertCountEqual([call.kwargs["data"]["refresh_token"] for call in self.post.call_args_list
+                               if "data" in call.kwargs], ["refresh-new", "refresh-home"])
+
+    def test_missing_client_credentials_do_not_run_agy_or_contact_google(self):
+        self.path.write_text(self.work)
+        card, = self.cards()
+        self.assertEqual(card["state"], "auth_err")
+        self.assertIn("GEMINI_CLIENT_ID", card["error"])
+        self.assertEqual(card["workspace_id"], key_fingerprint("refresh-work"))
+        self.post.assert_not_called()
+        self.agy.assert_not_called()
+
+    def test_errors_keep_identity_and_never_export_request_or_response_secrets(self):
+        leak = "refresh-work access-work client-secret"
+        def reply(url, **kwargs):
+            if kwargs.get("data", {}).get("refresh_token") == "refresh-home":
+                return self.response({"error": "refresh-home"}, 400)
+            if url.endswith(":retrieveUserQuotaSummary"):
+                return self.response({"groups": [{"displayName": leak, "buckets": [{
+                    "bucketId": "other-5h", "remainingFraction": 0.6,
+                }]}]})
+            return self.respond(url, **kwargs)
+        self.post.side_effect = reply
+        cards = self.cards()
+        self.assertEqual([c["state"] for c in cards], ["ok", "auth_err"])
+        self.assertEqual(cards[1]["workspace_id"], key_fingerprint("refresh-home"))
+        self.assertEqual(cards[1]["plan"], "Gemini")
+        self.assertEqual(cards[1]["freshness"]["ttl_seconds"], 15)
+        for text in (json.dumps(cards), (self.cache / "gemini-accounts.json").read_text()):
+            for secret in leak.split() + ["refresh-home"]:
+                self.assertNotIn(secret, text)
+
+    def test_terminal_identifies_failed_accounts_and_preserves_literal_titles(self):
+        self.path.write_text(self.work.replace("Work (EU)", "[blue]Work (EU)") + self.home)
+        statuses = fetch_one("gemini", self.provider, None)
+        console = Console(width=150)
+        with console.capture() as output:
+            console.print(render_tables(statuses, show_user=False))
+        self.assertIn("[blue]Work (EU)", output.get())
+
+    def test_adapter_failure_retains_account_identity_and_other_metrics(self):
+        def adapt(item):
+            if item["identity"]["plan"] == "Work (EU)":
+                raise ValueError("invalid window")
+            return _adapt_gemini(item)
+        with mock.patch.object(self.provider, "adapt", side_effect=adapt):
+            failed, healthy = self.cards()
+        self.assertEqual(failed["state"], "net_err")
+        self.assertEqual(failed["workspace_id"], key_fingerprint("refresh-work"))
+        self.assertEqual(failed["plan"], "Work (EU)")
+        self.assertEqual(healthy["state"], "ok")
+
+    def test_client_change_invalidates_cached_errors_and_access_tokens(self):
+        self.path.write_text(self.work)
+        self.assertEqual(self.cards()[0]["state"], "auth_err")
+        self.path.write_text(self.client + self.work)
+        self.assertEqual(self.cards()[0]["state"], "ok")
+        self.post.reset_mock()
+        self.path.write_text(self.client.replace("client-id", "changed") + self.work)
+        self.assertEqual(self.cards()[0]["state"], "ok")
+        self.assertEqual(self.post.call_args_list[0].kwargs["data"]["client_id"], "changed")
+
+    def test_standalone_cli_prints_each_title_and_reports_account_failures(self):
+        with mock.patch("builtins.print") as output:
+            antigravity.print_cli([
+                {"identity": {"plan": "Work (EU)"}, "_error": {"message": "timed out"}},
+                {"identity": {"plan": "Gemini"}, "groups": _parse_usage(SAMPLE_PAYLOAD)},
+            ])
+        text = str(output.call_args_list)
+        self.assertIn("Work (EU)", text)
+        self.assertIn("timed out", text)
+        self.assertIn("Gemini 5h", text)
+
+    def test_unauthorized_access_token_is_retried_once(self):
+        self.path.write_text(self.client + self.work)
+        def unauthorized(url, **kwargs):
+            if url.endswith(":retrieveUserQuotaSummary"):
+                return self.response({}, 401)
+            return self.respond(url, **kwargs)
+        self.post.side_effect = unauthorized
+        card, = self.cards()
+        self.assertEqual(card["state"], "auth_err")
+        self.assertEqual(sum("data" in call.kwargs for call in self.post.call_args_list), 2)
+
+    def test_malformed_payloads_and_transport_errors_fail_per_account(self):
+        def malformed(url, **kwargs):
+            if kwargs.get("data", {}).get("refresh_token") == "refresh-work":
+                raise RuntimeError("refresh-work client-secret")
+            if url.endswith(":retrieveUserQuotaSummary"):
+                return self.response({"groups": [{"buckets": [{"remainingFraction": False}]}]})
+            return self.respond(url, **kwargs)
+        self.post.side_effect = malformed
+        cards = self.cards()
+        self.assertEqual([c["state"] for c in cards], ["net_err", "net_err"])
+        self.assertNotIn("refresh-work", json.dumps(cards))
+        self.assertNotIn("client-secret", json.dumps(cards))
+
+    def test_slow_account_does_not_replace_healthy_card_or_start_late_requests(self):
+        release = threading.Event()
+        def slow(url, **kwargs):
+            if kwargs.get("data", {}).get("refresh_token") == "refresh-work":
+                release.wait(2)
+            return self.respond(url, **kwargs)
+        self.post.side_effect = slow
+        self.cache.mkdir()
+        (self.cache / "gemini-accounts.updating").touch()
+        try:
+            statuses = fetch_all({"gemini": self.provider}, None, timeout=0.5)
+            self.assertEqual([s.state for s in statuses], ["net_err", "ok"])
+            self.assertEqual(statuses[0].workspace_id, key_fingerprint("refresh-work"))
+            self.assertIn("timed out", statuses[0].error)
+            self.assertLessEqual(max(c.kwargs["timeout"] for c in self.post.call_args_list), 0.25)
+        finally:
+            release.set()
+        time.sleep(0.03)
+        self.assertEqual(len(self.post.call_args_list), 4)
+
+    def test_concurrency_is_bounded_across_refreshes(self):
+        self.path.write_text(self.client + ''.join(f'GEMINI_REFRESH_TOKEN_{i}=key{i}\n' for i in range(1, 11)))
+        release = threading.Event()
+        self.post.side_effect = lambda *args, **kwargs: release.wait(2)
+        try:
+            with mock.patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", 0.2):
+                for _ in range(2):
+                    cards = self.cards()
+                    self.assertEqual(len(cards), 10)
+                    self.assertTrue(all("timed out" in card["error"] for card in cards))
+                    os.utime(self.cache / "gemini-accounts.json", (0, 0))
+                self.assertEqual(self.post.call_count, antigravity.MAX_CONCURRENT_ACCOUNT_FETCHES)
+                # A fresh refresh uses new accounts, but the earlier workers
+                # hold the shared slots until their requests end.
+                self.path.write_text(self.client + ''.join(f'GEMINI_REFRESH_TOKEN_{i}=other{i}\n' for i in range(1, 11)))
+                self.assertEqual(len(self.cards()), 10)
+                self.assertEqual(self.post.call_count, antigravity.MAX_CONCURRENT_ACCOUNT_FETCHES)
+        finally:
+            release.set()
 
 
 if __name__ == "__main__":
