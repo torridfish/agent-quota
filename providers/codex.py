@@ -2,11 +2,18 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
+import time
 from collections.abc import Mapping
 
 from curl_cffi import requests
 
+from codex_accounts import (
+    account_ids,
+    account_titles,
+    load_saved_accounts,
+)
 from common import (
     finite_float,
     format_eta,
@@ -44,6 +51,257 @@ CODEX_USAGE_URLS = (
 # endpoint.
 CODEX_BROWSER_USAGE_URLS = tuple(reversed(CODEX_USAGE_URLS))
 CODEX_IMPERSONATIONS = ("chrome124", "edge", "safari")
+
+# ================= Multi-account tokens (codex.conf) =================
+
+# OAuth refresh endpoint and client id, mirrored from the canonical
+# ``@openai/codex`` CLI (codex-rs/login/src/auth/manager.rs).  The endpoint
+# and the client id are overridable with the same env vars the CLI uses, so a
+# staging or proxied deployment needs no code change.
+OAUTH_TOKEN_URL = os.environ.get(
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE", "https://auth.openai.com/oauth/token"
+)
+OAUTH_CLIENT_ID = os.environ.get(
+    "CODEX_APP_SERVER_LOGIN_CLIENT_ID", "app_EMoamEEZ73f0CkXaXp7hrann"
+)
+CHATGPT_HOME_URL = "https://chatgpt.com/"
+# The refresh token is the account's stable identity (see codex_accounts), so
+# the cache is keyed on the saved accounts, not on the browser list.
+ACCOUNTS_CACHE_NAME = "codex:conf"
+ACCOUNTS_CACHE_TTL = 120
+ACCOUNTS_ERROR_TTL = 15
+ACCOUNTS_REQUEST_ATTEMPTS = 3
+
+
+class _TokenRejected(RuntimeError):
+    """The ChatGPT backend refused the access token (HTTP 401)."""
+
+
+class _FatalAccountError(RuntimeError):
+    """Account error that retries cannot fix (rejected or expired tokens)."""
+
+
+def load_codex_accounts(config_path=None):
+    """Saved Codex accounts from codex.conf, in index order.
+
+    Each item is ``{"key", "refresh_token", "account_id", "title", "index"}``
+    where ``key`` is the access token.  Empty when no account is saved: the
+    browser-cookie sign-in is then the only account.
+    """
+    return load_saved_accounts(config_path)
+
+
+def _refresh_access_token(refresh_token: str) -> dict:
+    """Exchange a Codex CLI refresh token for a fresh access token.
+
+    This mirrors the refresh request the Codex CLI itself makes.  The error
+    message never carries a token.
+    """
+    try:
+        resp = requests.post(
+            OAUTH_TOKEN_URL,
+            json={
+                "client_id": OAUTH_CLIENT_ID,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            },
+            impersonate="chrome",
+            timeout=15,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception as e:
+        raise RuntimeError(f"Could not refresh the Codex access token: {e}") from e
+    access = payload.get("access_token") if isinstance(payload, dict) else None
+    if not isinstance(access, str) or not access.strip():
+        raise RuntimeError("The Codex token refresh response has no access token")
+    fresh = {"access_token": access.strip()}
+    rotated = payload.get("refresh_token")
+    if isinstance(rotated, str) and rotated.strip():
+        fresh["refresh_token"] = rotated.strip()
+    return fresh
+
+
+def _account_usage_headers(access_token: str, account_id: str) -> dict[str, str]:
+    headers = {
+        **BASE_HEADERS,
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+    }
+    if account_id:
+        headers["ChatGPT-Account-Id"] = account_id
+    return headers
+
+
+def _get_account_usage(http, headers: dict[str, str]) -> dict:
+    """Fetch usage for one saved account, with the legacy endpoint fallback.
+
+    Unlike the browser flow, a 401 is distinguished from other errors: it
+    means the access token was rejected and a saved refresh token can fix it.
+    """
+    endpoint_errors: list[str] = []
+    for usage_url in CODEX_USAGE_URLS:
+        usage_resp = http.get(usage_url, headers=headers, timeout=10)
+        if usage_resp.status_code == 401:
+            raise _TokenRejected("401 Unauthorized from the Codex usage endpoint")
+        if usage_resp.status_code == 404:
+            endpoint_errors.append(f"{usage_url}: 404")
+            continue
+        usage_resp.raise_for_status()
+        usage_data = usage_resp.json()
+        if not isinstance(usage_data, dict):
+            raise RuntimeError("Codex usage endpoint returned an invalid response")
+        return usage_data
+    raise RuntimeError(
+        "Codex usage endpoint unavailable: " + "; ".join(endpoint_errors)
+    )
+
+
+def _fetch_codex_account_usage_uncached(account: dict) -> dict:
+    """Fetch usage for one saved Codex account (one access token).
+
+    On a 401, a saved refresh token is exchanged once for a fresh access
+    token and the usage request is retried.  A fresh Cloudflare challenge
+    cookie collected by the warm-up request stays in the same session.
+    """
+    access_token = str(account["key"])
+    refresh_token = str(account.get("refresh_token") or "")
+    account_id = str(account.get("account_id") or "")
+    refreshed = False
+    last_error: Exception | None = None
+    for attempt in range(ACCOUNTS_REQUEST_ATTEMPTS):
+        http = requests.Session(impersonate="chrome")
+        try:
+            http.get(CHATGPT_HOME_URL, headers=BASE_HEADERS, timeout=10)
+            return _get_account_usage(
+                http, _account_usage_headers(access_token, account_id)
+            )
+        except _TokenRejected:
+            if refresh_token and not refreshed:
+                fresh = _refresh_access_token(refresh_token)
+                access_token = fresh["access_token"]
+                if "refresh_token" in fresh:
+                    refresh_token = fresh["refresh_token"]
+                refreshed = True
+                continue
+            raise _FatalAccountError(
+                "401 Unauthorized from the Codex usage endpoint: the access "
+                "token was rejected and no working refresh token is saved. "
+                "Sign in again and paste fresh tokens into codex.conf."
+            ) from None
+        except Exception as e:
+            last_error = e
+            if attempt < ACCOUNTS_REQUEST_ATTEMPTS - 1:
+                time.sleep(attempt + 1)
+    raise RuntimeError(f"Request failed: {last_error}")
+
+
+def _failed_account_identity(title: str, workspace_id: str) -> dict:
+    return {
+        "plan": title,
+        "team_name": "",
+        "user_name": "",
+        "account_name": "",
+        "workspace_id": workspace_id,
+        "source": "codex.conf",
+        "account": True,
+    }
+
+
+def _account_identity(usage_data: dict, title: str, workspace_id: str) -> dict:
+    identity = _extract_codex_identity(usage_data, {})
+    # A saved title is the display name; without one the plan from the usage
+    # payload is shown.  workspace_id is the refresh-token fingerprint, so
+    # layout ids, hidden entries and top-bar pins survive a title change, and
+    # account=True marks the card as an account, never a workspace.
+    identity["workspace_id"] = workspace_id
+    identity["source"] = "codex.conf"
+    identity["account"] = True
+    identity.setdefault("plan", "")
+    if title:
+        identity["plan"] = title
+    return identity
+
+
+def _fetch_codex_account_usages_uncached(accounts: list[dict]) -> list[dict]:
+    titles = account_titles(accounts)
+    workspace_ids = account_ids(accounts)
+    usages: list[dict] = []
+    for account, title, workspace_id in zip(accounts, titles, workspace_ids):
+        # A defaulted title ("Codex 2") is only the label of a failed card; a
+        # healthy card without a saved title keeps the plan the usage
+        # payload reports.
+        saved_title = str(account.get("title") or "").strip()
+        try:
+            usage_data = _fetch_codex_account_usage_uncached(account)
+        except Exception as e:
+            # One rejected token must not hide the other accounts.  Keep one
+            # item per account so the cache stays valid and the failed card
+            # can show its own error instead of disappearing.
+            usages.append(
+                {
+                    "identity": _failed_account_identity(title, workspace_id),
+                    "_error": {"message": str(e)},
+                }
+            )
+            continue
+        usage_data["identity"] = _account_identity(usage_data, saved_title, workspace_id)
+        usages.append(usage_data)
+    return usages
+
+
+def _account_cache_matches(data: object, expected: list[tuple[str, str]]) -> bool:
+    """Whether a cached account list still matches the saved accounts.
+
+    The workspace id must always match (it is the card identity); the title
+    only matters when one is saved, because a default title is resolved from
+    the usage payload.  A list written before the account flag existed is
+    stale too.
+    """
+    if not isinstance(data, list) or len(data) != len(expected):
+        return False
+    for item, (title, workspace_id) in zip(data, expected):
+        identity = item.get("identity") if isinstance(item, dict) else None
+        if not isinstance(identity, dict):
+            return False
+        if not identity.get("account"):
+            return False
+        if str(identity.get("workspace_id") or "") != workspace_id:
+            return False
+        if title and identity.get("plan") != title:
+            return False
+    return True
+
+
+def _has_account_error(data: object) -> bool:
+    return isinstance(data, list) and any(
+        isinstance(item, dict) and "_error" in item for item in data
+    )
+
+
+def _account_ttl_for(data: list[dict]) -> int:
+    return ACCOUNTS_ERROR_TTL if _has_account_error(data) else ACCOUNTS_CACHE_TTL
+
+
+def get_codex_account_usages(accounts: list[dict]) -> list[dict]:
+    """Fetch every saved Codex account through its own access token."""
+    expected = [
+        (title, workspace_id)
+        for title, workspace_id in zip(account_titles(accounts), account_ids(accounts))
+    ]
+
+    def fetch() -> list[dict]:
+        return _fetch_codex_account_usages_uncached(accounts)
+
+    data = get_cached_or_fetch(
+        ACCOUNTS_CACHE_NAME, fetch, ttl=ACCOUNTS_CACHE_TTL, ttl_for=_account_ttl_for
+    )
+    if not _account_cache_matches(data, expected):
+        # Accounts, titles or tokens changed since the cache was written.
+        data = get_cached_or_fetch(
+            ACCOUNTS_CACHE_NAME, fetch, ttl=0, ttl_for=_account_ttl_for
+        )
+    return data
 
 # ================= Network Logic =================
 
@@ -350,10 +608,8 @@ def _fetch_codex_usages_uncached(browsers: list[str] | None = None) -> list[dict
     return _fetch_codex_usages_from_browser(browsers)
 
 
-def get_codex_usages(browsers: list[str] | None = None) -> list[dict]:
-    """Fetch all distinct Codex accounts, using a shared short-lived cache."""
-    # Scope the cache by browser preference: different browsers can hold
-    # different accounts/workspaces, so switching --browser must not reuse them.
+def _get_codex_browser_usages(browsers: list[str] | None = None) -> list[dict]:
+    """Browser-cookie mode: fetch each distinct Codex workspace."""
     cache_name = "codex:" + ",".join(browsers) if browsers else "codex"
     data = get_cached_or_fetch(
         cache_name, lambda: _fetch_codex_usages_uncached(browsers)
@@ -371,6 +627,20 @@ def get_codex_usages(browsers: list[str] | None = None) -> list[dict]:
             cache_name, lambda: _fetch_codex_usages_uncached(browsers), ttl=0
         )
     return data
+
+
+def get_codex_usages(browsers: list[str] | None = None) -> list[dict]:
+    """Fetch all configured Codex accounts.
+
+    With accounts saved in codex.conf, each one is fetched through its own
+    access token (see codex_accounts); the browser-cookie sign-in is then not
+    used, exactly as a saved go.conf list replaces opencode's auth.json key.
+    With no saved account the browser sign-in stays the single account.
+    """
+    accounts = load_codex_accounts()
+    if accounts:
+        return get_codex_account_usages(accounts)
+    return _get_codex_browser_usages(browsers)
 
 
 def get_codex_usage(browsers: list[str] | None = None) -> dict:
@@ -491,6 +761,11 @@ def adapt_codex(raw: dict) -> list[Metric]:
 def plan_codex(raw: dict) -> str:
     identity = raw.get("identity") or {}
     value = identity.get("plan")
+    # A saved account title is shown verbatim (the same rule as the OpenCode
+    # Go plan label); the account flag marks it, because a browser workspace
+    # card carries a real plan that still goes through the formatting.
+    if identity.get("account") and value not in (None, ""):
+        return str(value)
     if value in (None, ""):
         session = raw.get("_session") or {}
         account = session.get("account") or {}
