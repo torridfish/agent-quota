@@ -676,6 +676,18 @@ class ClaudeConcurrencyTests(unittest.TestCase):
             # Never longer than the fixed default.
             self.assertEqual(claude._account_deadline(), claude.ACCOUNT_FETCH_DEADLINE)
 
+    def test_a_positive_sub_millisecond_budget_never_starts_a_request(self) -> None:
+        # curl_cffi sends int(timeout * 1000) to libcurl, so 0.5 ms becomes
+        # TIMEOUT_MS=0, and libcurl treats zero as no timeout at all.
+        now = 1000.0
+        with mock.patch.object(claude.time, "monotonic", return_value=now):
+            for remaining in (0.0001, 0.0005, 0.000999):
+                with self.assertRaises(claude._AccountTimeout, msg=str(remaining)):
+                    claude._budget_timeout(now + remaining)
+            # Above the truncation boundary is still a usable bounded timeout.
+            self.assertAlmostEqual(claude._budget_timeout(now + 0.0015), 0.0015)
+            self.assertEqual(claude._budget_timeout(now + 5.0), 5.0)
+
     def test_a_short_outer_deadline_keeps_both_fingerprint_cards(self) -> None:
         import agent_quota
 

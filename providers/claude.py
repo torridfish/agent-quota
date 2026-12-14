@@ -113,11 +113,16 @@ def _budget_timeout(deadline_at: float | None, default: float = 10.0) -> float:
 
     Raises ``_AccountTimeout`` once the budget is spent, so no request starts
     after the deadline.  A live request is bounded by what is left of it.
+
+    A remaining budget below one millisecond counts as spent: curl_cffi sends
+    the timeout to libcurl as integer milliseconds, so 0.5 ms becomes 0, and
+    libcurl treats zero as "no total transfer timeout".  Such a request would
+    run unbounded and keep its concurrency slot.
     """
     if deadline_at is None:
         return default
     remaining = deadline_at - time.monotonic()
-    if remaining <= 0:
+    if remaining < 0.001:
         raise _AccountTimeout("timed out")
     return min(default, remaining)
 
