@@ -28,6 +28,12 @@ from providers.antigravity import (
     gemini_usage_windows,
     get_gemini_usage,
 )
+from tests.isolated_home import IsolatedHome
+
+
+_HOME = IsolatedHome()
+setUpModule = _HOME.start
+tearDownModule = _HOME.stop
 
 
 SAMPLE_PAYLOAD = {
