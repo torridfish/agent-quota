@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -224,6 +225,231 @@ class CredentialRedactionTests(unittest.TestCase):
         )
         payload = agent_quota._status_json([status])
         self.assert_no_secrets(json.dumps(payload))
+
+
+class RedactionMatrixTests(unittest.TestCase):
+    """Round 2, finding 1: every representation of a labelled credential.
+
+    The round-1 pattern missed a standalone `key`, quoted JSON values, the
+    second assignment in a Cookie header, and a trailing value after an
+    already-redacted one. These are the reviewer's reproductions.
+    """
+
+    SECRET = "synthetic-key"
+
+    def redacted(self, body: str, *extra: str) -> str:
+        redacted = agent_quota.redact_secrets(body)
+        self.assertNotIn(self.SECRET, redacted, f"leaked from {body!r}")
+        for secret in extra:
+            self.assertNotIn(secret, redacted, f"leaked {secret} from {body!r}")
+        return redacted
+
+    def test_standalone_key_query_parameter(self) -> None:
+        self.redacted("https://example.test/?key=synthetic-key")
+
+    def test_quoted_json_credential_value(self) -> None:
+        self.redacted('{"api_key":"synthetic-key"}')
+        self.redacted('{"key": "synthetic-key"}')
+
+    def test_multiple_cookie_assignments(self) -> None:
+        self.redacted("Cookie: lang=en; sid=synthetic-key")
+        self.redacted("Set-Cookie: a=1; b=synthetic-key; c=3")
+
+    def test_mixed_credential_representations(self) -> None:
+        body = (
+            '{"api_key":"synthetic-key"} '
+            "https://example.test/?key=synthetic-key "
+            "Cookie: a=x; b=synthetic-key "
+            "invalid token sk-abcdefgh synthetic-key"
+        )
+        self.redacted(body, "sk-abcdefgh")
+
+    def test_redaction_does_not_swallow_a_following_safe_field(self) -> None:
+        # A redacted value must not consume a later, unrelated assignment: an
+        # early version dropped everything after the first credential clause.
+        redacted = self.redacted("invalid token sk-abc, other=1")
+        self.assertIn("other=1", redacted)
+
+    def test_short_labelled_secret_is_not_left_to_length(self) -> None:
+        self.redacted("key=abc123", "abc123")
+        self.redacted("token=xy", "xy")
+
+    def test_payload_and_state_file_redact_a_composite_body(self) -> None:
+        # Defense in depth: even if a provider (or a future one) exports an
+        # arbitrary body, neither surface may contain the secret.
+        body = (
+            '{"api_key":"synthetic-key"} '
+            "?key=synthetic-key Cookie: a=x; b=synthetic-key"
+        )
+        status = ProviderStatus(
+            key="openrouter", name="OpenRouter", mode="payg",
+            state="auth_err", error=f"HTTP 401: {body}",
+        )
+        payload = agent_quota._status_json([status])
+        self.assertNotIn(self.SECRET, json.dumps(payload))
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            agent_quota.write_state_file(target, payload)
+            self.assertNotIn(self.SECRET, target.read_text(encoding="utf-8"))
+
+
+class ProviderErrorBoundaryTests(unittest.TestCase):
+    """Round 2, finding 1: providers stop exporting response bodies."""
+
+    BODY = '{"api_key":"synthetic-key", "message":"invalid token synthetic-key"}'
+
+    def http_error(self, code: int = 401) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(
+            "https://example.test/", code, "Unauthorized", {},
+            io.BytesIO(self.BODY.encode()),
+        )
+
+    def assert_controlled(self, call) -> None:
+        with self.assertRaises(Exception) as ctx:
+            call()
+        message = str(ctx.exception)
+        self.assertNotIn("synthetic-key", message)
+        # A controlled description keeps the status and a safe reason.
+        self.assertIn("HTTP 401", message)
+        self.assertIn("Unauthorized", message)
+
+    def test_openrouter(self) -> None:
+        from providers import openrouter
+
+        with mock.patch("urllib.request.urlopen", side_effect=self.http_error()):
+            self.assert_controlled(
+                lambda: openrouter._api_get(openrouter.CREDITS_URL, "token")
+            )
+
+    def test_deepseek(self) -> None:
+        from providers import deepseek
+
+        with mock.patch("urllib.request.urlopen", side_effect=self.http_error()):
+            self.assert_controlled(
+                lambda: deepseek._api_get(deepseek.BALANCE_URL, "token")
+            )
+
+    def test_moonshot(self) -> None:
+        from providers import moonshot
+
+        with mock.patch("urllib.request.urlopen", side_effect=self.http_error()):
+            self.assert_controlled(
+                lambda: moonshot._api_get(moonshot._balance_url(None), "token")
+            )
+
+    def test_zai(self) -> None:
+        from providers import zai
+
+        with mock.patch("urllib.request.urlopen", side_effect=self.http_error()):
+            self.assert_controlled(lambda: zai._api_get(zai.QUOTA_URL, "token"))
+
+    def test_copilot(self) -> None:
+        from providers import copilot
+
+        with mock.patch("urllib.request.urlopen", side_effect=self.http_error()):
+            self.assert_controlled(
+                lambda: copilot._github_get(
+                    f"{copilot.GITHUB_API_BASE}/user", "token"
+                )
+            )
+
+    def test_known_token_is_removed_from_server_message(self) -> None:
+        from providers import zai
+
+        token = "short-lived-token"
+        response = {"success": False, "msg": f"invalid token {token} for org"}
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps(response).encode()
+
+        with mock.patch("urllib.request.urlopen", return_value=Response()):
+            with self.assertRaises(RuntimeError) as ctx:
+                zai._fetch_zai_quota_uncached(token)
+        self.assertNotIn(token, str(ctx.exception))
+        self.assertIn("[redacted]", str(ctx.exception))
+
+
+class MetricRedactionTests(unittest.TestCase):
+    """Round 2, finding 2: metric strings are externally supplied text too."""
+
+    def test_deepseek_adapter_rejects_a_credential_in_a_balance(self) -> None:
+        # The real adapter path the reviewer used: a numeric field carrying a
+        # synthetic sk- credential.
+        raw = {
+            "balances": [
+                {
+                    "currency": "USD",
+                    "total_balance": "sk-abcdefgh12345678",
+                    "granted_balance": "1.0",
+                    "topped_up_balance": "2.0",
+                }
+            ]
+        }
+        metrics = agent_quota._adapt_deepseek(raw)
+        status = ProviderStatus(
+            key="deepseek", name="DeepSeek", mode="payg", metrics=metrics
+        )
+        payload = agent_quota._status_json([status])
+        self.assertNotIn("sk-abcdefgh12345678", json.dumps(payload))
+        self.assertIn("0 total", payload["statuses"][0]["metrics"][0]["value"])
+
+    def test_label_value_and_reset_are_redacted(self) -> None:
+        secret = "sk-abcdefgh12345678"
+        status = ProviderStatus(
+            key="deepseek", name="DeepSeek", mode="payg",
+            metrics=[
+                Metric(
+                    label=f"sk-{secret}",
+                    value=f"total sk-{secret}",
+                    pct=50.0,
+                    reset=f"reset sk-{secret}",
+                    is_remaining=True,
+                )
+            ],
+        )
+        payload = agent_quota._status_json([status])
+        self.assertNotIn(secret, json.dumps(payload))
+
+    def test_written_state_file_redacts_metric_text(self) -> None:
+        secret = "sk-abcdefgh12345678"
+        status = ProviderStatus(
+            key="deepseek", name="DeepSeek", mode="payg",
+            metrics=[Metric("USD", f"total sk-{secret}", None, "—")],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            agent_quota.write_state_file(target, agent_quota._status_json([status]))
+            raw = target.read_text(encoding="utf-8")
+        self.assertNotIn(secret, raw)
+
+    def test_malformed_metric_percentage_does_not_escape(self) -> None:
+        # Metric.__post_init__ rejects a non-numeric pct, but a future adapter
+        # object (or a shim) must not make the serializer raise either.
+        class BadMetric:
+            label = "USD"
+            value = "1.0"
+            pct = f"token {SECRET_RAW_TOKEN}"
+            reset = "—"
+            is_remaining = True
+            muted = False
+            insufficient = False
+
+        status = ProviderStatus(
+            key="deepseek", name="DeepSeek", mode="payg", metrics=[BadMetric()]
+        )
+        payload = agent_quota._status_json([status])
+        metric = payload["statuses"][0]["metrics"][0]
+        self.assertIsNone(metric["pct"])
+        self.assertIsNone(metric["remaining"])
+        self.assertEqual(metric["state"], "ok")
+        self.assertNotIn(SECRET_RAW_TOKEN, json.dumps(payload))
 
 
 class FreshnessTests(unittest.TestCase):

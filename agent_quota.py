@@ -6,7 +6,6 @@ import argparse
 import fcntl
 import json
 import os
-import re
 import signal
 import sys
 import tempfile
@@ -29,7 +28,7 @@ from rich.text import Text
 
 import common
 import toml_edit
-from common import format_eta, parse_window_direct, parse_window_percent
+from common import format_eta, parse_window_direct, parse_window_percent, redact_secrets
 from providers.metrics import (
     TOKEN_LIMIT_TYPES,
     Metric,
@@ -650,9 +649,12 @@ def _adapt_deepseek(raw: dict) -> list[Metric]:
     metrics: list[Metric] = []
     for item in balances:
         currency = str(item.get("currency") or "?")
-        total = str(item.get("total_balance") or "0")
-        granted = str(item.get("granted_balance") or "0")
-        topped_up = str(item.get("topped_up_balance") or "0")
+        # Balances are numbers. Anything else (a malformed response, or a
+        # credential echoed into the field) renders as 0, so it never reaches
+        # the table or the state file.
+        total = _balance_text(item.get("total_balance"))
+        granted = _balance_text(item.get("granted_balance"))
+        topped_up = _balance_text(item.get("topped_up_balance"))
         metrics.append(
             Metric(
                 currency,
@@ -662,6 +664,14 @@ def _adapt_deepseek(raw: dict) -> list[Metric]:
             )
         )
     return metrics
+
+
+def _balance_text(value: object) -> str:
+    """A balance field as a plain number, or "0" when it is not numeric."""
+    try:
+        return f"{float(value):g}"  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "0"
 
 
 # ===== Fetchers (lazy import so a missing optional dep doesn't kill the whole tool) =====
@@ -1509,46 +1519,6 @@ def _classify(exc: Exception) -> str:
     return "auth_err" if any(h in msg for h in _AUTH_HINTS) else "net_err"
 
 
-# ===== Credential redaction =====
-
-# Errors can quote an HTTP response body, and some providers echo the rejected
-# credential (OpenRouter does). Error text reaches both terminal output and the
-# state file, so credentials are removed before the message is stored.
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # Authorization headers and bare bearer tokens.
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+"), "Bearer [redacted]"),
-    # key=value, key: value, and "key value" forms. The value needs at least
-    # eight characters so ordinary prose ("cookie file not found") survives.
-    (
-        re.compile(
-            r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|"
-            r"auth(?:orization)?(?:[_-]?(?:token|key))?|token|secret|password|"
-            r"passwd|cookie|session(?:[_-]?id)?)\b(\s*[=:]\s*|\s+)([^\s,;\"']{8,})"
-        ),
-        r"\1\2[redacted]",
-    ),
-    # Well-known credential shapes, labelled or not.
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "[redacted]"),
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"), "[redacted]"),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "[redacted]"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"), "[redacted]"),
-    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), "[redacted]"),
-    (
-        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
-        "[redacted]",
-    ),
-)
-
-
-def redact_secrets(text: str) -> str:
-    """Remove credentials from provider text before storing or exporting it."""
-    if not text:
-        return ""
-    for pattern, replacement in _SECRET_PATTERNS:
-        text = pattern.sub(replacement, text)
-    return text
-
-
 # ===== Fetch orchestration =====
 
 
@@ -2212,7 +2182,7 @@ def _status_json(statuses: list[ProviderStatus]) -> dict:
     warning, critical = display_thresholds()
     thresholds = (warning, critical)
     generated_at = datetime.now(timezone.utc).isoformat()
-    return {
+    payload = {
         "schema_version": STATE_SCHEMA_VERSION,
         "generated_at": generated_at,
         "updated_at": generated_at,  # historical alias for generated_at
@@ -2224,39 +2194,74 @@ def _status_json(statuses: list[ProviderStatus]) -> dict:
             _status_card(status, thresholds) for status in statuses
         ],
     }
+    # Final pass over every string in the payload, including metric text a
+    # provider formatted from response data. Card fields are redacted above as
+    # well; this makes the guarantee independent of future field additions.
+    return _redact_json(payload)  # type: ignore[return-value]
+
+
+def _text(value: object) -> str:
+    """A provider-supplied text field coerced to str, then redacted."""
+    return redact_secrets(value if isinstance(value, str) else str(value))
+
+
+def _metric_pct(value: object) -> float | None:
+    """A provider-supplied percentage as float, or None when not numeric."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _redact_json(value: object) -> object:
+    """Redact every string in a JSON-shaped value, recursively."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, list):
+        return [_redact_json(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_json(item) for key, item in value.items()}
+    return value
 
 
 def _status_card(status: ProviderStatus, thresholds: tuple[int, int]) -> dict:
-    """One provider card. All free-text fields pass through redact_secrets."""
+    """One provider card. Every text field passes through redact_secrets."""
     identity = _exported_identity(status.identity)
-    return {
-        "key": status.key,
-        "name": status.name,
-        "mode": status.mode,
-        "plan": redact_secrets(status.plan),
-        "user": redact_secrets(status.user),
-        "source": redact_secrets(status.source),
-        "workspace_id": redact_secrets(status.workspace_id),
-        "identity": identity,
-        "account_id": identity.get("account_id", ""),
-        "key_fingerprint": identity.get("key_fingerprint", ""),
-        "state": status.state,
-        "error": redact_secrets(status.error),
-        "freshness": _freshness_json(status.cache),
-        "metrics": [
+    metrics = []
+    for metric in status.metrics:
+        # A malformed (or hostile) percentage is treated as "no percentage"
+        # instead of letting float() raise or escape into the payload.
+        pct = _metric_pct(metric.pct)
+        metrics.append(
             {
-                "label": metric.label,
-                "value": metric.value,
-                "pct": metric.pct,
-                "state": metric_state(metric.pct, metric.is_remaining, thresholds),
-                "remaining": remaining_percent(metric.pct, metric.is_remaining),
-                "reset": metric.reset,
+                "label": _text(metric.label),
+                "value": _text(metric.value),
+                "pct": pct,
+                "state": metric_state(pct, metric.is_remaining, thresholds),
+                "remaining": remaining_percent(pct, metric.is_remaining),
+                "reset": _text(metric.reset),
                 "is_remaining": metric.is_remaining,
                 "muted": metric.muted,
                 "insufficient": metric.insufficient,
             }
-            for metric in status.metrics
-        ],
+        )
+    return {
+        "key": _text(status.key),
+        "name": _text(status.name),
+        "mode": _text(status.mode),
+        "plan": _text(status.plan),
+        "user": _text(status.user),
+        "source": _text(status.source),
+        "workspace_id": _text(status.workspace_id),
+        "identity": identity,
+        "account_id": identity.get("account_id", ""),
+        "key_fingerprint": identity.get("key_fingerprint", ""),
+        "state": _text(status.state),
+        "error": _text(status.error),
+        "freshness": _freshness_json(status.cache),
+        "metrics": metrics,
     }
 
 
