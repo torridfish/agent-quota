@@ -68,7 +68,10 @@ PROVIDER_META: dict[str, ProviderMeta] = {
         "Claude", "Claude.ai 5h / 7d subscription windows (browser cookies)", "usage"
     ),
     "codex": ProviderMeta(
-        "Codex", "ChatGPT Codex included usage limits (browser cookies)", "usage"
+        "Codex",
+        "ChatGPT Codex included usage limits (browser cookies, or multiple "
+        "accounts in codex.conf)",
+        "usage",
     ),
     "copilot": ProviderMeta(
         "Copilot",
@@ -248,6 +251,10 @@ class ProviderStatus:
     metrics: list[Metric] = field(default_factory=list)
     error: str = ""
     workspace_id: str = ""
+    # True for one card of a saved multi-account provider (Codex accounts in
+    # codex.conf, OpenCode Go keys in go.conf); a workspace card of the
+    # browser sign-in has workspace_id set but account False.
+    account: bool = False
 
 
 # ===== Adapters: provider raw dict -> Metric list =====
@@ -1287,6 +1294,114 @@ def _maybe_prompt_for_go_accounts(console: Console) -> None:
     console.print(f"  [green]✓ saved[/] [dim]{GO_CONFIG_PATH}[/]")
 
 
+def _maybe_prompt_for_codex_accounts(console: Console) -> None:
+    """Prompt for one or more Codex access tokens, each with a card title."""
+    from codex_accounts import (
+        CODEX_CONFIG_PATH,
+        MAX_ACCOUNTS,
+        account_titles,
+        check_title,
+        load_saved_accounts,
+        save_codex_accounts,
+    )
+
+    try:
+        saved = load_saved_accounts()
+    except (OSError, UnicodeDecodeError) as exc:
+        console.print(f"  [red]✗[/] could not read codex.conf: {exc}")
+        return
+    if saved:
+        console.print(
+            f"  [dim]Saved Codex accounts: {', '.join(account_titles(saved))}[/]"
+        )
+
+    if not Confirm.ask(
+        "  Replace all saved Codex access tokens? "
+        "(the browser sign-in is used when none are saved)",
+        default=False,
+    ):
+        return
+
+    accounts: list[dict] = []
+    console.print(
+        "  [dim]Enter each access token and a title. Leave the access token "
+        "blank to finish.[/]"
+    )
+    console.print(
+        "  [dim]The access token is tokens.access_token from ~/.codex/auth.json "
+        "or a ChatGPT session; the refresh token is optional but renews the "
+        "access token when it expires.[/]"
+    )
+    while len(accounts) < MAX_ACCOUNTS:
+        number = len(accounts) + 1
+        used_tokens = {account["key"] for account in accounts}
+        while True:
+            token = Prompt.ask(
+                f"  Access token {number}", password=True, default="", show_default=False
+            ).strip()
+            if not token:
+                break
+            if token in used_tokens:
+                console.print("  [red]✗[/] this access token is already entered")
+                continue
+            try:
+                toml_edit.check_secret_value(token)
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+                continue
+            break
+        if not token:
+            break
+        while True:
+            refresh = Prompt.ask(
+                f"  Refresh token {number} (optional)",
+                password=True,
+                default="",
+                show_default=False,
+            ).strip()
+            if not refresh:
+                break
+            try:
+                toml_edit.check_secret_value(refresh)
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+                continue
+            break
+        # Same first-free default as the display layer, so leaving it blank
+        # never creates a duplicate title.
+        default_title = account_titles([
+            *accounts, {"title": "", "index": number}
+        ])[-1]
+        used = {account["title"] for account in accounts}
+        while True:
+            try:
+                title = check_title(
+                    Prompt.ask(f"  Title {number}", default=default_title)
+                ) or default_title
+                if title in used:
+                    raise ValueError(f"title already used: {title}")
+                break
+            except ValueError as exc:
+                console.print(f"  [red]✗[/] {exc}")
+        accounts.append({"key": token, "refresh_token": refresh, "title": title})
+
+    if not accounts and not saved:
+        console.print("  [yellow]No change.[/]")
+        return
+    if not accounts and not Confirm.ask(
+        "  Remove all saved Codex accounts?", default=False
+    ):
+        console.print("  [yellow]No change.[/]")
+        return
+
+    try:
+        save_codex_accounts(accounts)
+    except (ConfigError, OSError, ValueError) as exc:
+        console.print(f"  [red]✗[/] {exc}")
+        return
+    console.print(f"  [green]✓ saved[/] [dim]{CODEX_CONFIG_PATH}[/]")
+
+
 def _maybe_prompt_for_gemini_labels(console: Console) -> None:
     """Prompt for the optional Gemini plan and user labels in gemini.conf."""
     from rich.markup import escape
@@ -1380,6 +1495,8 @@ def run_setup() -> int:
             enabled.append(key)
             if key == "go":
                 _maybe_prompt_for_go_accounts(console)
+            elif key == "codex":
+                _maybe_prompt_for_codex_accounts(console)
             elif key == "gemini":
                 _maybe_prompt_for_gemini_labels(console)
             else:
@@ -1521,6 +1638,7 @@ def fetch_one(
             item_status.error = message.splitlines()[0][:120]
             identity = raw_item.get("identity") or {}
             item_status.workspace_id = str(identity.get("workspace_id") or "")
+            item_status.account = bool(identity.get("account"))
             item_status.source = str(
                 raw_item.get("source") or identity.get("source") or ""
             )
@@ -1535,6 +1653,7 @@ def fetch_one(
             if isinstance(raw_item, dict):
                 identity = raw_item.get("identity") or {}
                 item_status.workspace_id = str(identity.get("workspace_id") or "")
+                item_status.account = bool(identity.get("account"))
                 item_status.source = str(
                     raw_item.get("source")
                     or identity.get("source")
@@ -2076,6 +2195,7 @@ def _status_json(statuses: list[ProviderStatus]) -> dict:
                 "user": status.user,
                 "source": status.source,
                 "workspace_id": status.workspace_id,
+                "account": status.account,
                 "state": status.state,
                 "error": status.error,
                 "metrics": [
