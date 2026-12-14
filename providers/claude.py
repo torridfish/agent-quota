@@ -445,13 +445,11 @@ def _fetch_session_account_usage(
                     fatal_unauthorized=True,
                     deadline_at=deadline_at,
                 )
-                # HTTP 200 with a null or empty JSON body is not usable usage:
-                # treating it as success would print a plan with no windows
-                # and exit 0.  The browser path keeps its historical leniency.
-                if not isinstance(usage_data, dict) or not usage_data:
-                    raise RuntimeError("Claude usage returned an invalid response")
-                if not isinstance(account_data, dict) or not account_data:
-                    raise RuntimeError("Claude account returned an invalid response")
+                # HTTP 200 does not make the body usable.  Reject null, empty,
+                # explicit-error and structurally invalid payloads; the browser
+                # path keeps its historical leniency.
+                usage_data = _check_usage_payload(usage_data)
+                account_data = _check_account_payload(account_data)
                 return {
                     "organizations": organizations_data
                     if isinstance(organizations_data, list)
@@ -465,6 +463,44 @@ def _fetch_session_account_usage(
             except Exception as exc:
                 last_error = exc
     raise RuntimeError(f"session key: {redact_secret(last_error, session_key)}")
+
+
+# Account fields the API uses for the card header and account name.  A body
+# with none of them is not a real account response.
+_ACCOUNT_IDENTITY_FIELDS = (
+    "full_name",
+    "display_name",
+    "email_address",
+    "uuid",
+    "tagged_id",
+)
+
+
+def _check_usage_payload(usage_data: object) -> dict:
+    """A structurally usable usage body, or a controlled error.
+
+    Non-empty is not enough: an explicit error object or a body with no limit
+    window would otherwise look like success, print a plan with no windows and
+    exit 0.  The raw payload is never echoed into the error text.
+    """
+    if not isinstance(usage_data, dict) or not usage_data:
+        raise RuntimeError("Claude usage returned an invalid response")
+    if usage_data.get("error"):
+        raise RuntimeError("Claude usage returned an error response")
+    if not claude_limit_windows(usage_data):
+        raise RuntimeError("Claude usage returned an invalid response")
+    return usage_data
+
+
+def _check_account_payload(account_data: object) -> dict:
+    """A structurally usable account body, or a controlled error."""
+    if not isinstance(account_data, dict) or not account_data:
+        raise RuntimeError("Claude account returned an invalid response")
+    if account_data.get("error"):
+        raise RuntimeError("Claude account returned an error response")
+    if not any(account_data.get(field) for field in _ACCOUNT_IDENTITY_FIELDS):
+        raise RuntimeError("Claude account returned an invalid response")
+    return account_data
 
 
 def _session_identity(

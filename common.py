@@ -41,15 +41,26 @@ def _effective_ttl(ttl: int, ttl_for: Callable[[object], int] | None, data: obje
         return ttl
 
 
-def _tighten_cache_mode(path: Path) -> None:
-    """Best-effort 0600 on an existing cache file.
+def _tighten_cache_mode(path: Path) -> bool:
+    """Make an existing cache file 0600; False when that is not possible.
 
     Older releases created cache files with the process umask, so a hit on an
-    upgraded machine should tighten the file it already trusts.
+    upgraded machine should tighten the file it already trusts.  A caller must
+    not reuse the file when this returns False: it is still readable by other
+    users.
     """
     try:
         if path.stat().st_mode & 0o077:
             os.chmod(path, 0o600)
+        return True
+    except OSError:
+        return False
+
+
+def _discard_loose_cache(path: Path) -> None:
+    """Drop a cache file that could not be made private, when possible."""
+    try:
+        path.unlink()
     except OSError:
         pass
 
@@ -89,8 +100,14 @@ def get_cached_or_fetch(
     updating_file = CACHE_DIR / f"{cache_name}.updating"
 
     # Check if cache is fresh
+    trusted = True
     if cache_file.exists():
-        _tighten_cache_mode(cache_file)
+        trusted = _tighten_cache_mode(cache_file)
+        if not trusted:
+            # A cache that cannot be made private is never reused: drop it
+            # (when possible) and refetch into a private file.
+            _discard_loose_cache(cache_file)
+    if trusted and cache_file.exists():
         cache_age = time.time() - cache_file.stat().st_mtime
         cached: T | None = None
         loaded = False
@@ -133,7 +150,9 @@ def get_cached_or_fetch(
                             waiting_data = json.load(f)
                     except Exception:
                         continue
-                    _tighten_cache_mode(cache_file)
+                    if not _tighten_cache_mode(cache_file):
+                        _discard_loose_cache(cache_file)
+                        break
                     effective_ttl = _effective_ttl(ttl, ttl_for, waiting_data)
                     # A forced refresh (ttl=0) never accepts the other
                     # process's cache; it waits, then fetches itself.

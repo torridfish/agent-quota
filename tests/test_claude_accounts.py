@@ -1002,6 +1002,44 @@ class ClaudeMalformedResponseTests(unittest.TestCase):
 
         return SimpleNamespace(Session=Session)
 
+    def test_an_error_payload_is_a_controlled_error(self) -> None:
+        with mock.patch.object(
+            claude, "requests", self._session({"error": "unavailable"})
+        ):
+            with self.assertRaisesRegex(RuntimeError, "error response") as raised:
+                claude._fetch_session_account_usage("k1")
+        # The raw payload must not be echoed into the cached error text.
+        self.assertNotIn("unavailable", str(raised.exception))
+
+    def test_an_empty_limits_list_is_an_error(self) -> None:
+        with mock.patch.object(
+            claude, "requests", self._session({"limits": []})
+        ):
+            with self.assertRaisesRegex(RuntimeError, "invalid response"):
+                claude._fetch_session_account_usage("k1")
+
+    def test_an_account_without_identity_fields_is_an_error(self) -> None:
+        usage = {"limits": [{"kind": "session", "percent": 1}]}
+        with mock.patch.object(
+            claude, "requests", self._session(usage, account_body={"foo": "bar"})
+        ):
+            with self.assertRaisesRegex(RuntimeError, "invalid response"):
+                claude._fetch_session_account_usage("k1")
+
+    def test_an_error_payload_exits_non_zero(self) -> None:
+        accounts = [{"key": "error-payload", "title": "Bad", "index": 1}]
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(
+                    claude, "requests", self._session({"error": "unavailable"})
+                ), mock.patch.object(
+                    claude, "load_claude_accounts", return_value=accounts
+                ), mock.patch.object(common, "CACHE_DIR", Path(tmp)), \
+                mock.patch.object(sys, "argv", ["claude"]), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                claude.main()
+        self.assertNotEqual(raised.exception.code, 0)
+
     def test_a_null_usage_body_is_an_error(self) -> None:
         with mock.patch.object(claude, "requests", self._session(None)):
             with self.assertRaisesRegex(RuntimeError, "invalid response"):
@@ -1138,6 +1176,25 @@ class ClaudeCacheUpgradeTests(unittest.TestCase):
                 )
             mode = cache.stat().st_mode
         self.assertEqual(mode & 0o777, 0o600)
+
+    def test_an_untightenable_loose_cache_is_not_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache = cache_dir / "claude-accounts.json"
+            cache.write_text(json.dumps(["old"]), encoding="utf-8")
+            os.chmod(cache, 0o664)
+            with mock.patch.object(common, "CACHE_DIR", cache_dir), \
+                    mock.patch.object(
+                        common.os, "chmod", side_effect=PermissionError("denied")
+                    ):
+                data = common.get_cached_or_fetch(
+                    "claude-accounts", lambda: ["new"], ttl=60
+                )
+            mode = cache.stat().st_mode
+            text = cache.read_text(encoding="utf-8")
+        self.assertEqual(data, ["new"])
+        self.assertEqual(mode & 0o777, 0o600)
+        self.assertEqual(json.loads(text), ["new"])
 
     def test_a_failed_fchmod_does_not_write_sensitive_data(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
