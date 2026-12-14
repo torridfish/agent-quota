@@ -115,6 +115,16 @@ test('provider plan replaces the provider name and can hide org names', () => {
         providerPlan({key: 'codex', plan: 'Business (Studio)'}, false),
         'Business',
     );
+    // A saved Codex account title is user text: hiding organization names
+    // must not strip a parenthesized part of it.
+    assert.equal(
+        providerPlan({key: 'codex', account: true, plan: 'Work (EU)'}, false),
+        'Work (EU)',
+    );
+    assert.equal(
+        providerPlan({key: 'codex', account: true, plan: 'Business (Studio)'}, true),
+        'Business (Studio)',
+    );
     // Only Claude and Codex strip workspace suffixes.
     assert.equal(providerPlan({key: 'go', plan: 'Team (Studio)'}, false), 'Team (Studio)');
     assert.equal(providerPlan({key: 'gemini', plan: '', name: 'Gemini'}), 'Gemini');
