@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -248,6 +251,11 @@ class ProviderStatus:
     metrics: list[Metric] = field(default_factory=list)
     error: str = ""
     workspace_id: str = ""
+    # The provider's normalized identity block (plan, user, workspace_id,
+    # key_fingerprint, ...), kept verbatim so external panels can match cards
+    # by the same ids the GNOME popup uses. Empty when the provider reports
+    # no identity, including a fetch that failed outright.
+    identity: dict = field(default_factory=dict)
 
 
 # ===== Adapters: provider raw dict -> Metric list =====
@@ -1521,6 +1529,8 @@ def fetch_one(
             item_status.error = message.splitlines()[0][:120]
             identity = raw_item.get("identity") or {}
             item_status.workspace_id = str(identity.get("workspace_id") or "")
+            if isinstance(identity, dict):
+                item_status.identity = dict(identity)
             item_status.source = str(
                 raw_item.get("source") or identity.get("source") or ""
             )
@@ -1535,6 +1545,8 @@ def fetch_one(
             if isinstance(raw_item, dict):
                 identity = raw_item.get("identity") or {}
                 item_status.workspace_id = str(identity.get("workspace_id") or "")
+                if isinstance(identity, dict):
+                    item_status.identity = dict(identity)
                 item_status.source = str(
                     raw_item.get("source")
                     or identity.get("source")
@@ -2052,17 +2064,65 @@ def render_tables(statuses: list[ProviderStatus], *, show_user: bool = True):
     return Group(*tables)
 
 
+# Version of the machine-readable payload contract (see docs/state-file.md).
+# Bump when a field changes meaning so external panels can detect the break.
+STATE_SCHEMA_VERSION = 1
+
+
+def _cache_freshness(key: str, now: float | None = None) -> dict | None:
+    """Freshness of a provider's newest cache file, as a JSON-safe record.
+
+    A panel cannot know how old a card's data is from the payload alone, so the
+    state reports the newest `~/.cache/agent-quota/<key>*.json` mtime: when it
+    was written, how far behind now it sits, the shared cache TTL, and whether
+    it already passed that TTL. `None` means the provider wrote no cache file
+    (its fetch failed before caching, or it never ran).
+    """
+    current = time.time() if now is None else now
+    newest: tuple[float, str] | None = None
+    try:
+        for path in common.CACHE_DIR.glob(f"{key}*.json"):
+            try:
+                if not path.is_file():
+                    continue
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if newest is None or mtime > newest[0]:
+                newest = (mtime, path.name)
+    except OSError:
+        return None
+    if newest is None:
+        return None
+    mtime, name = newest
+    age = max(0.0, current - mtime)
+    return {
+        "file": name,
+        "updated_at": datetime.fromtimestamp(mtime, timezone.utc).isoformat(),
+        "age_seconds": round(age, 3),
+        "ttl_seconds": common.CACHE_TTL,
+        "stale": age >= common.CACHE_TTL,
+    }
+
+
 def _status_json(statuses: list[ProviderStatus]) -> dict:
     """Return a stable, dependency-free representation for desktop clients.
 
     Every metric carries its severity (`state`) and its normalized remaining
     percent, and the payload repeats the resolved thresholds in `display`, so
     a client never has to re-derive the polarity or the rules.
+
+    `generated_at` (and its historical alias `updated_at`) is when this payload
+    was built, not when the data was fetched; per-card `freshness` carries the
+    underlying cache timestamps.
     """
     warning, critical = display_thresholds()
     thresholds = (warning, critical)
+    generated_at = datetime.now(timezone.utc).isoformat()
     return {
-        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": STATE_SCHEMA_VERSION,
+        "generated_at": generated_at,
+        "updated_at": generated_at,  # historical alias for generated_at
         "display": {
             "warning_threshold": warning,
             "critical_threshold": critical,
@@ -2076,8 +2136,12 @@ def _status_json(statuses: list[ProviderStatus]) -> dict:
                 "user": status.user,
                 "source": status.source,
                 "workspace_id": status.workspace_id,
+                "identity": dict(status.identity),
+                "account_id": str(status.identity.get("account_id") or ""),
+                "key_fingerprint": str(status.identity.get("key_fingerprint") or ""),
                 "state": status.state,
                 "error": status.error,
+                "freshness": _cache_freshness(status.key),
                 "metrics": [
                     {
                         "label": metric.label,
@@ -2096,6 +2160,105 @@ def _status_json(statuses: list[ProviderStatus]) -> dict:
             for status in statuses
         ],
     }
+
+
+# ===== State file (DE-neutral panel integration) =====
+
+
+class StateWriteError(Exception):
+    """The state file could not be written; `str` names the path and the reason."""
+
+
+def write_state_file(path: str | os.PathLike, payload: dict) -> None:
+    """Atomically write `payload` as JSON to `path`.
+
+    The payload is written to a temp file in the target directory and renamed
+    over the target. A reader therefore always sees either the previous file or
+    the new one in full, never a partial write, even while `--interval` mode
+    rewrites the file every few seconds. The file is created with 0600 because
+    the payload carries account identities (plan, user email, fingerprints).
+    Raises StateWriteError when the target is unwritable; the temp file is
+    removed and the previous file, if any, stays intact.
+    """
+    target = Path(path).expanduser()
+    directory = target.parent if str(target.parent) else Path(".")
+    temp_name: str | None = None
+    try:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # mkstemp below re-raises a clearer error for the same problem
+        fd, temp_name = tempfile.mkstemp(
+            dir=directory, prefix=f".{target.name}.", suffix=".tmp"
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, target)
+        temp_name = None
+        # Persist the rename itself, so a crash right after a write cannot
+        # resurrect the previous file on reboot. Best effort: some filesystems
+        # refuse to fsync a directory fd.
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except OSError as exc:
+        raise StateWriteError(f"{target}: {exc.strerror or exc}") from exc
+    finally:
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+
+
+def run_state_loop(
+    path: str | os.PathLike,
+    providers: dict[str, _Provider],
+    browsers: list[str] | None,
+    provider_browsers: dict[str, list[str]] | None,
+    interval: int,
+    stop: Callable[[], bool] | None = None,
+) -> int:
+    """Fetch and rewrite the state file every `interval` seconds until stopped.
+
+    `stop` lets tests end the loop; without it the loop runs until SIGINT or
+    SIGTERM (Ctrl+C, `systemctl stop`, ...). A failed write is reported once on
+    stderr and retried on the next tick, so a full disk or a moved mount does
+    not end the daemon.
+    """
+    try:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    except ValueError:  # not the main thread (tests); the caller owns signals
+        pass
+    warned = False
+    try:
+        while stop is None or not stop():
+            # The settings page can retune the shared [display] thresholds
+            # between rounds; re-read them so a long loop follows.
+            reset_display_thresholds()
+            statuses = fetch_all(providers, browsers, provider_browsers)
+            try:
+                write_state_file(path, _status_json(statuses))
+                warned = False
+            except StateWriteError as exc:
+                if not warned:
+                    sys.stderr.write(f"agent-quota: cannot write state file: {exc}\n")
+                    warned = True
+            if stop is not None and stop():
+                break
+            time.sleep(max(1, interval))
+    except KeyboardInterrupt:
+        pass
+    return 0
 
 
 # ===== Main =====
@@ -2150,6 +2313,19 @@ def main() -> int:
         action="store_true",
         help="Emit machine-readable JSON instead of terminal tables (for desktop integrations).",
     )
+    parser.add_argument(
+        "--write-state",
+        metavar="PATH",
+        help="Write the same JSON payload to PATH (atomically) instead of terminal tables. "
+        "Combine with --interval to keep rewriting it for panel widgets.",
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        metavar="SECS",
+        help="With --write-state: refetch and rewrite the file every SECS seconds "
+        "(minimum 1) until interrupted.",
+    )
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("setup", help="Pick which providers to enable (writes config.toml).")
 
@@ -2157,6 +2333,16 @@ def main() -> int:
 
     if args.json and args.watch is not None:
         parser.error("--json cannot be combined with --watch")
+    if args.write_state and args.json:
+        parser.error("--write-state cannot be combined with --json")
+    if args.write_state and args.watch is not None:
+        parser.error("--write-state cannot be combined with --watch")
+    if args.write_state and args.command:
+        parser.error("--write-state cannot be combined with a subcommand")
+    if args.interval is not None and not args.write_state:
+        parser.error("--interval requires --write-state")
+    if args.interval is not None and args.interval < 1:
+        parser.error("--interval must be at least 1 second")
 
     if args.command == "setup":
         return run_setup()
@@ -2187,13 +2373,31 @@ def main() -> int:
     console = Console()
     browsers = args.browser
 
-    if args.watch is None:
+    if args.watch is None and not args.write_state:
         statuses = fetch_all(providers, browsers, provider_browsers)
         if args.json:
             print(json.dumps(_status_json(statuses), ensure_ascii=False))
             return 0 if all(s.state == "ok" for s in statuses) else 1
         console.print(render_tables(statuses, show_user=show_user))
         return 0 if all(s.state == "ok" for s in statuses) else 1
+
+    if args.write_state:
+        # Provider problems stay inside the payload (state/error fields); the
+        # exit code only answers whether the state file itself was written, so
+        # a panel treats "auth expired" as data, not as a dead daemon.
+        if args.interval is None:
+            statuses = fetch_all(providers, browsers, provider_browsers)
+            try:
+                write_state_file(args.write_state, _status_json(statuses))
+            except StateWriteError as exc:
+                sys.stderr.write(f"agent-quota: cannot write state file: {exc}\n")
+                return 2
+            return 0
+        # The loop reports and retries failed writes on its own; only SIGINT
+        # and SIGTERM end it, and both exit 0.
+        return run_state_loop(
+            args.write_state, providers, browsers, provider_browsers, args.interval
+        )
 
     interval = max(1, args.watch)
     try:
