@@ -7,9 +7,7 @@ CLI's own keys (enabled, show_user) and has to keep that table verbatim.
 
 from __future__ import annotations
 
-import dataclasses
 import io
-import os
 import stat
 import tempfile
 import threading
@@ -20,69 +18,43 @@ from unittest import mock
 
 import agent_quota
 import claude_accounts
+import codex_accounts
+import common
 import go_accounts
 import toml_edit
-from providers import antigravity
+from providers import antigravity, copilot, deepseek, moonshot, openrouter, zai, zen
+from tests.isolated_home import IsolatedHome
 
 
-_HOME = tempfile.TemporaryDirectory()
-# The lock directory comes from the home directory (XDG_CACHE_HOME is ignored),
-# so redirect HOME; XDG_CACHE_HOME points elsewhere to prove it plays no part.
-_CACHE_PATCH = mock.patch.dict(
-    os.environ,
-    {"HOME": _HOME.name, "XDG_CACHE_HOME": os.path.join(_HOME.name, "xdg-cache-ignored")},
-)
-
-
-_PRIVATE_CONFIG_DIR = Path(_HOME.name) / ".config" / "agent-quota"
-# The credential paths are resolved when their module is first imported.  In a
-# full run another test module imports them before HOME is redirected, so they
-# point at the real ~/.config/agent-quota files.  A `run_setup` test that does
-# not mock a prompt then wrote to the real go.conf and removed the saved keys.
-# Redirect every path that setup can write, whatever the import order.
-_PATH_PATCHES = [
-    mock.patch.object(agent_quota, "CONFIG_PATH", _PRIVATE_CONFIG_DIR / "config.toml"),
-    mock.patch.object(go_accounts, "GO_CONFIG_PATH", _PRIVATE_CONFIG_DIR / "go.conf"),
-    mock.patch.object(
-        claude_accounts, "CLAUDE_CONFIG_PATH", _PRIVATE_CONFIG_DIR / "claude.conf"
-    ),
-    mock.patch.object(antigravity, "CONFIG_PATH", _PRIVATE_CONFIG_DIR / "gemini.conf"),
-    mock.patch.dict(agent_quota.PROVIDER_META, {
-        key: dataclasses.replace(meta, secret_path=_PRIVATE_CONFIG_DIR / meta.secret_path.name)
-        for key, meta in agent_quota.PROVIDER_META.items()
-        if meta.secret_path is not None
-    }),
-]
-
-
-def setUpModule() -> None:
-    # Lock files live under ~/.cache; keep tests out of the real one.
-    _CACHE_PATCH.start()
-    for patch in _PATH_PATCHES:
-        patch.start()
-
-
-def tearDownModule() -> None:
-    for patch in reversed(_PATH_PATCHES):
-        patch.stop()
-    _CACHE_PATCH.stop()
-    _HOME.cleanup()
+_HOME = IsolatedHome()
+setUpModule = _HOME.start
+tearDownModule = _HOME.stop
 
 
 class PrivateConfigPathTests(unittest.TestCase):
     """No path that `agent-quota setup` writes points outside the test HOME."""
 
     def test_setup_paths_are_inside_the_test_home(self) -> None:
+        self.assertEqual(Path.home(), _HOME.path)
         paths = [
+            common.CACHE_DIR,
             agent_quota.CONFIG_PATH,
+            codex_accounts.CODEX_CONFIG_PATH,
             go_accounts.GO_CONFIG_PATH,
             claude_accounts.CLAUDE_CONFIG_PATH,
             antigravity.CONFIG_PATH,
+            *antigravity._AGY_BIN_CANDIDATES,
+            copilot.CONFIG_PATH,
+            deepseek.CONFIG_PATH,
+            moonshot.CONFIG_PATH,
+            openrouter.CONFIG_PATH,
+            zai.CONFIG_PATH,
+            zen.CONFIG_PATH,
             *(meta.secret_path for meta in agent_quota.PROVIDER_META.values() if meta.secret_path),
         ]
         for path in paths:
             with self.subTest(path=path):
-                self.assertTrue(path.is_relative_to(_HOME.name), path)
+                self.assertTrue(path.is_relative_to(_HOME.path), path)
 
     def test_setup_with_every_answer_yes_writes_go_conf_in_the_test_home(self) -> None:
         go_accounts.save_go_accounts([{"key": "kept-key", "title": "Work"}])
@@ -287,7 +259,7 @@ class AtomicSaveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "config.toml"
             lock = toml_edit.lock_path_for(path)
-            self.assertEqual(lock.parent, Path(_HOME.name) / ".cache" / "agent-quota" / "locks")
+            self.assertEqual(lock.parent, _HOME.path / ".cache" / "agent-quota" / "locks")
             self.assertNotEqual(lock.parent, path.parent)
 
 
