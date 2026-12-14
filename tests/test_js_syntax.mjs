@@ -132,9 +132,9 @@ function scanCode(source, start, push, state, stopAtBrace) {
             continue;
         }
         if (char === '"' || char === "'") {
-            const end = skipQuoted(source, i);
-            push({type: 'string', value: source.slice(i + 1, end - 1)});
-            i = end;
+            const string = scanQuoted(source, i);
+            push({type: 'string', value: string.value});
+            i = string.end;
             continue;
         }
         if (char === '`') {
@@ -175,19 +175,64 @@ const REGEX_PRECEDING_WORDS = new Set([
     'typeof', 'void', 'yield',
 ]);
 
-function skipQuoted(source, start) {
+const SIMPLE_ESCAPES = new Map([
+    ['0', '\0'], ['b', '\b'], ['f', '\f'], ['n', '\n'], ['r', '\r'], ['t', '\t'], ['v', '\v'],
+    ['\\', '\\'], ["'", "'"], ['"', '"'], ['`', '`'],
+]);
+
+// One JavaScript escape sequence, cooked as Node cooks it. `start` is at the
+// backslash. Hex and Unicode escapes matter here because they can spell a
+// path separator or a dot: `\x2e./probe.js` is `../probe.js`.
+function decodeEscape(source, start) {
+    const next = source[start + 1];
+    if (next === undefined)
+        return {value: '', end: start + 1};
+    if (next === '\n')
+        return {value: '', end: start + 2};
+    if (next === '\r')
+        return {value: '', end: source[start + 2] === '\n' ? start + 3 : start + 2};
+    if (next === '\u2028' || next === '\u2029')
+        return {value: '', end: start + 2};
+    if (next === 'x') {
+        const hex = source.slice(start + 2, start + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex))
+            return {value: String.fromCharCode(parseInt(hex, 16)), end: start + 4};
+    } else if (next === 'u') {
+        if (source[start + 2] === '{') {
+            const end = source.indexOf('}', start + 3);
+            const hex = end < 0 ? '' : source.slice(start + 3, end);
+            const code = parseInt(hex, 16);
+            if (end > 0 && /^[0-9a-fA-F]+$/.test(hex) && code <= 0x10FFFF)
+                return {value: String.fromCodePoint(code), end: end + 1};
+        } else {
+            const hex = source.slice(start + 2, start + 6);
+            if (/^[0-9a-fA-F]{4}$/.test(hex))
+                return {value: String.fromCharCode(parseInt(hex, 16)), end: start + 6};
+        }
+    } else if (SIMPLE_ESCAPES.has(next)) {
+        return {value: SIMPLE_ESCAPES.get(next), end: start + 2};
+    }
+    // NonEscapeCharacter, or an escape Node rejects before this runs.
+    return {value: next, end: start + 2};
+}
+
+function scanQuoted(source, start) {
     const quote = source[start];
+    let value = '';
     let i = start + 1;
     while (i < source.length) {
         if (source[i] === '\\') {
-            i += 2;
+            const escape = decodeEscape(source, i);
+            value += escape.value;
+            i = escape.end;
         } else if (source[i] === quote) {
-            return i + 1;
+            return {value, end: i + 1};
         } else {
+            value += source[i];
             i += 1;
         }
     }
-    return i;
+    return {value, end: i};
 }
 
 // Pushes a template token, with its cooked value when it has no
@@ -195,26 +240,37 @@ function skipQuoted(source, start) {
 // static module specifier. Any ${...} expression is tokenized as executable
 // code, so an import inside it is not lost with the template text.
 function scanTemplate(source, start, push, state) {
+    const token = {type: 'template', value: ''};
+    // Emit the template before the substitution tokens: import() must see this
+    // template as its argument, not the first token of a substitution.
+    push(token);
     let i = start + 1;
     let value = '';
     let hasSubstitution = false;
     while (i < source.length) {
         const char = source[i];
         if (char === '\\') {
-            value += source[i + 1] ?? '';
-            i += 2;
+            const escape = decodeEscape(source, i);
+            value += escape.value;
+            i = escape.end;
         } else if (char === '`') {
             i += 1;
             break;
         } else if (char === '$' && source[i + 1] === '{') {
             hasSubstitution = true;
+            // Each substitution is a fresh expression. A regex at its start
+            // must not be read as division because of the token before it,
+            // and its last token must not become the next one's state.
+            const enclosing = state.previous;
+            state.previous = null;
             i = scanCode(source, i + 2, push, state, true);
+            state.previous = enclosing;
         } else {
             value += char;
             i += 1;
         }
     }
-    push({type: 'template', value: hasSubstitution ? null : value});
+    token.value = hasSubstitution ? null : value;
     return i;
 }
 
@@ -377,9 +433,34 @@ test('the import scan reads dynamic imports in template expressions and template
         'an escape in a template specifier was not cooked',
     );
     assert.deepEqual(
+        importSpecifiers("import(`./${'probe'}.js`);"),
+        [],
+        'a substitution token was mistaken for the argument of import()',
+    );
+    assert.deepEqual(
+        importSpecifiers('import(`\\x2e./probe.js`);'),
+        ['../probe.js'],
+        'a hexadecimal escape was not decoded',
+    );
+    assert.deepEqual(
+        importSpecifiers('import(`\\u002e./probe.js`);'),
+        ['../probe.js'],
+        'a Unicode escape was not decoded',
+    );
+    assert.deepEqual(
+        importSpecifiers('import(`\\u{2e}./probe.js`);'),
+        ['../probe.js'],
+        'a code-point escape was not decoded',
+    );
+    assert.deepEqual(
         importSpecifiers('import(`../${name}.js`);'),
         [],
         'a template with substitutions is not a static module specifier',
+    );
+    assert.deepEqual(
+        importSpecifiers("const t = `${x} ${/[}]/.test(x) ? import('../probe.js') : ''}`;"),
+        ['../probe.js'],
+        'lexical state from one substitution leaked into the next',
     );
 });
 
