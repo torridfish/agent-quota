@@ -91,6 +91,21 @@ export function codexLayoutId(workspaceId) {
 }
 
 /**
+ * Whether one status is a saved-account card of a provider in `keys`.
+ *
+ * For Codex only a status the backend marks as a saved codex.conf account
+ * counts (`account === true`): the workspaces of the browser sign-in also
+ * carry a workspace id, but they are workspace cards with their own
+ * codex-workspaces selection, never account cards.
+ */
+function isAccountStatus(status, keys) {
+    const key = status?.key;
+    if (!keys?.includes(key) || !hasWorkspaceId(status))
+        return false;
+    return key === 'codex' ? status?.account === true : true;
+}
+
+/**
  * Layout ids of the account cards of provider `key`, one per raw workspace id
  * in `workspaceIds`, with the same collision rules as assignLayoutIds (the
  * popup gives these cards ids from their statuses the same way).
@@ -521,9 +536,7 @@ export function migrateBareAccountLayoutJson(raw, key, workspaceIds) {
  * gives the same ids (accountLayoutIds over every saved account).
  */
 export function accountLayoutIdMap(statuses, keys) {
-    const wanted = new Set(keys ?? []);
-    const accounts = (statuses ?? []).filter(status =>
-        wanted.has(status?.key) && hasWorkspaceId(status));
+    const accounts = (statuses ?? []).filter(status => isAccountStatus(status, keys));
     const ids = assignLayoutIds(accounts);
     return new Map(accounts.map((status, index) => [accountStatusKey(status), ids[index]]));
 }

@@ -206,3 +206,24 @@ test('prunedHiddenAccounts drops every entry when the kept entries hide all acco
     assert.deepEqual(prunedHiddenAccounts('go', ['Home', 'Lab'], configured), ['zen:x']);
     assert.deepEqual(prunedHiddenAccounts('go', ['Home', 'Lab', 'New'], configured), configured);
 });
+
+test('saved Codex accounts are account cards; browser workspaces are not', () => {
+    const statuses = [
+        {key: 'codex', state: 'ok', workspace_id: 'ws-1', account: false},
+        {key: 'codex', state: 'ok', workspace_id: 'fp1', account: true, plan: 'Work'},
+        {key: 'codex', state: 'ok', workspace_id: 'fp2', account: true, plan: 'Home'},
+        {key: 'go', state: 'ok', workspace_id: 'Work'},
+    ];
+    // The workspace selection never touches saved-account cards.
+    assert.deepEqual(filterCodexStatuses(statuses, ['ws-1'], ['ws-1']), statuses);
+    // hidden-accounts does: hiding one Codex account hides only it, and the
+    // workspace card is never an account.
+    assert.deepEqual(
+        filterHiddenAccounts(statuses, ['codex:fp1', 'codex:ws-1']),
+        [statuses[0], statuses[2], statuses[3]]);
+    assert.deepEqual(
+        filterHiddenAccounts(statuses, ['codex:fp1', 'codex:fp2']), statuses);
+    assert.deepEqual(
+        hiddenAccountsAfterToggle('codex', ['fp1', 'fp2'], [], 'fp2', false),
+        ['codex:fp2']);
+});

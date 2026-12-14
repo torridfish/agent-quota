@@ -992,7 +992,7 @@ test('the popup hides account cards and migrates the bare go entry to the first 
     assert.match(body.slice(0, 2400), /migrateAccountTitleTopbarPins\('go', goAccounts, pins\)/);
     assert.match(body.slice(0, 2400), /set_strv\('topbar-metrics', migratedPins\)/);
     // Account ids are fixed over every account before the hidden ones go.
-    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go'])");
+    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'codex'])");
     assert.ok(ids >= 0 && ids < hidden);
     assert.match(extensionSource,
         /withAccountLayoutIds\(\s*statuses, assignLayoutIds\(statuses\), this\._accountLayoutIds\)/);

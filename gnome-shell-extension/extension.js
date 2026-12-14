@@ -355,17 +355,19 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         );
         // Resolve the selection against the remembered workspaces, not the
         // ones that answered: a selected workspace that failed this cycle
-        // must stay selected.
+        // must stay selected.  Saved-account cards (codex.conf) are not
+        // workspaces: the selection never applies to them.
         statuses = filterCodexStatuses(
             statuses,
             parseWorkspaceOptions(this._settings.get_strv('codex-workspace-options'))
                 .map(option => option.id),
             this._settings.get_strv('codex-workspaces'),
         );
-        // Account cards of other providers (OpenCode Go) that the user hid.
-        // Their layout ids are fixed first, over every account, so hiding one
-        // account never changes the id of another (see accountLayoutIdMap).
-        this._accountLayoutIds = accountLayoutIdMap(statuses, ['go']);
+        // Account cards (OpenCode Go, saved Codex accounts) that the user
+        // hid.  Their layout ids are fixed first, over every account, so
+        // hiding one account never changes the id of another (see
+        // accountLayoutIdMap).
+        this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'codex']);
         statuses = filterHiddenAccounts(statuses, this._settings.get_strv('hidden-accounts'));
         this._rememberMetricOptions(statuses);
         this._rememberTopbarMetricOptions(statuses);
@@ -522,14 +524,19 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // respond, so every card keeps its saved id, position and shape.
         // Stale ids that match no remembered workspace select all of them,
         // exactly as filterCodexStatuses and the settings page do.
-        const rememberedWorkspaces = parseWorkspaceOptions(
+        // Saved-account cards (codex.conf) are not workspaces: while any of
+        // them is in the payload, the remembered workspace list is stale and
+        // must not grow placeholder cards.
+        const codexAccountStatuses = shownStatuses.filter(
+            status => status?.key === 'codex' && status?.account === true);
+        const rememberedWorkspaces = codexAccountStatuses.length ? [] : parseWorkspaceOptions(
             this._settings.get_strv('codex-workspace-options'),
         );
         const statuses = expandFailedWorkspaceStatuses(
             shownStatuses,
             'codex',
             rememberedWorkspaces,
-            effectiveWorkspaceIds(
+            codexAccountStatuses.length ? [] : effectiveWorkspaceIds(
                 rememberedWorkspaces.map(option => option.id),
                 this._settings.get_strv('codex-workspaces'),
             ),
@@ -715,8 +722,11 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     }
 
     _rememberCodexWorkspaces(statuses) {
+        // A saved codex.conf account is not a workspace: it must not enter
+        // the remembered list or the workspace selection.
         const fresh = statuses
-            .filter(status => status.key === 'codex' && status.state === 'ok' && status.workspace_id)
+            .filter(status => status.key === 'codex' && status.state === 'ok'
+                && status.workspace_id && status.account !== true)
             .map(status => ({
                 id: status.workspace_id,
                 label: [status.plan, status.user].filter(Boolean).join(' · ') || status.workspace_id,
