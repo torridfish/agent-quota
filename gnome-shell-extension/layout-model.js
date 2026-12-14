@@ -793,8 +793,7 @@ function isAccountStatus(status, keys) {
     const key = status?.key;
     if (!keys?.includes(key) || !hasWorkspaceId(status))
         return false;
-    return key === 'codex' ? status?.account === true
-        : key === 'zen' ? Boolean(status?.workspace_id) : true;
+    return key === 'codex' ? status?.account === true : true;
 }
 
 /**

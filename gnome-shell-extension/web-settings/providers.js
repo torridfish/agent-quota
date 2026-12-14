@@ -358,7 +358,7 @@ function accountsEditor(providerId) {
         const rename = mark(button('Rename', {
             className: 'button',
             onClick: () => once(async () => {
-                const title = zen ? input.value : input.value.trim();
+                const title = input.value.trim();
                 if (!zen && !title) {
                     showToast('Enter a title first.', true);
                     return;
@@ -434,7 +434,7 @@ function accountsEditor(providerId) {
                 showToast(`Paste an ${copy.keyLabel.toLowerCase()} first.`, true);
                 return;
             }
-            const title = zen ? titleInput.value : titleInput.value.trim();
+            const title = titleInput.value.trim();
             const entry = zen ? {workspaceId: key, title} : {key};
             if (!zen && title)
                 entry.title = title;

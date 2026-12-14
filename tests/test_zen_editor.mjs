@@ -76,7 +76,16 @@ test('Zen shows discovery and fallback instructions and adds plain IDs with opti
     nextId.value = second.workspaceId;
     nextTitle.value = second.title;
     await buttons('Add workspace')[0].click();
-    assert.deepEqual(writes[1], post([first, second], [first]));
+    assert.deepEqual(writes[1], post([first, {...second, title: 'Work'}], [first]));
+});
+
+test('Zen trims outer whitespace from a workspace title before saving', async () => {
+    const writes = open([first, second]);
+    inputs('text')[1].value = '  Office (EU)  ';
+    await buttons('Rename')[1].click();
+    assert.deepEqual(writes, [
+        post([first, {...second, title: 'Office (EU)'}], [first, second]),
+    ]);
 });
 
 test('Zen can clear a title, remove a workspace and clear the list with fresh expected indexes', async () => {

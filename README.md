@@ -294,7 +294,7 @@ Without numbered entries, the balance shown is the workspace selected by `WORKSP
 WORKSPACE_ID=wrk_xxxxxxxxxxxxxxxx
 ```
 
-To show several workspaces as separate cards, list numbered workspace IDs. `WORKSPACE_TITLE_<n>` is optional and is shown verbatim; without it the card title is the workspace ID.
+To show several workspaces as separate cards, list numbered workspace IDs. `WORKSPACE_TITLE_<n>` is optional and keeps its punctuation and inner whitespace; leading and trailing whitespace is trimmed. Without a title the card title is the workspace ID.
 
 ```ini
 # ~/.config/agent-quota/zen.conf
@@ -306,7 +306,7 @@ WORKSPACE_TITLE_2=Work (EU)
 
 While signed in at opencode.ai, open https://opencode.ai/console/api/orgs in the browser and read the `id` of each workspace. **Providers → OpenCode Zen** in the GNOME settings page adds, renames and removes these workspaces. Each card uses `zen:<workspace ID>` in the layout and supports the shared Show switch, custom card labels and workspace-scoped hidden pools. To return to the single card, clear every numbered entry. `WORKSPACE_ID` remains the fallback and stays untouched by saves from the editor.
 
-The balance is cached for 120 seconds per workspace. Title IDs and browser selection are part of the cache identity, so an edit fetches again. A failing workspace keeps its error card and does not hide balances from healthy workspaces. Failed requests are retried sooner than successful ones.
+The balance is cached for 120 seconds per workspace. Workspace IDs, titles and browser selection are part of the cache identity, so an edit fetches again. A failing workspace keeps its error card and does not hide balances from healthy workspaces. Failed workspace fetches are not cached, so the next refresh tries again.
 
 ## GNOME popup
 
