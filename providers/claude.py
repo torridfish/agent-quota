@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+import threading
+import time
 from collections.abc import Mapping
 
 from curl_cffi import requests
 
+import common
 from claude_accounts import (
     account_titles as claude_account_titles,
     key_fingerprint,
@@ -43,6 +47,53 @@ ERROR_TTL = 15
 # The saved-account list is cached under its own name so a legacy single-account
 # entry written by an older release stays valid until it expires.
 ACCOUNTS_CACHE_NAME = "claude-accounts"
+
+# Saved accounts are fetched concurrently, under one deadline well below
+# agent_quota's 30-second provider deadline (PROVIDER_FETCH_TIMEOUT).  A slow
+# account then reports its own timeout card instead of replacing every Claude
+# card with the orchestrator's generic timeout status.
+ACCOUNT_FETCH_DEADLINE = 20.0
+MAX_CONCURRENT_ACCOUNT_FETCHES = 4
+
+# Error text is cached and copied into statuses, JSON output and the CLI, so
+# keep it short and free of credentials.
+MAX_ERROR_LENGTH = 200
+_SESSION_KEY_PATTERN = re.compile(r"sk-ant-[A-Za-z0-9_-]+")
+
+
+class _FatalClaudeAuthError(RuntimeError):
+    """A rejected session key: retrying the same key cannot succeed."""
+
+
+def _account_deadline() -> float:
+    """The effective per-account deadline for this provider fetch.
+
+    The fixed default leaves room before agent_quota's 30-second provider
+    deadline.  When the orchestrator's deadline is shorter (a caller's
+    ``fetch_all(timeout=...)``), shrink to 70% of it so the finished accounts
+    and their fingerprint-keyed error cards are returned before the generic
+    provider timeout replaces them.
+    """
+    deadline = ACCOUNT_FETCH_DEADLINE
+    outer = common.ACTIVE_PROVIDER_TIMEOUT
+    if isinstance(outer, (int, float)) and not isinstance(outer, bool) and outer > 0:
+        deadline = min(deadline, max(0.1, float(outer) * 0.7))
+    return deadline
+
+
+def redact_secret(text: object, secret: str = "") -> str:
+    """One safe error line: no session key, no line breaks, bounded length.
+
+    ``secret`` is the account's key; it is removed verbatim.  Anything shaped
+    like a Claude session key is removed too, so a transcript carrying another
+    account's key cannot leak either.
+    """
+    message = str(text)
+    if secret:
+        message = message.replace(secret, "***")
+    message = _SESSION_KEY_PATTERN.sub("sk-ant-***", message)
+    message = " ".join(message.split())
+    return message[:MAX_ERROR_LENGTH] or "fetch failed"
 
 
 # ==================== Core Logic: Get Usage ====================
@@ -191,7 +242,11 @@ def extract_claude_identity(raw: dict) -> dict:
 
 
 def _fetch_org_usage(
-    http: "requests.Session", org_id: str, impersonate: str
+    http: "requests.Session",
+    org_id: str,
+    impersonate: str,
+    *,
+    fatal_unauthorized: bool = False,
 ) -> tuple[dict, dict]:
     """Account and usage payloads for an authenticated session's organization."""
     account_resp = http.get(
@@ -199,6 +254,10 @@ def _fetch_org_usage(
         headers=BASE_HEADERS,
         timeout=10,
     )
+    if fatal_unauthorized and account_resp.status_code == 401:
+        raise _FatalClaudeAuthError(
+            f"401 Unauthorized from Claude account ({impersonate})"
+        )
     if account_resp.status_code == 403:
         raise RuntimeError(f"403 Forbidden from Claude account ({impersonate})")
     account_resp.raise_for_status()
@@ -209,6 +268,10 @@ def _fetch_org_usage(
         headers=BASE_HEADERS,
         timeout=10,
     )
+    if fatal_unauthorized and resp.status_code == 401:
+        raise _FatalClaudeAuthError(
+            f"401 Unauthorized from Claude usage ({impersonate})"
+        )
     if resp.status_code == 403:
         raise RuntimeError(f"403 Forbidden from Claude usage ({impersonate})")
     resp.raise_for_status()
@@ -273,7 +336,9 @@ def _fetch_claude_usage_uncached(browsers: list[str] | None = None) -> dict:
                     return usage_data
                 except Exception as exc:
                     last_error = exc
-        errors.append(f"{browser_name}: {last_error}")
+        # The browser path holds the same session-key cookie; scrub anything
+        # key-shaped from a transport error before it reaches the cache.
+        errors.append(f"{browser_name}: {redact_secret(last_error)}")
 
     raise RuntimeError("Claude authentication failed; " + "; ".join(errors))
 
@@ -303,6 +368,12 @@ def _fetch_session_account_usage(session_key: str) -> dict:
                     headers=BASE_HEADERS,
                     timeout=10,
                 )
+                if orgs_resp.status_code == 401:
+                    # Retrying the same key cannot help; one impersonation is
+                    # enough to establish that it was rejected.
+                    raise _FatalClaudeAuthError(
+                        f"401 Unauthorized from Claude organizations ({impersonate})"
+                    )
                 if orgs_resp.status_code == 403:
                     raise RuntimeError(
                         f"403 Forbidden from Claude organizations ({impersonate})"
@@ -317,7 +388,9 @@ def _fetch_session_account_usage(session_key: str) -> dict:
                 if not org_id:
                     raise RuntimeError("Claude returned no organizations")
 
-                account_data, usage_data = _fetch_org_usage(http, org_id, impersonate)
+                account_data, usage_data = _fetch_org_usage(
+                    http, org_id, impersonate, fatal_unauthorized=True
+                )
                 return {
                     "organizations": organizations_data
                     if isinstance(organizations_data, list)
@@ -326,9 +399,11 @@ def _fetch_session_account_usage(session_key: str) -> dict:
                     "organization_id": org_id,
                     "usage": usage_data if isinstance(usage_data, dict) else {},
                 }
+            except _FatalClaudeAuthError:
+                raise
             except Exception as exc:
                 last_error = exc
-    raise RuntimeError(f"session key: {last_error}")
+    raise RuntimeError(f"session key: {redact_secret(last_error, session_key)}")
 
 
 def _session_identity(
@@ -368,47 +443,111 @@ def load_claude_accounts(
     return [{"key": "", "title": "", "index": 1, "source": "browser"}]
 
 
+def _usage_item(
+    fetched: dict,
+    title: str,
+    workspace_id: str,
+    fingerprint: str,
+) -> dict:
+    return {
+        # The organization and account payloads are folded into the identity
+        # here and not cached as ``_organizations`` / ``_account``:
+        # extract_claude_identity re-derives the plan from them, which would
+        # replace the saved account title.
+        **fetched["usage"],
+        "identity": _session_identity(
+            fetched["organizations"],
+            fetched["account"],
+            fetched["organization_id"],
+            title,
+            workspace_id,
+            fingerprint,
+        ),
+        "source": "session key",
+    }
+
+
+def _error_item(
+    message: object,
+    secret: str,
+    title: str,
+    workspace_id: str,
+    fingerprint: str,
+) -> dict:
+    # One account's failure keeps its card and fingerprint, and the message is
+    # cached, so sanitize it here, before it can reach any output.
+    return {
+        "identity": _session_identity([], {}, "", title, workspace_id, fingerprint),
+        "source": "session key",
+        "_error": {"message": redact_secret(message, secret)},
+    }
+
+
 def _fetch_session_usages_uncached(accounts: list[dict] | None = None) -> list[dict]:
+    """Fetch every saved account concurrently, under one internal deadline.
+
+    Accounts run in parallel, so one slow key cannot delay the others past the
+    deadline.  An account that has not finished when the deadline expires keeps
+    its card as a timeout error with its fingerprint, so the popup never loses
+    the fingerprint-keyed cards to the orchestrator's generic timeout status.
+    """
     accounts = accounts if accounts is not None else load_claude_accounts()
     titles = claude_account_titles(accounts)
     workspace_ids = _claude_workspace_ids(accounts)
+    fingerprints = [key_fingerprint(str(account["key"])) for account in accounts]
+    entries = list(zip(accounts, titles, workspace_ids, fingerprints))
+
+    deadline_seconds = _account_deadline()
+    results: dict[int, dict] = {}
+    lock = threading.Lock()
+    slots = threading.Semaphore(MAX_CONCURRENT_ACCOUNT_FETCHES)
+
+    def run(
+        index: int,
+        account: dict,
+        title: str,
+        workspace_id: str,
+        fingerprint: str,
+    ) -> None:
+        with slots:
+            try:
+                fetched = _fetch_session_account_usage(account["key"])
+            except Exception as exc:
+                item = _error_item(
+                    exc, str(account["key"]), title, workspace_id, fingerprint
+                )
+            else:
+                item = _usage_item(fetched, title, workspace_id, fingerprint)
+        with lock:
+            results[index] = item
+
+    # Daemon threads: a stalled request that outlives the deadline must never
+    # keep the CLI alive after the deadline statuses have been returned.
+    threads = [
+        threading.Thread(target=run, args=(index, *entry), daemon=True)
+        for index, entry in enumerate(entries)
+    ]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + deadline_seconds
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+
+    with lock:
+        completed = dict(results)
+
     usages: list[dict] = []
-    for account, title, workspace_id in zip(accounts, titles, workspace_ids):
-        fingerprint = key_fingerprint(str(account["key"]))
-        try:
-            fetched = _fetch_session_account_usage(account["key"])
-        except Exception as e:
-            # One rejected key must not hide the other accounts.  Keep one
-            # item per account so the cache stays valid and the failed card
-            # can show its own error instead of disappearing.
-            usages.append(
-                {
-                    "identity": _session_identity(
-                        [], {}, "", title, workspace_id, fingerprint
-                    ),
-                    "source": "session key",
-                    "_error": {"message": str(e)},
-                }
+    for index, (account, title, workspace_id, fingerprint) in enumerate(entries):
+        item = completed.get(index)
+        if item is None:
+            item = _error_item(
+                f"timed out after {deadline_seconds:g}s",
+                str(account["key"]),
+                title,
+                workspace_id,
+                fingerprint,
             )
-            continue
-        usages.append(
-            {
-                # The organization and account payloads are folded into the
-                # identity here and not cached as ``_organizations`` /
-                # ``_account``: extract_claude_identity re-derives the plan
-                # from them, which would replace the saved account title.
-                **fetched["usage"],
-                "identity": _session_identity(
-                    fetched["organizations"],
-                    fetched["account"],
-                    fetched["organization_id"],
-                    title,
-                    workspace_id,
-                    fingerprint,
-                ),
-                "source": "session key",
-            }
-        )
+        usages.append(item)
     return usages
 
 
@@ -492,7 +631,8 @@ def get_claude_usage(browsers: list[str] | None = None) -> dict | list[dict]:
 
 # ==================== Output: CLI ====================
 
-def _print_one(usage: dict) -> None:
+def _print_one(usage: dict) -> bool:
+    """Print one account; False when it carries a fetch error."""
     identity = extract_claude_identity(usage)
 
     print(f"Plan              : {identity.get('plan') or 'Unknown'}")
@@ -502,16 +642,25 @@ def _print_one(usage: dict) -> None:
         f"User              : "
         f"{identity.get('user_name') or identity.get('account_name') or 'Unknown'}"
     )
+    error = usage.get("_error") if isinstance(usage, dict) else None
+    if isinstance(error, dict):
+        # Sanitize again: an older cache entry may predate redaction at write
+        # time.
+        print(f"Error             : {redact_secret(error.get('message') or 'fetch failed')}")
+        return False
     for label, raw_limit in claude_limit_windows(usage):
         window = parse_window_percent(raw_limit, key="percent")
         if "percent" not in raw_limit:
             window = parse_window_percent(raw_limit)
         reset = format_eta(window.resets_at) if window.resets_at else "Not started"
         print(f"{label:<18}: {100 - window.utilization:>5.1f}% remaining  (Reset in {reset})")
+    return True
 
 
-def print_cli(usage: dict | list[dict]) -> None:
+def print_cli(usage: dict | list[dict]) -> bool:
+    """Print every account; False when every account failed to fetch."""
     items = usage if isinstance(usage, list) else [usage]
+    succeeded = False
     for position, item in enumerate(items):
         if len(items) > 1:
             identity = item.get("identity") if isinstance(item, dict) else None
@@ -519,7 +668,9 @@ def print_cli(usage: dict | list[dict]) -> None:
             if position:
                 print()
             print(f"== {title} ==")
-        _print_one(item)
+        if _print_one(item):
+            succeeded = True
+    return succeeded
 
 
 # ==================== CLI Entry Point ====================
@@ -537,10 +688,13 @@ def main() -> None:
     try:
         usage = get_claude_usage(args.browser)
     except Exception as e:
-        print(f"[!] {e}", file=sys.stderr)
+        print(f"[!] {redact_secret(e)}", file=sys.stderr)
         sys.exit(1)
 
-    print_cli(usage)
+    if not print_cli(usage):
+        # Every saved account failed.  The per-account errors are printed
+        # above, so a script can still tell this run apart from a good one.
+        sys.exit(1)
 
 
 if __name__ == "__main__":

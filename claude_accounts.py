@@ -79,14 +79,6 @@ def load_saved_accounts(config_path: Path | None = None) -> list[dict]:
     return accounts_from_values(read_conf(config_path or CLAUDE_CONFIG_PATH))
 
 
-def public_accounts(accounts: list[dict]) -> list[dict]:
-    """The account list as the settings page sees it: titles only, never keys."""
-    return [
-        {"index": account["index"], "title": title}
-        for account, title in zip(accounts, account_titles(accounts))
-    ]
-
-
 def layout_accounts(accounts: list[dict]) -> list[dict]:
     """The public account list plus each account's ``workspaceId``.
 
@@ -249,9 +241,36 @@ def _render_conf(text: str, values: dict[str, str], accounts: list[dict]) -> str
 
 
 def _check_expected(text: str, expected: object) -> None:
+    """Refuse an edit based on a snapshot that no longer matches the file.
+
+    The snapshot carries each account's ``workspaceId``, not only its index
+    and title: a session key can be replaced while keeping both, and an
+    index-only check would let a stale page delete or rename the replacement.
+    """
     if expected is None:
         return
-    if expected != public_accounts(accounts_from_values(parse_conf(text))):
+    if not isinstance(expected, list):
+        raise ValueError("expected must be the account list the page rendered")
+    snapshot: list[dict] = []
+    for entry in expected:
+        if not isinstance(entry, dict):
+            raise ValueError("expected must be the account list the page rendered")
+        snapshot.append(
+            {
+                "index": entry.get("index"),
+                "title": entry.get("title"),
+                "workspaceId": entry.get("workspaceId"),
+            }
+        )
+    current = [
+        {
+            "index": account["index"],
+            "title": account["title"],
+            "workspaceId": account["workspaceId"],
+        }
+        for account in layout_accounts(accounts_from_values(parse_conf(text)))
+    ]
+    if snapshot != current:
         raise ValueError(
             "Claude accounts changed since the page loaded; reload and retry"
         )

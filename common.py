@@ -24,6 +24,12 @@ CACHE_DIR = Path.home() / ".cache" / "agent-quota"
 CACHE_TTL = 60  # Cache valid for 60 seconds
 T = TypeVar("T")
 
+# Deadline of the provider fetch in flight, set by agent_quota.fetch_all.  A
+# provider that fans out internally (Claude accounts) reads it so its own
+# deadline returns completed results before the orchestrator replaces every
+# card with a generic timeout status.  None means "no outer deadline known".
+ACTIVE_PROVIDER_TIMEOUT: float | None = None
+
 
 def _effective_ttl(ttl: int, ttl_for: Callable[[object], int] | None, data: object) -> int:
     """The shorter of the cache TTL and the entry's own TTL, if it has one."""
@@ -112,9 +118,14 @@ def get_cached_or_fetch(
         # Fetch fresh data
         data = fetch_func()
 
-        # Save to cache
+        # Save to cache.  The payload holds account identities (plan, user,
+        # workspace ids) and, transiently, provider error text, so create the
+        # file private instead of inheriting the process umask.
         try:
-            with open(cache_file, 'w') as f:
+            descriptor = os.open(
+                cache_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+            )
+            with os.fdopen(descriptor, 'w') as f:
                 json.dump(data, f)
         except Exception:
             # Failed to save cache, but we have the data

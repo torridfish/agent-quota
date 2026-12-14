@@ -439,7 +439,13 @@ class ClaudeAccountStoreTests(unittest.TestCase):
             self.assertEqual(
                 store.set_claude_accounts(
                     [{"index": 1, "title": "Work"}, {"key": "k2"}],
-                    [{"index": 1, "title": "Personal"}],
+                    [
+                        {
+                            "index": 1,
+                            "title": "Personal",
+                            "workspaceId": claude_accounts.key_fingerprint("k1"),
+                        }
+                    ],
                 ),
                 [
                     {
@@ -463,7 +469,18 @@ class ClaudeAccountStoreTests(unittest.TestCase):
             self.assertEqual(
                 store.set_claude_accounts(
                     [],
-                    [{"index": 1, "title": "Work"}, {"index": 2, "title": "Claude"}],
+                    [
+                        {
+                            "index": 1,
+                            "title": "Work",
+                            "workspaceId": claude_accounts.key_fingerprint("k1"),
+                        },
+                        {
+                            "index": 2,
+                            "title": "Claude",
+                            "workspaceId": claude_accounts.key_fingerprint("k2"),
+                        },
+                    ],
                 ),
                 [],
             )
@@ -482,7 +499,51 @@ class ClaudeAccountStoreTests(unittest.TestCase):
             store = self.store(Path(tmp))
             store.set_claude_accounts([{"key": "k1", "title": "A"}], [])
             with self.assertRaisesRegex(ValueError, "changed since"):
-                store.set_claude_accounts([], [{"index": 1, "title": "B"}])
+                store.set_claude_accounts(
+                    [],
+                    [
+                        {
+                            "index": 1,
+                            "title": "B",
+                            "workspaceId": claude_accounts.key_fingerprint("k1"),
+                        }
+                    ],
+                )
+
+    def test_a_replaced_key_is_not_deleted_by_a_stale_page(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = self.store(directory)
+            # What the reviewed settings page sent: only index and title.
+            stale_page = [{"index": 1, "title": "Claude"}]
+            # Another session replaces the credential; index and title stay.
+            (directory / "claude.conf").write_text(
+                "CLAUDE_SESSION_KEY_1=new\nCLAUDE_TITLE_1=Claude\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                store.set_claude_accounts([], stale_page)
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                store.set_claude_accounts(
+                    [{"index": 1, "title": "Renamed"}], stale_page
+                )
+            # The current page's snapshot also carries the key fingerprint.
+            stale_full = [
+                {
+                    "index": 1,
+                    "title": "Claude",
+                    "workspaceId": claude_accounts.key_fingerprint("old"),
+                }
+            ]
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                store.set_claude_accounts([], stale_full)
+            self.assertEqual(
+                [account["workspaceId"] for account in store.claude_accounts()],
+                [claude_accounts.key_fingerprint("new")],
+            )
+            self.assertIn(
+                "new", (directory / "claude.conf").read_text(encoding="utf-8")
+            )
 
     def test_new_account_needs_a_session_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -510,7 +571,13 @@ class ClaudeAccountStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.set_claude_accounts(
                     [{"index": 1, "title": "ok"}, {"key": "k2", "title": "a\u2028b"}],
-                    [{"index": 1, "title": "ok"}],
+                    [
+                        {
+                            "index": 1,
+                            "title": "ok",
+                            "workspaceId": claude_accounts.key_fingerprint("k1"),
+                        }
+                    ],
                 )
             self.assertEqual(
                 (directory / "claude.conf").read_text(encoding="utf-8"), before

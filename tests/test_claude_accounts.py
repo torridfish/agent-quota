@@ -1,13 +1,20 @@
 """Multi-account Claude: config store, stable layout ids, fetch wiring, fallback."""
 
+import io
+import json
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import claude_accounts
+import common
 import providers.claude as claude
-from agent_quota import Metric, _Provider, _plan_claude, fetch_one
+from agent_quota import Metric, _Provider, _plan_claude, _status_json, fetch_one
 
 
 def write_conf(path: Path, text: str) -> None:
@@ -220,8 +227,16 @@ class ClaudeLayoutIdTests(unittest.TestCase):
                     {"index": 2, "title": "Home lab"},
                 ],
                 [
-                    {"index": 1, "title": "Work"},
-                    {"index": 2, "title": "Home lab"},
+                    {
+                        "index": 1,
+                        "title": "Work",
+                        "workspaceId": claude_accounts.key_fingerprint("k1"),
+                    },
+                    {
+                        "index": 2,
+                        "title": "Home lab",
+                        "workspaceId": claude_accounts.key_fingerprint("k2"),
+                    },
                 ],
                 path,
             )
@@ -234,6 +249,37 @@ class ClaudeLayoutIdTests(unittest.TestCase):
             [account["workspaceId"] for account in before],
         )
         self.assertEqual(reloaded, after)
+
+    def test_a_stale_snapshot_cannot_delete_a_replaced_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "claude.conf"
+            claude_accounts.save_claude_accounts(
+                [{"key": "old", "title": "Claude"}], path
+            )
+            # What the reviewed settings page sent: only index and title.
+            stale_page = [{"index": 1, "title": "Claude"}]
+            # Another session replaces the credential; index and title stay.
+            write_conf(path, "CLAUDE_SESSION_KEY_1=new\nCLAUDE_TITLE_1=Claude\n")
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                claude_accounts.update_claude_accounts([], stale_page, path)
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                claude_accounts.update_claude_accounts(
+                    [{"index": 1, "title": "Renamed"}], stale_page, path
+                )
+            # The current page's snapshot names the identity, so a replaced
+            # key is refused with that shape too.
+            stale_full = [
+                {
+                    "index": 1,
+                    "title": "Claude",
+                    "workspaceId": claude_accounts.key_fingerprint("old"),
+                }
+            ]
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                claude_accounts.update_claude_accounts([], stale_full, path)
+            self.assertEqual(
+                claude_accounts.load_saved_accounts(path)[0]["key"], "new"
+            )
 
     def test_layout_accounts_never_expose_keys(self) -> None:
         accounts = [{"key": "secret", "title": "Work", "index": 1}]
@@ -472,6 +518,246 @@ class ClaudeStatusTests(unittest.TestCase):
         self.assertEqual(statuses[0].state, "ok")
         self.assertEqual(statuses[1].state, "auth_err")
         self.assertIn("403", statuses[1].error)
+
+
+class ClaudeErrorRedactionTests(unittest.TestCase):
+    SECRET = "sk-ant-sid01-TESTKEY0001"
+
+    def _accounts(self):
+        return [{"key": self.SECRET, "title": "Work", "index": 1}]
+
+    def test_credential_bearing_errors_never_reach_the_cache(self) -> None:
+        error = RuntimeError(f"cookie sessionKey={self.SECRET} rejected")
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            with mock.patch.object(common, "CACHE_DIR", cache_dir), \
+                    mock.patch.object(
+                        claude, "load_claude_accounts", return_value=self._accounts()
+                    ), mock.patch.object(
+                        claude, "_fetch_session_account_usage", side_effect=error
+                    ):
+                usages = claude.get_claude_usage()
+            cached = (cache_dir / "claude-accounts.json").read_text(encoding="utf-8")
+            mode = (cache_dir / "claude-accounts.json").stat().st_mode
+        self.assertEqual(len(usages), 1)
+        self.assertEqual(mode & 0o777, 0o600)
+        self.assertNotIn(self.SECRET, cached)
+        self.assertNotIn("sk-ant-sid01", cached)
+        self.assertIn("***", cached)
+        self.assertEqual(
+            usages[0]["identity"]["workspace_id"],
+            claude.key_fingerprint(self.SECRET),
+        )
+
+    def test_credential_bearing_errors_never_reach_json_output(self) -> None:
+        with mock.patch.object(
+            claude,
+            "_fetch_session_account_usage",
+            side_effect=RuntimeError(f"request failed for {self.SECRET}"),
+        ):
+            usages = claude._fetch_session_usages_uncached(self._accounts())
+        provider = _Provider(
+            name="Claude",
+            mode="usage",
+            fetch=lambda browsers: usages,
+            adapt=lambda item: [],
+            plan=lambda item: item["identity"]["plan"],
+            user=lambda item: "Unknown",
+        )
+        payload = json.dumps(_status_json(fetch_one("claude", provider, None)))
+        self.assertNotIn(self.SECRET, payload)
+        self.assertNotIn("sk-ant-sid01", payload)
+        self.assertIn("***", payload)
+
+    def test_redact_secret_removes_any_session_key_shape(self) -> None:
+        self.assertEqual(
+            claude.redact_secret("failed with sk-ant-sid01-OTHER and EU-123"),
+            "failed with sk-ant-*** and EU-123",
+        )
+        self.assertEqual(claude.redact_secret("", ""), "fetch failed")
+        self.assertLessEqual(
+            len(claude.redact_secret("x" * 1000)), claude.MAX_ERROR_LENGTH
+        )
+
+
+class ClaudeConcurrencyTests(unittest.TestCase):
+    def _accounts(self):
+        return [
+            {"key": "k1", "title": "One", "index": 1},
+            {"key": "k2", "title": "Two", "index": 2},
+        ]
+
+    def _usage(self, percent: float = 10) -> dict:
+        return {
+            "organizations": [],
+            "account": {},
+            "organization_id": "",
+            "usage": {"limits": [{"kind": "session", "percent": percent}]},
+        }
+
+    def test_a_stalled_account_does_not_hide_a_finished_one(self) -> None:
+        release = threading.Event()
+
+        def fetch(key: str) -> dict:
+            if key == "k2":
+                release.wait(5)
+            return self._usage()
+
+        started = time.monotonic()
+        try:
+            with mock.patch.object(
+                claude, "_fetch_session_account_usage", side_effect=fetch
+            ), mock.patch.object(claude, "ACCOUNT_FETCH_DEADLINE", 0.5):
+                usages = claude._fetch_session_usages_uncached(self._accounts())
+        finally:
+            release.set()
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertEqual(len(usages), 2)
+        self.assertNotIn("_error", usages[0])
+        self.assertIn("timed out", usages[1]["_error"]["message"])
+        self.assertEqual(
+            usages[1]["identity"]["workspace_id"], claude.key_fingerprint("k2")
+        )
+        self.assertEqual(
+            usages[1]["identity"]["key_fingerprint"], claude.key_fingerprint("k2")
+        )
+
+    def test_accounts_are_fetched_concurrently(self) -> None:
+        # The barrier deadlocks into errors if the fetches run one by one.
+        barrier = threading.Barrier(2, timeout=5)
+
+        def fetch(_key: str) -> dict:
+            barrier.wait()
+            return self._usage()
+
+        with mock.patch.object(
+            claude, "_fetch_session_account_usage", side_effect=fetch
+        ):
+            usages = claude._fetch_session_usages_uncached(self._accounts())
+        self.assertEqual(len(usages), 2)
+        self.assertTrue(all("_error" not in usage for usage in usages))
+
+    def test_the_internal_deadline_stays_below_the_provider_deadline(self) -> None:
+        from agent_quota import PROVIDER_FETCH_TIMEOUT
+
+        self.assertLess(claude.ACCOUNT_FETCH_DEADLINE, PROVIDER_FETCH_TIMEOUT)
+        self.assertGreater(claude.MAX_CONCURRENT_ACCOUNT_FETCHES, 1)
+
+    def test_the_internal_deadline_follows_a_shorter_outer_deadline(self) -> None:
+        with mock.patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", 2.0):
+            self.assertEqual(claude._account_deadline(), 1.4)
+        with mock.patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", None):
+            self.assertEqual(claude._account_deadline(), claude.ACCOUNT_FETCH_DEADLINE)
+        with mock.patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", 60.0):
+            # Never longer than the fixed default.
+            self.assertEqual(claude._account_deadline(), claude.ACCOUNT_FETCH_DEADLINE)
+
+    def test_a_short_outer_deadline_keeps_both_fingerprint_cards(self) -> None:
+        import agent_quota
+
+        release = threading.Event()
+
+        def fetch(key: str) -> dict:
+            if key == "k2":
+                release.wait(10)
+            return self._usage()
+
+        provider = _Provider(
+            name="Claude",
+            mode="usage",
+            fetch=agent_quota._fetch_claude,
+            adapt=lambda item: [Metric("5h", "90%", 90, is_remaining=True)],
+            plan=lambda item: item["identity"]["plan"],
+            user=lambda item: "Unknown",
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(common, "CACHE_DIR", Path(tmp)), \
+                    mock.patch.object(
+                        claude, "load_claude_accounts", return_value=self._accounts()
+                    ), mock.patch.object(
+                        claude, "_fetch_session_account_usage", side_effect=fetch
+                    ):
+                statuses = agent_quota.fetch_all(
+                    {"claude": provider}, None, timeout=2.0
+                )
+        finally:
+            release.set()
+        self.assertEqual(
+            [status.workspace_id for status in statuses],
+            [claude.key_fingerprint("k1"), claude.key_fingerprint("k2")],
+        )
+        self.assertEqual(statuses[0].state, "ok")
+        self.assertEqual(statuses[1].state, "net_err")
+        self.assertIn("timed out", statuses[1].error)
+
+    def test_a_rejected_key_is_not_retried_for_every_impersonation(self) -> None:
+        calls: list[str] = []
+
+        class Response:
+            def __init__(self, status: int) -> None:
+                self.status_code = status
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {}
+
+        class Session:
+            def __init__(self, impersonate=None) -> None:
+                self.impersonate = impersonate
+                self.cookies: dict = {}
+
+            def get(self, url: str, **_kwargs) -> Response:
+                calls.append(url)
+                return Response(401 if url == claude.ORGANIZATIONS_URL else 200)
+
+        with mock.patch.object(
+            claude, "requests", SimpleNamespace(Session=Session)
+        ):
+            with self.assertRaisesRegex(RuntimeError, "401"):
+                claude._fetch_session_account_usage("k1")
+        self.assertEqual(calls.count(claude.ORGANIZATIONS_URL), 1)
+
+
+class ClaudeCliTests(unittest.TestCase):
+    def _ok(self) -> dict:
+        return {
+            "identity": {"plan": "Work"},
+            "limits": [{"kind": "session", "percent": 10}],
+        }
+
+    def _failed(self, message: str = "session key: 401 Unauthorized") -> dict:
+        return {"identity": {"plan": "Work"}, "_error": {"message": message}}
+
+    def test_a_failed_account_prints_a_sanitized_error(self) -> None:
+        secret = "sk-ant-sid01-TESTKEY0002"
+        output = io.StringIO()
+        with mock.patch("sys.stdout", output):
+            self.assertTrue(claude.print_cli([self._failed(f"rejected {secret}"), self._ok()]))
+        text = output.getvalue()
+        self.assertIn("Error             : rejected sk-ant-***", text)
+        self.assertNotIn(secret, text)
+
+    def test_print_cli_reports_whether_any_account_succeeded(self) -> None:
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertFalse(claude.print_cli([self._failed()]))
+            self.assertTrue(claude.print_cli([self._failed(), self._ok()]))
+
+    def test_every_account_failing_exits_non_zero(self) -> None:
+        with mock.patch.object(sys, "argv", ["claude"]), mock.patch.object(
+            claude, "get_claude_usage", return_value=[self._failed()]
+        ), mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                claude.main()
+        self.assertNotEqual(raised.exception.code, 0)
+
+    def test_one_healthy_account_exits_zero(self) -> None:
+        with mock.patch.object(sys, "argv", ["claude"]), mock.patch.object(
+            claude, "get_claude_usage", return_value=[self._failed(), self._ok()]
+        ), mock.patch("sys.stdout", io.StringIO()):
+            claude.main()
 
 
 if __name__ == "__main__":

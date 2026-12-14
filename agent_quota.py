@@ -1668,6 +1668,9 @@ def fetch_all(
     accumulate extra threads.
     """
     provider_browsers = provider_browsers or {}
+    # Publish the deadline for providers that fan out internally (see
+    # common.ACTIVE_PROVIDER_TIMEOUT).
+    common.ACTIVE_PROVIDER_TIMEOUT = timeout
     started_at = time.time()
     pre_existing = _snapshot_updating_markers(providers)
     results: dict[str, list[ProviderStatus]] = {}
@@ -1736,6 +1739,7 @@ def fetch_all(
             )
         ]
 
+    common.ACTIVE_PROVIDER_TIMEOUT = None
     return [status for key in providers for status in results[key]]
 
 
