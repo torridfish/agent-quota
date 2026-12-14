@@ -111,7 +111,7 @@ The backend is desktop-independent; the GNOME extension is one frontend among se
 | **Z.ai** | API token (web JWT or GLM Coding Plan key) | Quota windows and remaining allowance |
 | **Gemini (Antigravity)** | `agy -p /usage` | 5-hour and 7-day windows for Gemini, C/C, and other supported pools |
 | **OpenCode Go** | `opencode auth login`, or several API keys in `go.conf` | 5-hour, 7-day, and 30-day windows per account |
-| **OpenCode Zen** | Browser cookies | Workspace credit balance |
+| **OpenCode Zen** | Browser cookies, or several workspace IDs in `zen.conf` | Workspace credit balance per workspace |
 | **OpenRouter** | Management API key | Credit balance |
 | **DeepSeek** | API key | Prepaid credit balance |
 | **Kimi (Moonshot AI)** | API key | Available balance, including cash/voucher split |
@@ -128,7 +128,7 @@ Pay-as-you-go balances are secondary to subscription windows, but remain first-c
 | Z.ai | Put a web JWT or GLM Coding Plan API key in `~/.config/agent-quota/zai.conf`. |
 | Gemini (Antigravity) | Install the `agy` CLI and run `agy` once to sign in. Optionally, write the plan and user labels in `~/.config/agent-quota/gemini.conf` (see below). |
 | OpenCode Go | Run `opencode auth login` once; the key is read from `~/.local/share/opencode/auth.json`. For several accounts, add keys to `~/.config/agent-quota/go.conf` (see below). |
-| OpenCode Zen | Be logged into [opencode.ai](https://opencode.ai/zen). |
+| OpenCode Zen | Be logged into [opencode.ai](https://opencode.ai/zen). For several workspaces, add IDs to `~/.config/agent-quota/zen.conf` (see below). |
 | OpenRouter | Put a management key in `~/.config/agent-quota/openrouter.conf`. |
 | DeepSeek | Put an API key in `~/.config/agent-quota/deepseek.conf`. |
 | Kimi | Put an API key in `~/.config/agent-quota/moonshot.conf`. |
@@ -285,16 +285,28 @@ A session key that belongs to more than one organization shows the first organiz
 
 Each key becomes its own card. `CLAUDE_TITLE_<n>` is the card title and must be unique; without it the first free `Claude N` is used. With no saved keys the provider keeps the original behaviour and reads the cookies of the signed-in browser. `agent-quota setup`, or **Providers → Claude** in the GNOME settings page, adds, renames and removes these accounts, and the same Show switch, Layout page and card rules as OpenCode Go apply. A card's layout follows the session key, so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing the key gives it a new card.
 
-### OpenCode Zen workspace
+### OpenCode Zen workspaces
 
-If your opencode.ai account has several workspaces, the balance shown is the first one listed by the console API. To pin one:
+Without numbered entries, the balance shown is the workspace selected by `WORKSPACE_ID`, or the first workspace listed by the console API:
 
 ```ini
 # ~/.config/agent-quota/zen.conf
 WORKSPACE_ID=wrk_xxxxxxxxxxxxxxxx
 ```
 
-The balance is cached for 120 seconds per workspace, so the next run after editing the config picks up the change.
+To show several workspaces as separate cards, list numbered workspace IDs. `WORKSPACE_TITLE_<n>` is optional and is shown verbatim; without it the card title is the workspace ID.
+
+```ini
+# ~/.config/agent-quota/zen.conf
+WORKSPACE_ID_1=wrk_xxxxxxxxxxxxxxxx
+WORKSPACE_TITLE_1=Personal
+WORKSPACE_ID_2=wrk_yyyyyyyyyyyyyyyy
+WORKSPACE_TITLE_2=Work (EU)
+```
+
+While signed in at opencode.ai, open https://opencode.ai/console/api/orgs in the browser and read the `id` of each workspace. **Providers → OpenCode Zen** in the GNOME settings page adds, renames and removes these workspaces. Each card uses `zen:<workspace ID>` in the layout and supports the shared Show switch, custom card labels and workspace-scoped hidden pools. To return to the single card, clear every numbered entry. `WORKSPACE_ID` remains the fallback and stays untouched by saves from the editor.
+
+The balance is cached for 120 seconds per workspace. Title IDs and browser selection are part of the cache identity, so an edit fetches again. A failing workspace keeps its error card and does not hide balances from healthy workspaces. Failed requests are retried sooner than successful ones.
 
 ## GNOME popup
 

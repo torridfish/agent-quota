@@ -155,6 +155,13 @@ Field notes:
   cards and Claude session-key account cards, `workspace_id` is the
   credential fingerprint and `identity.key_fingerprint` repeats it, so a
   widget can match cards across restarts even after an account is renamed.
+  A numbered OpenCode Zen workspace uses its raw `wrk_...` workspace ID as
+  `workspace_id`. Its `plan` is the saved `WORKSPACE_TITLE_<n>`, or the
+  workspace ID when no title is saved. `identity.workspace_id` repeats the
+  ID, `identity.account_title` repeats the title, and `source` is `browser`.
+  A workspace keeps its card ID when its title changes or the list is
+  renumbered. With no numbered entries, Zen keeps the bare `zen` card for
+  `WORKSPACE_ID` or the browser default workspace.
   Codex account cards also carry `identity.account: true` and
   `identity.account_title`; Claude account cards carry `source: "session
   key"`. `account_id` and `key_fingerprint` are lifted to the card for
@@ -195,8 +202,11 @@ Field notes:
   fetch applied, not a global default: 60 seconds for most providers, 120 for
   Gemini, OpenCode Go and OpenCode Zen, and 15 for an OpenCode Go entry that
   carries errors. A browser-scoped cache (`claude:firefox.json`) is reported
-  by its own name, and auxiliary caches such as `copilot_user.json` (username
-  metadata, one-hour lifetime) are never used as a card's freshness source.
+  by its own name. Each numbered Zen workspace has its own cache file, named
+  from its workspace ID, title and browser, so a title change fetches again
+  and one workspace's age does not describe another card. Auxiliary caches
+  such as `copilot_user.json` (username metadata, one-hour lifetime) are
+  never used as a card's freshness source.
   `null` when the fetch used no cache at all (it failed before reading or
   writing one). If writing the cache fails, the provider warns once on
   stderr and its freshness uses the fetch time, not the stale mtime of the
