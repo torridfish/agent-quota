@@ -119,13 +119,15 @@ def get_cached_or_fetch(
         data = fetch_func()
 
         # Save to cache.  The payload holds account identities (plan, user,
-        # workspace ids) and, transiently, provider error text, so create the
-        # file private instead of inheriting the process umask.
+        # workspace ids) and, transiently, provider error text, so pin the
+        # file private.  O_CREAT's mode only applies to new files, so an
+        # upgrade must also fix a cache an older release left permissive.
         try:
-            descriptor = os.open(
-                cache_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-            )
-            with os.fdopen(descriptor, 'w') as f:
+            with open(cache_file, 'w') as f:
+                try:
+                    os.fchmod(f.fileno(), 0o600)
+                except (AttributeError, OSError):
+                    pass
                 json.dump(data, f)
         except Exception:
             # Failed to save cache, but we have the data

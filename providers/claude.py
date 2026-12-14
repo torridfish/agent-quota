@@ -60,9 +60,35 @@ MAX_CONCURRENT_ACCOUNT_FETCHES = 4
 MAX_ERROR_LENGTH = 200
 _SESSION_KEY_PATTERN = re.compile(r"sk-ant-[A-Za-z0-9_-]+")
 
+# Total simultaneous account requests across refreshes.  Module level so a
+# --watch refresh cannot exceed the bound while an earlier refresh's workers
+# are still winding down.  Recreate it if MAX_CONCURRENT_ACCOUNT_FETCHES
+# changes at runtime.
+_ACCOUNT_SLOTS = threading.Semaphore(MAX_CONCURRENT_ACCOUNT_FETCHES)
+# Outstanding account fetches by session-key fingerprint.  A refresh reuses one
+# instead of starting a duplicate request for the same credential; a worker
+# removes itself when it finishes.
+_ACCOUNT_FETCHES: dict[str, "_AccountFetch"] = {}
+_ACCOUNT_FETCHES_LOCK = threading.Lock()
+
+
+class _AccountFetch:
+    """One running account fetch, shared by every refresh that wants it."""
+
+    __slots__ = ("done", "outcome", "thread")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.outcome: tuple[str, object] | None = None
+        self.thread: threading.Thread | None = None
+
 
 class _FatalClaudeAuthError(RuntimeError):
     """A rejected session key: retrying the same key cannot succeed."""
+
+
+class _AccountTimeout(RuntimeError):
+    """The per-account deadline expired; stop before making another request."""
 
 
 def _account_deadline() -> float:
@@ -70,15 +96,30 @@ def _account_deadline() -> float:
 
     The fixed default leaves room before agent_quota's 30-second provider
     deadline.  When the orchestrator's deadline is shorter (a caller's
-    ``fetch_all(timeout=...)``), shrink to 70% of it so the finished accounts
-    and their fingerprint-keyed error cards are returned before the generic
-    provider timeout replaces them.
+    ``fetch_all(timeout=...)``), use half of it so the finished accounts and
+    their fingerprint-keyed error cards are returned before the generic
+    provider timeout replaces them.  The result is strictly below every
+    positive outer deadline, including sub-100 ms test budgets.
     """
     deadline = ACCOUNT_FETCH_DEADLINE
     outer = common.ACTIVE_PROVIDER_TIMEOUT
     if isinstance(outer, (int, float)) and not isinstance(outer, bool) and outer > 0:
-        deadline = min(deadline, max(0.1, float(outer) * 0.7))
+        deadline = min(deadline, float(outer) * 0.5)
     return deadline
+
+
+def _budget_timeout(deadline_at: float | None, default: float = 10.0) -> float:
+    """A request timeout that cannot outlive the account's deadline.
+
+    Raises ``_AccountTimeout`` once the budget is spent, so no request starts
+    after the deadline.  A live request is bounded by what is left of it.
+    """
+    if deadline_at is None:
+        return default
+    remaining = deadline_at - time.monotonic()
+    if remaining <= 0:
+        raise _AccountTimeout("timed out")
+    return min(default, remaining)
 
 
 def redact_secret(text: object, secret: str = "") -> str:
@@ -247,12 +288,13 @@ def _fetch_org_usage(
     impersonate: str,
     *,
     fatal_unauthorized: bool = False,
+    deadline_at: float | None = None,
 ) -> tuple[dict, dict]:
     """Account and usage payloads for an authenticated session's organization."""
     account_resp = http.get(
         ACCOUNT_URL,
         headers=BASE_HEADERS,
-        timeout=10,
+        timeout=_budget_timeout(deadline_at),
     )
     if fatal_unauthorized and account_resp.status_code == 401:
         raise _FatalClaudeAuthError(
@@ -266,7 +308,7 @@ def _fetch_org_usage(
     resp = http.get(
         f"https://{CLAUDE_DOMAIN}/api/organizations/{org_id}/usage",
         headers=BASE_HEADERS,
-        timeout=10,
+        timeout=_budget_timeout(deadline_at),
     )
     if fatal_unauthorized and resp.status_code == 401:
         raise _FatalClaudeAuthError(
@@ -343,13 +385,16 @@ def _fetch_claude_usage_uncached(browsers: list[str] | None = None) -> dict:
     raise RuntimeError("Claude authentication failed; " + "; ".join(errors))
 
 
-def _fetch_session_account_usage(session_key: str) -> dict:
+def _fetch_session_account_usage(
+    session_key: str, deadline_at: float | None = None
+) -> dict:
     """Fetch the usage of one saved session-key account.
 
     The session key is the value of the browser's ``sessionKey`` cookie, so it
     authenticates the same API the browser cookies do.  A fresh session is
     warmed up first for Claude's Cloudflare challenge cookie, exactly as the
-    browser-cookie path does.
+    browser-cookie path does.  Every request is bounded by ``deadline_at`` and
+    no attempt starts after it.
     """
     last_error: Exception | None = None
     for _attempt in range(2):
@@ -360,13 +405,13 @@ def _fetch_session_account_usage(session_key: str) -> dict:
                 http.get(
                     f"https://{CLAUDE_DOMAIN}/",
                     headers=BASE_HEADERS,
-                    timeout=10,
+                    timeout=_budget_timeout(deadline_at),
                 )
 
                 orgs_resp = http.get(
                     ORGANIZATIONS_URL,
                     headers=BASE_HEADERS,
-                    timeout=10,
+                    timeout=_budget_timeout(deadline_at),
                 )
                 if orgs_resp.status_code == 401:
                     # Retrying the same key cannot help; one impersonation is
@@ -389,7 +434,11 @@ def _fetch_session_account_usage(session_key: str) -> dict:
                     raise RuntimeError("Claude returned no organizations")
 
                 account_data, usage_data = _fetch_org_usage(
-                    http, org_id, impersonate, fatal_unauthorized=True
+                    http,
+                    org_id,
+                    impersonate,
+                    fatal_unauthorized=True,
+                    deadline_at=deadline_at,
                 )
                 return {
                     "organizations": organizations_data
@@ -399,7 +448,7 @@ def _fetch_session_account_usage(session_key: str) -> dict:
                     "organization_id": org_id,
                     "usage": usage_data if isinstance(usage_data, dict) else {},
                 }
-            except _FatalClaudeAuthError:
+            except (_FatalClaudeAuthError, _AccountTimeout):
                 raise
             except Exception as exc:
                 last_error = exc
@@ -483,6 +532,57 @@ def _error_item(
     }
 
 
+def _run_account_fetch(session_key: str, deadline_at: float) -> tuple[str, object]:
+    """One account's fetch inside a slot, never starting work after deadline."""
+    remaining = deadline_at - time.monotonic()
+    if remaining <= 0:
+        return ("timeout", None)
+    # Waiting for a slot past the deadline is a timeout, not a request that
+    # starts after the refresh already reported this account as failed.
+    if not _ACCOUNT_SLOTS.acquire(timeout=remaining):
+        return ("timeout", None)
+    try:
+        if time.monotonic() >= deadline_at:
+            return ("timeout", None)
+        return ("ok", _fetch_session_account_usage(session_key, deadline_at))
+    except _AccountTimeout:
+        return ("timeout", None)
+    except Exception as exc:
+        return ("error", exc)
+    finally:
+        _ACCOUNT_SLOTS.release()
+
+
+def _run_fetch_thread(
+    session_key: str, deadline_at: float, fetch: _AccountFetch
+) -> None:
+    try:
+        outcome = _run_account_fetch(session_key, deadline_at)
+    except BaseException as exc:  # never leave a waiter without an outcome
+        outcome = ("error", exc)
+    with _ACCOUNT_FETCHES_LOCK:
+        fetch.outcome = outcome
+        fingerprint = key_fingerprint(session_key)
+        if _ACCOUNT_FETCHES.get(fingerprint) is fetch:
+            del _ACCOUNT_FETCHES[fingerprint]
+    fetch.done.set()
+
+
+def _start_account_fetch_locked(
+    session_key: str, deadline_at: float
+) -> _AccountFetch:
+    """Start one account fetch; the caller holds _ACCOUNT_FETCHES_LOCK."""
+    fetch = _AccountFetch()
+    _ACCOUNT_FETCHES[key_fingerprint(session_key)] = fetch
+    fetch.thread = threading.Thread(
+        target=_run_fetch_thread,
+        args=(session_key, deadline_at, fetch),
+        daemon=True,
+    )
+    fetch.thread.start()
+    return fetch
+
+
 def _fetch_session_usages_uncached(accounts: list[dict] | None = None) -> list[dict]:
     """Fetch every saved account concurrently, under one internal deadline.
 
@@ -490,6 +590,10 @@ def _fetch_session_usages_uncached(accounts: list[dict] | None = None) -> list[d
     deadline.  An account that has not finished when the deadline expires keeps
     its card as a timeout error with its fingerprint, so the popup never loses
     the fingerprint-keyed cards to the orchestrator's generic timeout status.
+
+    Concurrency is shared across refreshes: an outstanding fetch of the same
+    credential is reused, and every worker stops at its deadline before making
+    another request, so a later refresh cannot accumulate blocked requests.
     """
     accounts = accounts if accounts is not None else load_claude_accounts()
     titles = claude_account_titles(accounts)
@@ -498,50 +602,41 @@ def _fetch_session_usages_uncached(accounts: list[dict] | None = None) -> list[d
     entries = list(zip(accounts, titles, workspace_ids, fingerprints))
 
     deadline_seconds = _account_deadline()
-    results: dict[int, dict] = {}
-    lock = threading.Lock()
-    slots = threading.Semaphore(MAX_CONCURRENT_ACCOUNT_FETCHES)
+    deadline_at = time.monotonic() + deadline_seconds
+    timeout_label = f"timed out after {deadline_seconds:g}s"
 
-    def run(
-        index: int,
-        account: dict,
-        title: str,
-        workspace_id: str,
-        fingerprint: str,
-    ) -> None:
-        with slots:
-            try:
-                fetched = _fetch_session_account_usage(account["key"])
-            except Exception as exc:
-                item = _error_item(
-                    exc, str(account["key"]), title, workspace_id, fingerprint
+    pending: dict[int, _AccountFetch] = {}
+    with _ACCOUNT_FETCHES_LOCK:
+        for index, (account, _title, _workspace_id, fingerprint) in enumerate(entries):
+            fetch = _ACCOUNT_FETCHES.get(fingerprint)
+            if fetch is None:
+                fetch = _start_account_fetch_locked(
+                    str(account["key"]), deadline_at
                 )
-            else:
-                item = _usage_item(fetched, title, workspace_id, fingerprint)
-        with lock:
-            results[index] = item
+            pending[index] = fetch
 
-    # Daemon threads: a stalled request that outlives the deadline must never
-    # keep the CLI alive after the deadline statuses have been returned.
-    threads = [
-        threading.Thread(target=run, args=(index, *entry), daemon=True)
-        for index, entry in enumerate(entries)
-    ]
-    for thread in threads:
-        thread.start()
-    deadline = time.monotonic() + deadline_seconds
-    for thread in threads:
-        thread.join(max(0.0, deadline - time.monotonic()))
-
-    with lock:
-        completed = dict(results)
+    outcomes: dict[int, tuple[str, object]] = {}
+    for index, fetch in pending.items():
+        remaining = max(0.0, deadline_at - time.monotonic())
+        if fetch.done.wait(remaining) and fetch.outcome is not None:
+            outcomes[index] = fetch.outcome
 
     usages: list[dict] = []
     for index, (account, title, workspace_id, fingerprint) in enumerate(entries):
-        item = completed.get(index)
-        if item is None:
+        outcome = outcomes.get(index)
+        if outcome is None or outcome[0] == "timeout":
             item = _error_item(
-                f"timed out after {deadline_seconds:g}s",
+                timeout_label,
+                str(account["key"]),
+                title,
+                workspace_id,
+                fingerprint,
+            )
+        elif outcome[0] == "ok":
+            item = _usage_item(outcome[1], title, workspace_id, fingerprint)
+        else:
+            item = _error_item(
+                outcome[1],
                 str(account["key"]),
                 title,
                 workspace_id,

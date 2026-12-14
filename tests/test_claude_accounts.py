@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -581,10 +582,24 @@ class ClaudeErrorRedactionTests(unittest.TestCase):
 
 
 class ClaudeConcurrencyTests(unittest.TestCase):
-    def _accounts(self):
+    def tearDown(self) -> None:
+        # Account fetches are shared across calls.  Wait for workers a test
+        # released, so the next test neither reuses one nor misses a slot.
+        lock = getattr(claude, "_ACCOUNT_FETCHES_LOCK", None)
+        fetches = getattr(claude, "_ACCOUNT_FETCHES", None)
+        if lock is None or fetches is None:
+            return
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with lock:
+                if not fetches:
+                    break
+            time.sleep(0.01)
+
+    def _accounts(self, prefix: str = "k") -> list[dict]:
         return [
-            {"key": "k1", "title": "One", "index": 1},
-            {"key": "k2", "title": "Two", "index": 2},
+            {"key": f"{prefix}1", "title": "One", "index": 1},
+            {"key": f"{prefix}2", "title": "Two", "index": 2},
         ]
 
     def _usage(self, percent: float = 10) -> dict:
@@ -596,10 +611,11 @@ class ClaudeConcurrencyTests(unittest.TestCase):
         }
 
     def test_a_stalled_account_does_not_hide_a_finished_one(self) -> None:
+        accounts = self._accounts("stalled-")
         release = threading.Event()
 
-        def fetch(key: str) -> dict:
-            if key == "k2":
+        def fetch(key: str, _deadline_at=None) -> dict:
+            if key == "stalled-2":
                 release.wait(5)
             return self._usage()
 
@@ -608,7 +624,7 @@ class ClaudeConcurrencyTests(unittest.TestCase):
             with mock.patch.object(
                 claude, "_fetch_session_account_usage", side_effect=fetch
             ), mock.patch.object(claude, "ACCOUNT_FETCH_DEADLINE", 0.5):
-                usages = claude._fetch_session_usages_uncached(self._accounts())
+                usages = claude._fetch_session_usages_uncached(accounts)
         finally:
             release.set()
         self.assertLess(time.monotonic() - started, 3.0)
@@ -616,24 +632,27 @@ class ClaudeConcurrencyTests(unittest.TestCase):
         self.assertNotIn("_error", usages[0])
         self.assertIn("timed out", usages[1]["_error"]["message"])
         self.assertEqual(
-            usages[1]["identity"]["workspace_id"], claude.key_fingerprint("k2")
+            usages[1]["identity"]["workspace_id"],
+            claude.key_fingerprint("stalled-2"),
         )
         self.assertEqual(
-            usages[1]["identity"]["key_fingerprint"], claude.key_fingerprint("k2")
+            usages[1]["identity"]["key_fingerprint"],
+            claude.key_fingerprint("stalled-2"),
         )
 
     def test_accounts_are_fetched_concurrently(self) -> None:
+        accounts = self._accounts("concurrent-")
         # The barrier deadlocks into errors if the fetches run one by one.
         barrier = threading.Barrier(2, timeout=5)
 
-        def fetch(_key: str) -> dict:
+        def fetch(_key: str, _deadline_at=None) -> dict:
             barrier.wait()
             return self._usage()
 
         with mock.patch.object(
             claude, "_fetch_session_account_usage", side_effect=fetch
         ):
-            usages = claude._fetch_session_usages_uncached(self._accounts())
+            usages = claude._fetch_session_usages_uncached(accounts)
         self.assertEqual(len(usages), 2)
         self.assertTrue(all("_error" not in usage for usage in usages))
 
@@ -645,7 +664,12 @@ class ClaudeConcurrencyTests(unittest.TestCase):
 
     def test_the_internal_deadline_follows_a_shorter_outer_deadline(self) -> None:
         with mock.patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", 2.0):
-            self.assertEqual(claude._account_deadline(), 1.4)
+            self.assertEqual(claude._account_deadline(), 1.0)
+        # The original 50 ms reproduction: the internal deadline stays
+        # strictly below even a sub-100 ms outer timeout.
+        with mock.patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", 0.05):
+            self.assertEqual(claude._account_deadline(), 0.025)
+            self.assertLess(claude._account_deadline(), 0.05)
         with mock.patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", None):
             self.assertEqual(claude._account_deadline(), claude.ACCOUNT_FETCH_DEADLINE)
         with mock.patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", 60.0):
@@ -655,10 +679,11 @@ class ClaudeConcurrencyTests(unittest.TestCase):
     def test_a_short_outer_deadline_keeps_both_fingerprint_cards(self) -> None:
         import agent_quota
 
+        accounts = self._accounts("outer-")
         release = threading.Event()
 
-        def fetch(key: str) -> dict:
-            if key == "k2":
+        def fetch(key: str, _deadline_at=None) -> dict:
+            if key == "outer-2":
                 release.wait(10)
             return self._usage()
 
@@ -674,7 +699,7 @@ class ClaudeConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp, \
                     mock.patch.object(common, "CACHE_DIR", Path(tmp)), \
                     mock.patch.object(
-                        claude, "load_claude_accounts", return_value=self._accounts()
+                        claude, "load_claude_accounts", return_value=accounts
                     ), mock.patch.object(
                         claude, "_fetch_session_account_usage", side_effect=fetch
                     ):
@@ -685,11 +710,110 @@ class ClaudeConcurrencyTests(unittest.TestCase):
             release.set()
         self.assertEqual(
             [status.workspace_id for status in statuses],
-            [claude.key_fingerprint("k1"), claude.key_fingerprint("k2")],
+            [claude.key_fingerprint("outer-1"), claude.key_fingerprint("outer-2")],
         )
         self.assertEqual(statuses[0].state, "ok")
         self.assertEqual(statuses[1].state, "net_err")
         self.assertIn("timed out", statuses[1].error)
+
+    def test_the_original_50ms_deadline_keeps_the_healthy_card(self) -> None:
+        import agent_quota
+
+        accounts = self._accounts("tiny-")
+        release = threading.Event()
+
+        def fetch(key: str, _deadline_at=None) -> dict:
+            if key == "tiny-2":
+                release.wait(10)
+            return self._usage()
+
+        provider = _Provider(
+            name="Claude",
+            mode="usage",
+            fetch=agent_quota._fetch_claude,
+            adapt=lambda item: [Metric("5h", "90%", 90, is_remaining=True)],
+            plan=lambda item: item["identity"]["plan"],
+            user=lambda item: "Unknown",
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(common, "CACHE_DIR", Path(tmp)), \
+                    mock.patch.object(
+                        claude, "load_claude_accounts", return_value=accounts
+                    ), mock.patch.object(
+                        claude, "_fetch_session_account_usage", side_effect=fetch
+                    ):
+                statuses = agent_quota.fetch_all(
+                    {"claude": provider}, None, timeout=0.05
+                )
+        finally:
+            release.set()
+        self.assertEqual(
+            [(status.workspace_id, status.state) for status in statuses],
+            [
+                (claude.key_fingerprint("tiny-1"), "ok"),
+                (claude.key_fingerprint("tiny-2"), "net_err"),
+            ],
+        )
+
+    def test_queued_accounts_never_start_after_the_deadline(self) -> None:
+        accounts = [
+            {"key": f"queued-{index}", "title": f"Q{index}", "index": index + 1}
+            for index in range(6)
+        ]
+        started: list[str] = []
+        release = threading.Event()
+
+        def fetch(key: str, _deadline_at=None) -> dict:
+            started.append(key)
+            release.wait(5)
+            return self._usage()
+
+        try:
+            # Keep the mock active while the released slots open: a queued
+            # account must not use them after its deadline.
+            with mock.patch.object(
+                claude, "_fetch_session_account_usage", side_effect=fetch
+            ), mock.patch.object(claude, "ACCOUNT_FETCH_DEADLINE", 0.2):
+                usages = claude._fetch_session_usages_uncached(accounts)
+                self.assertEqual(len(usages), 6)
+                self.assertEqual(
+                    len(started), claude.MAX_CONCURRENT_ACCOUNT_FETCHES
+                )
+                release.set()
+                time.sleep(0.2)
+                self.assertEqual(
+                    len(started), claude.MAX_CONCURRENT_ACCOUNT_FETCHES
+                )
+        finally:
+            release.set()
+
+    def test_repeated_refreshes_do_not_accumulate_requests(self) -> None:
+        accounts = [
+            {"key": f"refresh-{index}", "title": f"R{index}", "index": index + 1}
+            for index in range(6)
+        ]
+        started: list[str] = []
+        release = threading.Event()
+
+        def fetch(key: str, _deadline_at=None) -> dict:
+            started.append(key)
+            release.wait(5)
+            return self._usage()
+
+        try:
+            with mock.patch.object(
+                claude, "_fetch_session_account_usage", side_effect=fetch
+            ), mock.patch.object(claude, "ACCOUNT_FETCH_DEADLINE", 0.2):
+                first = claude._fetch_session_usages_uncached(accounts)
+                second = claude._fetch_session_usages_uncached(accounts)
+            self.assertEqual(len(first), 6)
+            self.assertEqual(len(second), 6)
+            # The second refresh reuses the outstanding fetches and shares the
+            # slot limit; it cannot add another wave of blocked requests.
+            self.assertEqual(len(started), claude.MAX_CONCURRENT_ACCOUNT_FETCHES)
+        finally:
+            release.set()
 
     def test_a_rejected_key_is_not_retried_for_every_impersonation(self) -> None:
         calls: list[str] = []
@@ -719,6 +843,21 @@ class ClaudeConcurrencyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "401"):
                 claude._fetch_session_account_usage("k1")
         self.assertEqual(calls.count(claude.ORGANIZATIONS_URL), 1)
+
+
+class ClaudeCachePermissionTests(unittest.TestCase):
+    def test_rewriting_an_existing_permissive_cache_makes_it_private(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache = cache_dir / "claude-accounts.json"
+            cache.write_text("[]", encoding="utf-8")
+            os.chmod(cache, 0o664)
+            with mock.patch.object(common, "CACHE_DIR", cache_dir):
+                common.get_cached_or_fetch(
+                    "claude-accounts", lambda: [{"workspace_id": "x"}], ttl=0
+                )
+            mode = cache.stat().st_mode
+        self.assertEqual(mode & 0o777, 0o600)
 
 
 class ClaudeCliTests(unittest.TestCase):
