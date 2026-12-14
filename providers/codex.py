@@ -83,14 +83,10 @@ ACCOUNTS_REQUEST_ATTEMPTS = 3
 ACCOUNTS_FETCH_WORKERS = 4
 ACCOUNTS_DEADLINE_SECONDS = 24.0
 ACCOUNTS_POLL_SECONDS = 0.05
-
-
-class _TokenRejected(RuntimeError):
-    """The ChatGPT backend refused the access token (HTTP 401)."""
-
-
-class _FatalAccountError(RuntimeError):
-    """Account error that retries cannot fix (rejected or expired tokens)."""
+# An in-flight rotation is allowed to finish (and persist) after the list
+# deadline; the deadline check inside the refresh path means it always fits
+# inside its own reserve, so this is only a safety margin.
+ACCOUNTS_REFRESH_GRACE_SECONDS = 2.0
 
 
 def load_codex_accounts(config_path=None):
@@ -117,6 +113,30 @@ class _FatalAccountError(_SafeError):
 
 class _RefreshRejected(_SafeError):
     """The OAuth exchange rejected the refresh token (HTTP 4xx)."""
+
+
+class _RefreshTracker:
+    """Counts refresh attempts so the caller can wait out one in flight."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self._idle = threading.Event()
+        self._idle.set()
+
+    def begin(self) -> None:
+        with self._lock:
+            self._active += 1
+            self._idle.clear()
+
+    def end(self) -> None:
+        with self._lock:
+            self._active -= 1
+            if self._active <= 0:
+                self._idle.set()
+
+    def wait(self, timeout: float) -> bool:
+        return self._idle.wait(max(0.0, timeout))
 
 
 def _exchange_refresh_token(refresh_token: str) -> tuple[str, str]:
@@ -218,7 +238,12 @@ def _safe_request_error(error: Exception) -> str:
     return "network error"
 
 
-def _fetch_codex_account_usage_uncached(account: dict) -> tuple[dict, dict]:
+def _fetch_codex_account_usage_uncached(
+    account: dict,
+    *,
+    deadline: float | None = None,
+    refreshing: "_RefreshTracker | None" = None,
+) -> tuple[dict, dict]:
     """Fetch usage for one saved Codex account (one access token).
 
     Returns the usage payload and the credentials actually used, so the cache
@@ -266,8 +291,12 @@ def _fetch_codex_account_usage_uncached(account: dict) -> tuple[dict, dict]:
                     "refresh token is saved. Sign in again and paste fresh "
                     "tokens into codex.conf."
                 ) from None
+            if refreshing is not None:
+                refreshing.begin()
             try:
-                updated = refresh_saved_account(account, _exchange_refresh_token)
+                updated = refresh_saved_account(
+                    account, _exchange_refresh_token, deadline=deadline
+                )
             except (_SafeError, CodexAccountError) as error:
                 # Both types carry a controlled message (never transport text,
                 # never a token).
@@ -277,6 +306,9 @@ def _fetch_codex_account_usage_uncached(account: dict) -> tuple[dict, dict]:
                 raise _FatalAccountError(
                     "Codex token refresh failed"
                 ) from None
+            finally:
+                if refreshing is not None:
+                    refreshing.end()
             if updated is None:
                 raise _FatalAccountError(
                     "The Codex account was removed from codex.conf while its "
@@ -400,15 +432,26 @@ def _fetch_account_results(accounts: list[dict]) -> list[object]:
     pending: Queue[int] = Queue()
     for index in range(len(accounts)):
         pending.put(index)
+    refreshing = _RefreshTracker()
+    deadline = time.monotonic() + ACCOUNTS_DEADLINE_SECONDS
 
     def worker() -> None:
         while True:
+            # A worker that wakes after the deadline must not start another
+            # request: the caller is already building timeout cards, and an
+            # overlapping invocation must not exceed the concurrency budget.
+            if time.monotonic() >= deadline:
+                return
             try:
                 index = pending.get_nowait()
             except Empty:
                 return
+            if time.monotonic() >= deadline:
+                return
             try:
-                results[index] = _fetch_codex_account_usage_uncached(accounts[index])
+                results[index] = _fetch_codex_account_usage_uncached(
+                    accounts[index], deadline=deadline, refreshing=refreshing
+                )
             except Exception as error:
                 results[index] = error
 
@@ -418,9 +461,13 @@ def _fetch_account_results(accounts: list[dict]) -> list[object]:
     ]
     for thread in threads:
         thread.start()
-    deadline = time.monotonic() + ACCOUNTS_DEADLINE_SECONDS
     while time.monotonic() < deadline and any(item is None for item in results):
         time.sleep(ACCOUNTS_POLL_SECONDS)
+    # Never return timeout cards while an OAuth exchange is in flight: the
+    # refresh path only starts one that fits before the deadline, and this
+    # wait makes the one-shot CLI (or the GNOME subprocess) see the persisted
+    # rotation instead of exiting mid-exchange.
+    refreshing.wait(ACCOUNTS_REFRESH_GRACE_SECONDS)
     return results
 
 

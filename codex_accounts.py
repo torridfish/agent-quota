@@ -32,6 +32,7 @@ curl_cffi dependency: the GNOME settings server bundles it too.
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 from go_accounts import (  # noqa: F401  (re-exported helpers)
@@ -54,8 +55,13 @@ class CodexAccountError(Exception):
     """A controlled account-file error that is safe to show to the user.
 
     The provider only echoes this type (and its own controlled errors) into a
-    card error or the cache; anything else becomes a generic message.
+    card error or the cache; anything else becomes a generic message.  Never
+    build one of these from an arbitrary exception's text.
     """
+
+
+class CodexRefreshDeferred(CodexAccountError):
+    """The refresh was not started because the caller's deadline was too near."""
 # Canonical indexes are 1, 2, ...; an unnumbered hand-written line is account 1
 # (the same rule as go.conf, so a single-account file never loses its token).
 ACCESS_TOKEN_RE = re.compile(r"^CODEX_ACCESS_TOKEN(?:_([1-9]\d*))?$")
@@ -75,6 +81,11 @@ ANY_ACCOUNT_KEY_RE = re.compile(
 ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:@+=-]{1,64}$")
 MAX_ACCOUNTS = 10
 MAX_TITLE_LENGTH = 40
+# A refresh must be able to finish before the caller's deadline: the OAuth
+# exchange allows 15 s and the atomic write needs a little room.  The provider
+# passes its absolute deadline; a refresh that cannot fit is deferred before
+# the single-use token is spent.
+REFRESH_RESERVE_SECONDS = 16.0
 
 
 def accounts_from_values(values: dict[str, str]) -> list[dict]:
@@ -475,8 +486,78 @@ def _same_tokens(saved: dict, account: dict) -> bool:
     )
 
 
+def _field_key(
+    values: dict[str, str], pattern: re.Pattern[str], index: int, *, require_value: bool = True
+) -> str | None:
+    """The key spelling that supplies one field of an account at `index`.
+
+    `parse_conf` keeps the first appearance order of the file, and the loader
+    takes the first truthy spelling, so this is the line a targeted update
+    must rewrite.  Hand-written files may use the unnumbered form (account 1)
+    or sparse indexes.
+    """
+    for key, value in values.items():
+        match = pattern.match(key)
+        if not match or int(match.group(1) or 1) != index:
+            continue
+        if require_value and not value:
+            continue
+        return key
+    return None
+
+
+def _refresh_keys(values: dict[str, str], index: int) -> tuple[str, str]:
+    """The access-token and refresh-token lines of one saved account."""
+    access_key = _field_key(values, ACCESS_TOKEN_RE, index)
+    refresh_key = _field_key(values, REFRESH_TOKEN_RE, index)
+    if access_key is None or refresh_key is None:
+        raise CodexAccountError(
+            "the Codex account could not be located in codex.conf"
+        )
+    return access_key, refresh_key
+
+
+def _render_refreshed_conf(
+    text: str,
+    values: dict[str, str],
+    index: int,
+    access_token: str,
+    refresh_token: str,
+    stable_id: str,
+) -> str:
+    """Rewrite ONLY the target account's token and id lines.
+
+    Automatic refresh must not renumber other accounts or remove sparse or
+    unnumbered entries a hand-written file may hold; that is reserved for an
+    explicit account save (see ``_render_conf``).  Everything else is left
+    byte-for-byte as it was.
+    """
+    access_key, refresh_key = _refresh_keys(values, index)
+    id_key = _field_key(values, STABLE_ID_RE, index, require_value=False)
+    updates = {
+        access_key: access_token,
+        refresh_key: refresh_token,
+        id_key or f"CODEX_ID_{index}": stable_id,
+    }
+    for key, value in updates.items():
+        try:
+            check_secret_value(value)
+        except ValueError:
+            # The value may be a token returned by the exchange; never repeat
+            # it in the error text.
+            raise CodexAccountError(
+                "the refreshed Codex credentials could not be saved"
+            ) from None
+        text = upsert_secret_value(text, key, value)
+    return text
+
+
 def refresh_saved_account(
-    account: dict, exchange, config_path: Path | None = None
+    account: dict,
+    exchange,
+    config_path: Path | None = None,
+    *,
+    deadline: float | None = None,
 ) -> dict | None:
     """Refresh one saved account under the credential-file lock, then persist it.
 
@@ -485,14 +566,13 @@ def refresh_saved_account(
     credential-file lock is held, so two processes (CLI and GNOME) can never
     exchange the same single-use refresh token at the same time.
 
-    A refresh is a targeted update: the credential and id lines of one account
-    change, and every other row is preserved as it is.  The replacement text
-    is rendered and checked BEFORE the exchange, so a malformed unrelated row
-    (an over-long hand-written title, a value the writer cannot represent)
-    aborts the refresh while the single-use refresh token is still valid.  The
-    editor's whole-list validation is deliberately not used here: it would
-    reject rows the provider can safely keep, after the exchange had already
-    consumed the old token.
+    A refresh is a targeted update: only the target account's access token,
+    refresh token and immutable id lines change, at the account's existing
+    index.  Every other row is preserved as it is; whole-list renumbering and
+    stale-line removal stay in explicit saves.  The lines to rewrite are
+    located BEFORE the exchange, and an exchange that cannot finish before
+    `deadline` (absolute, from time.monotonic) is not started at all, so a
+    single-use refresh token is never spent on a write that cannot happen.
 
     The lock is taken before the file is read.  When another process already
     replaced the tokens, its saved values are returned without an exchange.
@@ -517,36 +597,43 @@ def refresh_saved_account(
         if not target["refresh_token"]:
             result["account"] = target
             return text
+        # Locate the lines now, before anything is spent.
+        _refresh_keys(values, target["index"])
+        if deadline is not None and deadline - time.monotonic() < REFRESH_RESERVE_SECONDS:
+            raise CodexRefreshDeferred(
+                "Codex account refresh was deferred because the fetch "
+                "deadline was reached"
+            )
         # The id the card rendered with must survive the rotation.
         stable_id = str(target.get("id") or "") or key_fingerprint(
             _account_secret(target)
         )
-        updated_accounts = [
-            dict(item, id=stable_id) if item is target else item for item in saved
-        ]
-        # Dry run: this raises now (before the exchange) when an unrelated row
-        # cannot be written back, so a live single-use token is never spent on
-        # a file the writer would reject afterwards.
-        _render_conf(text, values, updated_accounts)
         access_token, refresh_token = exchange(target["refresh_token"])
         updated = dict(target, key=access_token, id=stable_id)
         if refresh_token:
             updated["refresh_token"] = refresh_token
-        result["account"] = updated
-        return _render_conf(
+        new_text = _render_refreshed_conf(
             text,
             values,
-            [updated if item is target else item for item in saved],
+            target["index"],
+            access_token,
+            updated["refresh_token"],
+            stable_id,
         )
+        result["account"] = updated
+        return new_text
 
     try:
         edit_secret_file(path, edit)
     except CodexAccountError:
         raise
-    except (ValueError, OSError) as error:
-        # Messages from the credential writer and the line rules are
-        # controlled and contain no token value.
-        raise CodexAccountError(str(error)) from None
+    except (ValueError, OSError):
+        # A credential writer, line-rule or exchange-callback error of an
+        # unexpected type may carry request data; the message is fixed and
+        # never derived from the exception.
+        raise CodexAccountError(
+            "the Codex credential file could not be updated after the refresh"
+        ) from None
     return result["account"]
 
 
