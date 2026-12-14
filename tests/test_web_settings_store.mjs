@@ -2459,6 +2459,133 @@ test('saveGoAccounts keeps the entries when go.conf was unreadable before the sa
     assert.deepEqual(state.settings['hidden-accounts'], ['go:Lab']);
 });
 
+// A server model for write-ordering tests: GET /api/state answers with the
+// state as of the moment the read starts, and each successful write updates
+// that state, so a read is stale exactly when it started before the write.
+function installMirroredServer({
+    serverState, delay = () => 0, fail = () => false, stateDelay = 0,
+} = {}) {
+    const log = {stateReads: 0, maxActive: 0, active: 0, started: [], finished: []};
+    globalThis.fetch = async (path, {body = null} = {}) => {
+        const payload = body ? JSON.parse(body) : null;
+        if (path === '/api/state') {
+            log.stateReads += 1;
+            const snapshot = structuredClone(serverState);
+            await new Promise(resolve => setTimeout(resolve, stateDelay));
+            return {ok: true, json: async () => snapshot};
+        }
+        const entry = {path, payload};
+        log.started.push(entry);
+        log.active += 1;
+        log.maxActive = Math.max(log.maxActive, log.active);
+        await new Promise(resolve => setTimeout(resolve, delay(path, payload)));
+        log.active -= 1;
+        log.finished.push(entry);
+        if (fail(path, payload))
+            return {ok: false, status: 400, json: async () => ({error: 'rejected'})};
+        if (path === '/api/settings') {
+            serverState.settings[payload.key] = payload.value;
+            return {ok: true, json: async () => ({key: payload.key, value: payload.value})};
+        }
+        if (path === '/api/settings/batch') {
+            Object.assign(serverState.settings, payload.settings);
+            return {ok: true, json: async () => ({settings: payload.settings})};
+        }
+        if (path === '/api/secret') {
+            serverState.secrets[payload.provider] = Boolean(payload.value.trim());
+            return {ok: true, json: async () => ({configured: serverState.secrets[payload.provider]})};
+        }
+        if (path === '/api/go-accounts') {
+            const accounts = mirroredAccounts(serverState.goAccounts ?? [], payload.accounts ?? []);
+            serverState.goAccounts = accounts;
+            return {ok: true, json: async () => ({accounts: structuredClone(accounts)})};
+        }
+        return {ok: true, json: async () => ({ok: true})};
+    };
+    return log;
+}
+
+// The account list after a replace-all write: a kept entry keeps its title
+// unless the write renamed it, and a new entry uses the title it carried.
+function mirroredAccounts(current, entries) {
+    return entries.map((entry, position) => {
+        const kept = current.find(account => account.index === entry.index);
+        const title = entry.title || kept?.title || entry.key?.slice(0, 8) || `Account ${position + 1}`;
+        return {index: position + 1, title, workspaceId: title};
+    });
+}
+
+function goAccountsNamed(titles) {
+    return titles.map((title, position) => ({index: position + 1, title, workspaceId: title}));
+}
+
+const workspaceIds = () => (state.data.goAccounts ?? []).map(account => account.workspaceId);
+
+// Issue #49 scenario A: the Show toggle's settings write fails and arms a
+// reload while the account save is still in flight.  The server reads go.conf
+// before that save lands, so the reload carries the old list.
+test('an account save behind a failing settings write is not overwritten by its reload', async () => {
+    const accounts = goAccountsNamed(['A', 'B', 'C']);
+    const log = installMirroredServer({
+        serverState: goData({'hidden-accounts': ['go:B']}, structuredClone(accounts)),
+        delay: path => (path === '/api/go-accounts' ? 40 : 20),
+        fail: path => path === '/api/settings',
+        stateDelay: 40,
+    });
+    hydrate(goData({'hidden-accounts': ['go:B']}, accounts));
+    const showing = store.toggleAccount('go', 'B', true).catch(() => {});
+    // Remove C while the Show write is still in flight.
+    const removing = store.saveGoAccounts(
+        [{index: 1, title: 'A'}, {index: 2, title: 'B'}],
+        accounts.map(account => ({index: account.index, title: account.title})),
+    ).catch(() => {});
+    await Promise.all([showing, removing]);
+    await sleep(120);
+    assert.deepEqual(workspaceIds(), ['A', 'B'], 'the saved list was not overwritten');
+    assert.equal(log.maxActive, 1, 'account and settings writes are serialized');
+});
+
+// A state read that already started cannot be applied after the save it
+// predates; it is dropped and retried once the queue is idle.
+test('a state read in flight when an account save starts is discarded, then retried', async () => {
+    const accounts = goAccountsNamed(['A', 'B', 'C']);
+    const log = installMirroredServer({
+        serverState: goData({}, structuredClone(accounts)),
+        delay: path => (path === '/api/go-accounts' ? 5 : 0),
+        fail: (path, payload) => path === '/api/settings' && payload.key === 'bad',
+        stateDelay: 80,
+    });
+    hydrate(goData({}, accounts));
+    await saveChange({settings: {bad: 1}});
+    assert.equal(log.stateReads, 1, 'the failed write started a re-read');
+    const saving = store.saveGoAccounts(
+        [{index: 1, title: 'A'}, {index: 2, title: 'B'}],
+        accounts.map(account => ({index: account.index, title: account.title})),
+    );
+    assert.deepEqual((await saving).map(account => account.workspaceId), ['A', 'B']);
+    await sleep(200);
+    assert.ok(log.stateReads >= 2, 'the stale re-read was retried');
+    assert.deepEqual(workspaceIds(), ['A', 'B']);
+});
+
+// saveSecret has the same shape: a stale re-read used to restore the old
+// "not configured" answer after the secret had been saved.
+test('a state read in flight when a secret save starts is discarded, then retried', async () => {
+    const accounts = goAccountsNamed(['A']);
+    const log = installMirroredServer({
+        serverState: goData({}, structuredClone(accounts)),
+        fail: (path, payload) => path === '/api/settings' && payload.key === 'bad',
+        stateDelay: 80,
+    });
+    hydrate(goData({}, accounts));
+    await saveChange({settings: {bad: 1}});
+    assert.equal(log.stateReads, 1);
+    assert.equal(await store.saveSecret('claude', 'token', 'new-token'), true);
+    await sleep(200);
+    assert.ok(log.stateReads >= 2, 'the stale re-read was retried');
+    assert.equal(state.data.secrets.claude, true);
+});
+
 test('layoutCardKeys changes when a rename keeps the go card id', () => {
     hydrate(goData());
     const before = layoutCardKeys();

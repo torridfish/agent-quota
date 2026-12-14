@@ -1356,7 +1356,11 @@ class App:
             data, problem = self._read_config()
             config_error = self._classify_config_error(data is not None or problem is not None, problem)
         try:
-            go_accounts = self.secrets.go_accounts()
+            # /api/go-accounts writes under WRITE_LOCK; taking it here keeps this
+            # snapshot from returning the list just before such a write lands.
+            # (The page also drops reads older than its own save, see store.js.)
+            with WRITE_LOCK:
+                go_accounts = self.secrets.go_accounts()
             go_accounts_error = None
         except CredentialFileError as error:
             go_accounts = []
