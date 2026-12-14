@@ -440,28 +440,50 @@ def _group_pool_prefixes(groups: list[dict]) -> list[str]:
     unknown_bases = Counter(
         _short_group_name(name) for name in names if _known_quota_pool(name) is None
     )
-    expanded = Counter()
-    for name in names:
-        if _known_quota_pool(name) is None and unknown_bases[_short_group_name(name)] > 1:
-            expanded[" ".join(name.split()) or "Quota"] += 1
 
-    seen: Counter[str] = Counter()
-    prefixes: list[str] = []
+    # Candidate pool name per group, and whether it may be given a counter.
+    # A known alias always keeps its canonical name, even when two groups map
+    # to it (those groups share one pool by design).
+    candidates: list[tuple[str, bool]] = []
     for name in names:
         alias = _known_quota_pool(name)
         if alias is not None:
-            prefixes.append(alias)
+            candidates.append((alias, False))
             continue
         base = _short_group_name(name)
-        if unknown_bases[base] <= 1:
-            prefixes.append(base)
-            continue
-        full = " ".join(name.split()) or "Quota"
-        if expanded[full] > 1:
-            seen[full] += 1
-            prefixes.append(f"{full}#{seen[full]}")
+        if unknown_bases[base] > 1:
+            candidates.append((" ".join(name.split()) or "Quota", True))
         else:
-            prefixes.append(full)
+            candidates.append((base, True))
+
+    # A literal name that appears once is reserved: generating `Premium#1` for
+    # two identical titles must not duplicate a third group literally named
+    # `Premium#1` (the renderers key cards by the raw pool name, so a
+    # duplicate would be indistinguishable).
+    reserved = {
+        name for name, count in Counter(name for name, _ in candidates).items()
+        if count == 1
+    }
+    allocated: set[str] = set()
+    seen: Counter[str] = Counter()
+    prefixes: list[str] = []
+    for name, dedupe in candidates:
+        if not dedupe:
+            prefixes.append(name)
+            continue
+        occurrences = sum(1 for other, may_number in candidates
+                          if may_number and other == name)
+        if occurrences == 1:
+            prefixes.append(name)
+            continue
+        number = seen[name] + 1
+        candidate = f"{name}#{number}"
+        while candidate in reserved or candidate in allocated:
+            number += 1
+            candidate = f"{name}#{number}"
+        seen[name] = number
+        allocated.add(candidate)
+        prefixes.append(candidate)
     return prefixes
 
 

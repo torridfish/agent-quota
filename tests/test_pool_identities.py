@@ -122,9 +122,6 @@ class PoolIdentityTests(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class GroupNameCollisionTests(unittest.TestCase):
     """Two source groups must never share one pool identity (brief P2-3)."""
@@ -165,6 +162,23 @@ class GroupNameCollisionTests(unittest.TestCase):
             ["Premium#1", "Premium#2"],
         )
 
+    def test_generated_counters_skip_literal_group_names(self) -> None:
+        payload = {
+            "groups": [
+                {"name": "Premium", "buckets": [{"window": "5h", "remaining_fraction": 0.9}]},
+                {"name": "Premium", "buckets": [{"window": "5h", "remaining_fraction": 0.8}]},
+                {"name": "Premium#1", "buckets": [{"window": "5h", "remaining_fraction": 0.7}]},
+            ]
+        }
+
+        rows = gemini_usage_windows({"groups": _parse_usage(payload)})
+
+        pools = [window["pool"] for _, window in rows]
+        self.assertEqual(len(pools), len(set(pools)), pools)
+        # The literal group keeps its own name; the duplicates move around it.
+        self.assertIn("Premium#1", pools)
+        self.assertEqual(sorted(pools), ["Premium#1", "Premium#2", "Premium#3"])
+
     def test_unknown_group_still_joins_a_known_pool(self) -> None:
         payload = {
             "groups": [
@@ -179,3 +193,6 @@ class GroupNameCollisionTests(unittest.TestCase):
 
         self.assertEqual([window["pool"] for _, window in rows], ["Gemini", "Gemini"])
 
+
+if __name__ == "__main__":
+    unittest.main()

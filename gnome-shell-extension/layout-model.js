@@ -66,7 +66,9 @@ export function clampGridCoordinate(value, max) {
  * fails the whole request.
  */
 export const LAYOUT_ID_SUFFIX_PATTERN = /^[A-Za-z0-9._:#@+=-]{1,64}$/;
-const LAYOUT_ID_SUFFIX_MAX = 64;
+/** Longest layout id suffix, shared with the popup's pool suffix resolution
+ * (extension.js imports it). */
+export const LAYOUT_ID_SUFFIX_MAX = 64;
 
 /**
  * Maps a raw workspace id onto the suffix grammar (disallowed chars become '_',
@@ -153,6 +155,88 @@ function hintSuffix(hints, pool) {
 }
 
 /**
+ * Suffixes the caller stored for whole CARDS, keyed by poolCardKey(account
+ * suffix, pool).  A scoped `pool-options` entry stores the resolved COMPOSED
+ * suffix of its account-and-pool card (`abc@C_C#2`), which is what keeps a
+ * composed id stable when a truncation collision disappears; a provider-wide
+ * entry stores the plain pool suffix.  `workspaceSuffix` maps an entry's raw
+ * workspace id to the account suffix the account cards use.  Stored suffixes
+ * written before composition scoping (no `@`) are ignored and recomputed.
+ */
+export function poolCardHints(poolOptions, workspaceSuffix = null) {
+    const hints = new Map();
+    for (const option of poolOptions ?? []) {
+        if (!option || typeof option.pool !== 'string' || !option.pool)
+            continue;
+        if (typeof option.suffix !== 'string' || !option.suffix)
+            continue;
+        if (option.workspace) {
+            if (!option.suffix.includes('@'))
+                continue;
+            const account = workspaceSuffix instanceof Map
+                ? workspaceSuffix.get(option.workspace)
+                : workspaceSuffix?.[option.workspace];
+            if (!account)
+                continue;
+            const key = poolCardKey(String(account), option.pool);
+            if (!hints.has(key))
+                hints.set(key, option.suffix);
+        } else {
+            const key = poolCardKey('', option.pool);
+            if (!hints.has(key))
+                hints.set(key, option.suffix);
+        }
+    }
+    return hints;
+}
+
+/**
+ * Claim suffixes for `items` (`{base, hint?}` objects, in claim order):
+ * remembered hints first, then every distinct plain base, then `#n` counters
+ * for the rest.  A suffix, once resolved, is unique within `items` and never
+ * longer than `limit`; `items` entries receive `resolved`.
+ */
+function claimScopedSuffixes(items, limit) {
+    const used = new Set();
+    const pending = [];
+    for (const item of items) {
+        const hint = item.hint ? item.hint.slice(0, limit) : '';
+        if (!hint)
+            continue;
+        if (used.has(hint)) {
+            pending.push(item);
+            continue;
+        }
+        used.add(hint);
+        item.resolved = hint;
+    }
+    for (const item of items) {
+        if (item.resolved)
+            continue;
+        const base = item.base.slice(0, limit);
+        if (used.has(base)) {
+            pending.push(item);
+            continue;
+        }
+        used.add(base);
+        item.resolved = base;
+    }
+    for (const item of pending) {
+        if (item.resolved)
+            continue;
+        for (let n = 2; ; n++) {
+            const counter = `#${n}`;
+            const suffix = `${item.base.slice(0, Math.max(1, limit - counter.length))}${counter}`;
+            if (!used.has(suffix)) {
+                used.add(suffix);
+                item.resolved = suffix;
+                break;
+            }
+        }
+    }
+}
+
+/**
  * Resolved suffix of every remembered quota pool of one provider.
  *
  * Sanitised pool names (truncated to `budget`), resolved with the same
@@ -186,7 +270,7 @@ export function poolSuffixes(pools, budget = LAYOUT_ID_SUFFIX_MAX, hints = null)
         pool,
         index,
         base: sanitizeLayoutSuffix(pool).slice(0, limit),
-        hint: hintSuffix(hints, pool).slice(0, limit),
+        hint: hintSuffix(hints, pool),
     }));
     // Raw-name code-unit order (locale independent), then list order for
     // duplicate names: the same rule assignLayoutIds uses, so the plain
@@ -195,43 +279,8 @@ export function poolSuffixes(pools, budget = LAYOUT_ID_SUFFIX_MAX, hints = null)
     items.sort((a, b) => compare(a, b) || a.index - b.index);
     // Remembered suffixes are claimed before any plain suffix, so a pool that
     // already had `C_C#2` keeps it even when `C_C` disappeared and its own
-    // plain suffix is free again.  A stored hint that is already taken (only
-    // possible from hand-edited storage) falls through to the counter pass.
-    const used = new Set();
-    const pending = [];
-    for (const item of items) {
-        if (!item.hint)
-            continue;
-        if (used.has(item.hint)) {
-            pending.push(item);
-            continue;
-        }
-        used.add(item.hint);
-        item.resolved = item.hint;
-    }
-    for (const item of items) {
-        if (item.resolved)
-            continue;
-        if (used.has(item.base)) {
-            pending.push(item);
-            continue;
-        }
-        used.add(item.base);
-        item.resolved = item.base;
-    }
-    for (const item of pending) {
-        if (item.resolved)
-            continue;
-        for (let n = 2; ; n++) {
-            const counter = `#${n}`;
-            const suffix = `${item.base.slice(0, Math.max(1, limit - counter.length))}${counter}`;
-            if (!used.has(suffix)) {
-                used.add(suffix);
-                item.resolved = suffix;
-                break;
-            }
-        }
-    }
+    // plain suffix is free again.
+    claimScopedSuffixes(items, limit);
     items.sort((a, b) => a.index - b.index);
     return new Map(items.map(item => [item.pool, item.resolved]));
 }
@@ -275,14 +324,33 @@ export function poolCardIds(key, pools, accountSuffixes = null, hints = null) {
         if (account && !accounts.includes(account))
             accounts.push(account);
     }
+    // Stored per-card suffixes, keyed by poolCardKey(account suffix, pool).
+    const cardHint = (accountSuffix, pool) => {
+        if (!hints)
+            return '';
+        const key = poolCardKey(accountSuffix ?? '', pool);
+        const value = hints instanceof Map ? hints.get(key) : hints?.[key];
+        return typeof value === 'string' ? value : '';
+    };
     const prefix = `${String(key)}:`;
     const result = new Map();
-    const poolSuffixMap = poolSuffixes(names, LAYOUT_ID_SUFFIX_MAX, hints);
     if (!accounts.length) {
+        const poolHints = new Map();
+        for (const pool of names) {
+            const hint = cardHint('', pool);
+            if (hint)
+                poolHints.set(pool, hint);
+        }
+        const suffixes = poolSuffixes(names, LAYOUT_ID_SUFFIX_MAX, poolHints);
         for (const pool of names)
-            result.set(poolCardKey('', pool), `${prefix}${poolSuffixMap.get(pool)}`);
+            result.set(poolCardKey('', pool), `${prefix}${suffixes.get(pool)}`);
         return result;
     }
+    // Composed ids: the plain pool suffix (remembered when the storage still
+    // has one) is truncated into the composition budget, and the final
+    // composed suffixes are claimed with their remembered values first, so a
+    // truncation collision that disappears does not rename the survivor.
+    const poolSuffixMap = poolSuffixes(names, LAYOUT_ID_SUFFIX_MAX, null);
     const budget = LAYOUT_ID_SUFFIX_MAX - COUNTER_RESERVE;
     const accountRoom = Math.max(1, budget - 2);
     const items = [];
@@ -290,12 +358,13 @@ export function poolCardIds(key, pools, accountSuffixes = null, hints = null) {
         const accountPart = account.slice(0, accountRoom);
         for (const pool of names) {
             const room = Math.max(1, budget - accountPart.length - 1);
-            // The resolved suffix (counters included) is what composition
-            // slices; a remembered suffix therefore carries over.  Two very
-            // long suffixes that only differ past `room` still get distinct
-            // composed ids from the counter pass below.
             const poolPart = poolSuffixMap.get(pool).slice(0, room);
-            items.push({account, pool, base: `${accountPart}@${poolPart}`});
+            items.push({
+                account,
+                pool,
+                base: `${accountPart}@${poolPart}`,
+                hint: cardHint(account, pool),
+            });
         }
     }
     // Stable claim order over the composed candidates, independent of the
@@ -304,7 +373,7 @@ export function poolCardIds(key, pools, accountSuffixes = null, hints = null) {
     items.sort((a, b) => compare(a, b)
         || (a.account < b.account ? -1 : a.account > b.account ? 1 : 0)
         || (a.pool < b.pool ? -1 : a.pool > b.pool ? 1 : 0));
-    claimSuffixes(items, budget);
+    claimScopedSuffixes(items, budget);
     for (const item of items)
         result.set(poolCardKey(item.account, item.pool), `${prefix}${item.resolved}`);
     return result;
@@ -747,9 +816,16 @@ export function withPoolLayoutIds(
                 .filter(([statusKey]) => statusKey.startsWith(`${key}\n`))
                 .map(([, suffix]) => suffix)
                 .filter(Boolean))];
+            // workspaceSuffix for poolCardHints: `${key}\n${workspace}` to
+            // the account suffix the ids use.
+            const workspaceSuffix = {};
+            for (const [statusKey, suffix] of accountSuffixByStatusKey) {
+                if (statusKey.startsWith(`${key}\n`))
+                    workspaceSuffix[statusKey.slice(key.length + 1)] = suffix;
+            }
             idsByKey.set(key, poolCardIds(
                 key, pools, accounts.length ? accounts : null,
-                poolSuffixHints(optionsByKey.get(key))));
+                poolCardHints(optionsByKey.get(key), workspaceSuffix)));
         }
         const accountSuffix = hasWorkspaceId(status)
             ? accountSuffixByStatusKey.get(`${key}\n${String(status.workspace_id)}`) ?? ''
@@ -1172,7 +1248,9 @@ export function poolSplitKeys(layoutRaw, poolOptions = [], accountsByKey = {}) {
             : Array.isArray(accounts)
                 ? [...new Set(accounts.map(String).filter(Boolean))]
                 : [];
-        const cards = poolCardIds(key, pools, suffixes.length ? suffixes : null, poolSuffixHints(options));
+        const cards = poolCardIds(
+            key, pools, suffixes.length ? suffixes : null,
+            poolCardHints(options, membership));
         let valid;
         if (!membership) {
             // No membership information: every generated combination counts.

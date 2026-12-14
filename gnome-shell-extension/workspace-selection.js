@@ -257,19 +257,32 @@ export function hiddenPoolsWith(key, pool, configuredEntries, hidden, workspace 
 /**
  * `hidden-pools` without invalid entries and without entries of pools that
  * are no longer remembered, so the list does not grow when a backend drops a
- * pool.  `remembered` is a `{key: [pool, ...]}` map; entries of a provider
- * the map does not list are kept (nothing is known about it).  Returns the
- * input array itself when nothing changes, so a caller can skip the write.
+ * pool.  `remembered` is a `{key: [pool, ...]}` map of every remembered pool
+ * of a provider.
+ *
+ * A SCOPED entry (`workspace`) is also checked against `scoped`
+ * (`{key: {workspace: [pool, ...]}}`): an account that stopped reporting the
+ * pool loses its entry, even when another account still reports the same
+ * pool.  A provider or account the maps do not list is kept (nothing is known
+ * about it); without `scoped` the older provider-wide rule applies.  Returns
+ * the input array itself when nothing changes, so a caller can skip the
+ * write.
  */
-export function prunedHiddenPools(configuredEntries, remembered) {
+export function prunedHiddenPools(configuredEntries, remembered, scoped = null) {
     const configured = [...(configuredEntries ?? [])];
     const known = remembered && typeof remembered === 'object' ? remembered : {};
+    const accounts = scoped && typeof scoped === 'object' ? scoped : null;
     const kept = configured.filter(entry => {
         const parsed = parseHiddenPoolEntries([entry])[0];
         if (!parsed)
             return false;
         const pools = Array.isArray(known[parsed.key]) ? known[parsed.key].map(String) : null;
-        return pools === null || pools.includes(parsed.pool);
+        if (pools !== null && !pools.includes(parsed.pool))
+            return false;
+        if (!parsed.workspace || !accounts || !(parsed.key in accounts))
+            return true;
+        const accountPools = accounts[parsed.key]?.[parsed.workspace];
+        return Array.isArray(accountPools) && accountPools.map(String).includes(parsed.pool);
     });
     return kept.length === configured.length ? configured : kept;
 }

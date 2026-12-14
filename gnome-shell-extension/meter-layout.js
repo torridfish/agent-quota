@@ -762,8 +762,10 @@ export function mergePoolOptions(previous, statuses) {
     // disappears does not rename the survivor (and steal its saved entry).
     const previousSuffix = new Map();
     for (const option of previousOptions) {
-        if (option.suffix)
-            previousSuffix.set(`${option.key}\n${option.pool}`, option.suffix);
+        if (option.suffix) {
+            previousSuffix.set(
+                `${option.key}\n${option.workspace ?? ''}\n${option.pool}`, option.suffix);
+        }
     }
     const result = [];
     const seen = new Set();
@@ -772,7 +774,7 @@ export function mergePoolOptions(previous, statuses) {
         if (seen.has(id))
             return;
         seen.add(id);
-        const suffix = previousSuffix.get(`${key}\n${pool}`) ?? '';
+        const suffix = previousSuffix.get(`${key}\n${workspace ?? ''}\n${pool}`) ?? '';
         result.push(JSON.stringify({
             key,
             pool,
@@ -822,15 +824,30 @@ export function mergePoolOptions(previous, statuses) {
  * label as `<pool name> <window>` (providers/antigravity.py), so the pool
  * name is the label's leading token.  A label equal to the pool name (a pool
  * without a window) belongs to it too.
+ *
+ * When `pools` lists every remembered pool of the provider, a label belongs
+ * to the LONGEST of them that prefixes it: `Premium Extended 5h` is a gauge
+ * of pool `Premium Extended`, never of pool `Premium` (`Premium` is only a
+ * prefix of the other pool's name).  The popup separates gauges by the
+ * payload's `metric.pool`; this rule keeps the editor's label-derived cards
+ * in step with it.
  */
-export function poolMetricLabels(labels, pool) {
+export function poolMetricLabels(labels, pool, pools = null) {
     const name = String(pool ?? '');
     if (!name)
         return [];
-    const prefix = `${name} `;
+    const others = (pools ?? [])
+        .map(other => String(other ?? ''))
+        .filter(other => other && other !== name);
+    const owns = label => {
+        const text = String(label);
+        if (text !== name && !text.startsWith(`${name} `))
+            return false;
+        return !others.some(other => other.length > name.length
+            && (text === other || text.startsWith(`${other} `)));
+    };
     return (labels ?? []).filter(label =>
-        (typeof label === 'string' || typeof label === 'number')
-        && (String(label) === name || String(label).startsWith(prefix)));
+        (typeof label === 'string' || typeof label === 'number') && owns(label));
 }
 
 export const MAX_REMEMBERED_WORKSPACES = 50;

@@ -15,11 +15,11 @@ import {
     normalizeMetricOrder,
     packLayout,
     parseLayout,
+    poolCardHints,
     poolCardIds,
     poolCardKey,
     poolNamesAcross,
     poolNamesFor,
-    poolSuffixHints,
     poolSplitKeys,
     PREVIEW_METRICS_UNAVAILABLE,
     providerGridSpan,
@@ -299,12 +299,22 @@ export function providerPoolNames(providerId, data = state.data) {
  * shown again.
  */
 export function hiddenPools(data = state.data) {
-    // `hidden-pools` stores JSON objects {key, pool}; workspace-selection owns
-    // the parser so the popup and the page read the same list.
-    const remembered = new Set(poolOptionsList(data)
-        .map(option => `${option.key}\n${option.pool}`));
+    // `hidden-pools` stores JSON objects {key, pool, workspace?};
+    // workspace-selection owns the parser so the popup and the page read the
+    // same list.  A scoped entry only counts while that account still reports
+    // the pool, so the tray never offers a card that cannot exist.
+    const options = poolOptionsList(data);
+    const tokens = new Set(options.map(option => `${option.key}\n${option.pool}`));
+    const scoped = new Set(options
+        .filter(option => option.workspace)
+        .map(option => `${option.key}\n${option.workspace}\n${option.pool}`));
     return parseHiddenPoolEntries(data?.settings?.['hidden-pools'] ?? [])
-        .filter(entry => remembered.has(`${entry.key}\n${entry.pool}`));
+        .filter(entry => {
+            if (!tokens.has(`${entry.key}\n${entry.pool}`))
+                return false;
+            return !entry.workspace
+                || scoped.has(`${entry.key}\n${entry.workspace}\n${entry.pool}`);
+        });
 }
 
 /**
@@ -337,10 +347,10 @@ export function poolCards(providerId, data = state.data) {
     const pools = poolNamesAcross(options);
     if (!pools.length)
         return [];
-    const hints = poolSuffixHints(options);
     const accounts = accountOptions(providerId, data);
     if (!accounts.length) {
-        const ids = poolCardIds(providerId, pools, null, hints);
+        const ids = poolCardIds(providerId, pools, null,
+            poolCardHints(options));
         return pools.map(pool => ({
             id: ids.get(poolCardKey('', pool)),
             providerId,
@@ -351,10 +361,16 @@ export function poolCards(providerId, data = state.data) {
     // One card per (account, pool) that account reports: the account suffixes
     // are the ones the account cards use (accountLayoutIds), so the popup's
     // composed ids match, and an account keeps only its own pools when the
-    // remembered list is account-scoped.
+    // remembered list is account-scoped.  Stored card suffixes are keyed by
+    // the same account suffix.
     const accountIds = accountLayoutIds(providerId, accounts.map(option => option.id));
     const suffixes = accountIds.map(id => id.slice(providerId.length + 1));
-    const ids = poolCardIds(providerId, pools, suffixes, hints);
+    const workspaceSuffix = {};
+    accounts.forEach((account, index) => {
+        workspaceSuffix[account.id] = suffixes[index];
+    });
+    const ids = poolCardIds(providerId, pools, suffixes,
+        poolCardHints(options, workspaceSuffix));
     const provider = data?.providers?.find(item => item.id === providerId);
     const cards = [];
     accounts.forEach((account, index) => {
@@ -749,9 +765,10 @@ export function metricMap(data = state.data) {
         if (!result.has(option.key))
             continue;
         const labels = result.get(option.key);
+        const pools = providerPoolNames(option.key, data);
         for (const card of poolCards(option.key, data)) {
             result.set(card.id,
-                Array.isArray(labels) ? poolMetricLabels(labels, card.pool) : []);
+                Array.isArray(labels) ? poolMetricLabels(labels, card.pool, pools) : []);
         }
     }
     return result;
@@ -1283,9 +1300,10 @@ export function showPoolCards(layout, key, pool, data = state.data, workspace = 
     };
     for (const card of cards)
         restore(card.id);
-    if (!cards.length)
+    if (!cards.length && !workspace)
         // No pool card exists for it: bring the merged provider back so it is
-        // not left disabled.
+        // not left disabled.  A scoped request names one account's card, so a
+        // vanished pair restores nothing instead of the bare provider.
         restore(key);
     return {layout: next, cardIds};
 }
@@ -1308,10 +1326,16 @@ export function hydrate(data) {
     // the list does not grow when a pool disappears (the layout entries are
     // pruned by mergeDisabledProviders).
     const remembered = {};
-    for (const option of poolOptionsList({settings: state.settings}))
+    const scoped = {};
+    for (const option of poolOptionsList({settings: state.settings})) {
         (remembered[option.key] ??= []).push(option.pool);
+        if (!option.workspace)
+            continue;
+        (scoped[option.key] ??= {});
+        (scoped[option.key][option.workspace] ??= []).push(option.pool);
+    }
     const saved = state.settings['hidden-pools'] ?? [];
-    const pruned = prunedHiddenPools(saved, remembered);
+    const pruned = prunedHiddenPools(saved, remembered, scoped);
     if (!sameValue(pruned, saved))
         state.settings['hidden-pools'] = pruned;
     previews = {};

@@ -26,6 +26,7 @@ const {
     poolCardIds,
     poolCardKey,
     poolSplitKeys,
+    poolCardHints,
     poolSuffixHints,
     poolSuffixes,
     setProviderTitle,
@@ -1180,7 +1181,7 @@ test('showing a hidden pool re-enables a provider whose cards were all removed (
 test('a surviving colliding pool keeps its id and card settings (P2-2)', () => {
     // C/C held the plain suffix; when it disappears, C_C must keep C_C#2 and
     // not inherit the freed id.
-    const hints = poolSuffixHints([{key: 'gemini', pool: 'C_C', suffix: 'C_C#2'}]);
+    const hints = poolCardHints([{key: 'gemini', pool: 'C_C', suffix: 'C_C#2'}]);
     assert.deepEqual([...poolCardIds('gemini', ['C_C'], null, hints)],
         [[poolCardKey('', 'C_C'), 'gemini:C_C#2']]);
     assert.deepEqual([...poolCardIds('gemini', ['C_C'])],
@@ -1276,4 +1277,93 @@ test('same-pool cards of different accounts get distinct titles (P3-2)', () => {
     const single = expandPoolStatuses([statuses[0]], ['go'], [options[0]]);
     assert.equal(single[0].poolLabel, 'A');
     assert.equal(providerHeaderLabels(single[0], headerOptions).title, 'A');
+});
+
+// ---- Round 7: prefix labels, scoped pruning, composed id stability ----
+
+test('a pool name that prefixes another does not steal its gauges (P2)', () => {
+    const labels = ['Premium 5h', 'Premium Extended 5h', 'Premium Extended 7d'];
+    const pools = ['Premium', 'Premium Extended'];
+    assert.deepEqual(poolMetricLabels(labels, 'Premium', pools), ['Premium 5h']);
+    assert.deepEqual(
+        poolMetricLabels(labels, 'Premium Extended', pools),
+        ['Premium Extended 5h', 'Premium Extended 7d'],
+    );
+    // The two-argument form keeps the older prefix rule.
+    assert.deepEqual(
+        poolMetricLabels(labels, 'Premium'),
+        ['Premium 5h', 'Premium Extended 5h', 'Premium Extended 7d'],
+    );
+    // End to end: each pool card owns only its own gauges.
+    const data = baseData({
+        'pool-options': pools.map(pool => JSON.stringify({key: 'gemini', pool})),
+        'metric-options': ['gemini:Premium 5h', 'gemini:Premium Extended 5h'],
+        'popup-layout': JSON.stringify({columns: 3, providers: [
+            {id: 'gemini:Premium', order: ['Premium 5h', 'Premium Extended 5h']},
+            {id: 'gemini:Premium_Extended', order: ['Premium Extended 5h']},
+        ]}),
+    });
+    const metrics = metricMap(data);
+    assert.deepEqual(metrics.get('gemini:Premium'), ['Premium 5h']);
+    assert.deepEqual(metrics.get('gemini:Premium_Extended'), ['Premium Extended 5h']);
+});
+
+test('scoped hidden entries follow account membership (P3)', () => {
+    const workspaceA = 'aaa111';
+    const workspaceB = 'bbb222';
+    const options = [
+        {key: 'go', pool: 'B', workspace: workspaceA},
+        {key: 'go', pool: 'A', workspace: workspaceB},
+    ];
+    const data = goData({
+        'pool-options': options.map(option => JSON.stringify(option)),
+        'hidden-pools': [hiddenPoolEntry('go', 'A', workspaceA)],
+    });
+    data.goAccounts = [
+        {title: 'A', workspaceId: workspaceA},
+        {title: 'B', workspaceId: workspaceB},
+    ];
+    // Account A no longer reports pool A: its hidden entry is pruned and the
+    // tray never offers a card that cannot exist.
+    hydrate(data);
+    assert.deepEqual(state.settings['hidden-pools'], []);
+    assert.deepEqual(hiddenPools(), []);
+    const {layout: shown, cardIds} = showPoolCards(state.layout, 'go', 'A', data, workspaceA);
+    assert.deepEqual(cardIds, []);
+    assert.equal(shown, state.layout);
+    // A legacy provider-wide entry keeps the old rule: it survives while any
+    // account still reports the pool.
+    const legacy = goData({
+        'pool-options': options.map(option => JSON.stringify(option)),
+        'hidden-pools': [hiddenPoolEntry('go', 'A')],
+    });
+    legacy.goAccounts = data.goAccounts;
+    hydrate(legacy);
+    assert.deepEqual(state.settings['hidden-pools'], [hiddenPoolEntry('go', 'A')]);
+});
+
+test('composed ids stay stable when a truncation collision disappears (P3)', () => {
+    const account = 'acct1';
+    const prefix = 'y'.repeat(60);
+    const pools = [`${prefix}A`, `${prefix}B`];
+    const first = [...poolCardIds('go', pools, [account])];
+    assert.equal(new Set(first.map(([, id]) => id)).size, 2);
+    const hints = new Map(first.map(([key, id]) => [key, id.slice('go:'.length)]));
+    const survivorId = first.find(([key]) => key.endsWith('B'))[1];
+    // The first pool disappears: the survivor keeps its composed id instead
+    // of taking the freed one.
+    assert.deepEqual(
+        [...poolCardIds('go', [pools[1]], [account], hints)].map(([, id]) => id),
+        [survivorId],
+    );
+    // End to end through the editor helper and a stored composed suffix.
+    const data = goData({
+        'pool-options': [JSON.stringify({
+            key: 'go', pool: pools[1], workspace: account,
+            suffix: survivorId.slice('go:'.length),
+        })],
+        'metric-options': [`go:${pools[1]} 5h`],
+    });
+    data.goAccounts = [{title: 'A', workspaceId: account}];
+    assert.deepEqual(poolCards('go', data).map(card => card.id), [survivorId]);
 });

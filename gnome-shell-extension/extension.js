@@ -38,9 +38,10 @@ import {
     migrateBareProviderLayoutJson,
     LAYOUT_ID_SUFFIX_MAX,
     parseLayoutAtColumns,
+    poolCardHints,
+    poolCardIds,
+    poolCardKey,
     poolNamesAcross,
-    poolSuffixHints,
-    poolSuffixes,
     poolSplitKeys,
     withAccountLayoutIds,
     withPoolLayoutIds,
@@ -644,9 +645,13 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                 const saved = savedOrders.get(id)
                     ?? (status.workspace_id && !pool ? null : savedOrders.get(status.key))
                     ?? [];
+                const poolNames = pool
+                    ? poolNamesAcross((this._poolOptions ?? [])
+                        .filter(option => option.key === status.key))
+                    : [];
                 metricsByProvider.set(
                     id,
-                    (pool ? poolMetricLabels(saved, pool) : saved)
+                    (pool ? poolMetricLabels(saved, pool, poolNames) : saved)
                         .filter(label => !isRetiredMetricLabel(status.key, label) &&
                             !hiddenMetrics.has(`${status.key}:${label}`)),
                 );
@@ -819,14 +824,23 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         }
         const stored = [];
         for (const [key, entries] of byKey) {
-            const suffixes = poolSuffixes(
-                poolNamesAcross(entries), LAYOUT_ID_SUFFIX_MAX, poolSuffixHints(entries));
+            const pools = poolNamesAcross(entries);
+            const workspaceSuffix = this._poolAccountsByKey?.[key] ?? {};
+            const accountSuffixes = [...new Set(Object.values(workspaceSuffix))];
+            const ids = poolCardIds(
+                key, pools,
+                accountSuffixes.length ? accountSuffixes : null,
+                poolCardHints(entries, workspaceSuffix),
+            );
             for (const entry of entries) {
+                const account = entry.workspace ? workspaceSuffix[entry.workspace] ?? '' : '';
+                const id = ids.get(poolCardKey(account, entry.pool)) ?? '';
+                const suffix = id.startsWith(`${key}:`) ? id.slice(key.length + 1) : '';
                 stored.push(JSON.stringify({
                     key,
                     pool: entry.pool,
                     ...(entry.workspace ? {workspace: entry.workspace} : {}),
-                    ...(suffixes.get(entry.pool) ? {suffix: suffixes.get(entry.pool)} : {}),
+                    ...(suffix ? {suffix} : {}),
                 }));
             }
         }
