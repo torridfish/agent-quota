@@ -34,6 +34,11 @@
       <default>[]</default>
       <summary>Detected Codex workspaces available in preferences</summary>
     </key>
+    <key name="hidden-pools" type="as">
+      <default>[]</default>
+      <summary>Quota pool cards hidden from the popup</summary>
+      <description>JSON objects {"key": provider, "pool": name}, one per pool card the user removed from the layout. A hidden pool keeps its saved position and gauge shape until it is shown again.</description>
+    </key>
     <key name="pool-options" type="as">
       <default>[]</default>
       <summary>Detected quota pools available in preferences</summary>

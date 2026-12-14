@@ -15,7 +15,8 @@ import {
     normalizeMetricOrder,
     packLayout,
     parseLayout,
-    poolLayoutId,
+    poolCardIds,
+    poolCardKey,
     poolSplitKeys,
     PREVIEW_METRICS_UNAVAILABLE,
     providerGridSpan,
@@ -26,6 +27,9 @@ import {
     effectiveWorkspaceIds,
     hiddenAccountsAfterToggle,
     hiddenAccountsWithShown,
+    hiddenPoolEntry,
+    parseHiddenPoolEntries,
+    prunedHiddenPools,
     prunedHiddenAccounts,
     selectionAfterWorkspaceToggle,
     shownAccountIds,
@@ -286,26 +290,114 @@ export function providerPoolNames(providerId, data = state.data) {
 }
 
 /**
- * Providers the user split into pool cards: the saved popup-layout holds at
- * least one pool card id of the provider (poolSplitKeys answers the same
- * question the popup asks).
+ * Quota pool cards the user hid (`hidden-pools`), as `{key, pool}` objects.
+ * A hidden pool keeps its saved layout entry and gauge shape; it is only
+ * excluded from the popup, the cards and the split detection until it is
+ * shown again.
  */
-export function poolSplitProviders(data = state.data) {
-    return poolSplitKeys(data?.settings?.['popup-layout'] ?? '', poolOptionsList(data));
+export function hiddenPools(data = state.data) {
+    // `hidden-pools` stores JSON objects {key, pool}; workspace-selection owns
+    // the parser so the popup and the page read the same list.
+    const remembered = new Set(poolOptionsList(data)
+        .map(option => `${option.key}\n${option.pool}`));
+    return parseHiddenPoolEntries(data?.settings?.['hidden-pools'] ?? [])
+        .filter(entry => remembered.has(`${entry.key}\n${entry.pool}`));
 }
 
 /**
- * One card per remembered pool of `providerId`: `id` is poolLayoutId's
- * `gemini:<pool suffix>`, the id the popup gives the pool's statuses, and
- * the derived label is the pool name.  Empty while no pools are remembered.
+ * Remembered pools of `providerId` that are not hidden, in stored order.
+ * `includeHidden` is for the split action, which shows every remembered pool
+ * again.
+ */
+export function visiblePoolNames(providerId, data = state.data, includeHidden = false) {
+    const names = providerPoolNames(providerId, data);
+    if (includeHidden)
+        return names;
+    const hidden = new Set(hiddenPools(data)
+        .filter(entry => entry.key === providerId)
+        .map(entry => entry.pool));
+    return names.filter(pool => !hidden.has(pool));
+}
+
+/**
+ * One card per remembered pool of `providerId` (or per account and pool when
+ * the provider also has account cards), with the ids poolCardIds resolves for
+ * the whole remembered pool list.  The derived label is the pool name; an
+ * account provider's card also names its account.  Hidden pools are included:
+ * callers that render or enable cards filter them with visiblePoolNames.
  */
 export function poolCards(providerId, data = state.data) {
-    return providerPoolNames(providerId, data).map(pool => ({
-        id: poolLayoutId(providerId, pool),
-        providerId,
-        pool,
-        title: pool,
-    }));
+    const pools = providerPoolNames(providerId, data);
+    if (!pools.length)
+        return [];
+    const accounts = accountOptions(providerId, data);
+    if (!accounts.length) {
+        const ids = poolCardIds(providerId, pools);
+        return pools.map(pool => ({
+            id: ids.get(poolCardKey('', pool)),
+            providerId,
+            pool,
+            title: pool,
+        }));
+    }
+    // One card per (account, pool): the account suffixes are the ones the
+    // account cards use (accountLayoutIds), so the popup's composed ids match.
+    const accountIds = accountLayoutIds(providerId, accounts.map(option => option.id));
+    const suffixes = accountIds.map(id => id.slice(providerId.length + 1));
+    const ids = poolCardIds(providerId, pools, suffixes);
+    const provider = data?.providers?.find(item => item.id === providerId);
+    const cards = [];
+    accounts.forEach((account, index) => {
+        for (const pool of pools) {
+            cards.push({
+                id: ids.get(poolCardKey(suffixes[index], pool)),
+                providerId,
+                pool,
+                workspaceId: account.id,
+                title: `${provider?.title ?? providerId} \u00b7 ${account.label} \u00b7 ${pool}`,
+            });
+        }
+    });
+    return cards;
+}
+
+/**
+ * Providers the user split into per-pool cards: the saved popup-layout holds
+ * a card id poolCardIds generates for the provider's VISIBLE remembered
+ * pools (poolSplitKeys answers the same question the popup asks, with the
+ * same account suffixes and the same collision-resolved ids).  A provider
+ * whose every pool is hidden is not split: it renders its merged card.
+ */
+export function poolSplitProviders(data = state.data) {
+    const visible = new Map();
+    for (const option of poolOptionsList(data)) {
+        const hidden = new Set(hiddenPools(data)
+            .filter(entry => entry.key === option.key)
+            .map(entry => entry.pool));
+        if (hidden.has(option.pool))
+            continue;
+        if (!visible.has(option.key))
+            visible.set(option.key, []);
+        visible.get(option.key).push(option.pool);
+    }
+    return poolSplitKeys(
+        data?.settings?.['popup-layout'] ?? '',
+        [...visible].flatMap(([key, pools]) => pools.map(pool => ({key, pool}))),
+        poolAccountSuffixes(data),
+    );
+}
+
+/** `{providerId: [resolved account suffixes]}` for the account providers. */
+function poolAccountSuffixes(data = state.data) {
+    const result = {};
+    for (const providerId of ACCOUNT_PROVIDER_IDS) {
+        const ids = accountOptions(providerId, data).map(option => option.id);
+        if (!ids.length)
+            continue;
+        result[providerId] = accountLayoutIds(providerId, ids)
+            .map(id => id.slice(providerId.length + 1));
+    }
+    return result;
 }
 
 /**
@@ -382,7 +474,10 @@ export function layoutCards(data = state.data) {
         const accounts = ACCOUNT_PROVIDER_IDS.includes(provider.id) && !split.has(provider.id)
             ? accountCards(provider.id, data)
             : [];
-        const pools = split.has(provider.id) ? poolCards(provider.id, data) : [];
+        const visible = new Set(visiblePoolNames(provider.id, data));
+        const pools = split.has(provider.id)
+            ? poolCards(provider.id, data).filter(card => visible.has(card.pool))
+            : [];
         if (provider.id === 'codex' && options.length) {
             for (const option of options)
                 add(workspaceCard(option, data));
@@ -456,8 +551,9 @@ function workspaceIdMap(ids) {
     return ids && typeof ids === 'object' ? ids : {};
 }
 
-// A `poolIds` argument is a `{provider: poolNames}` map; anything else prunes
-// no pool entry.
+// A `poolIds` argument is a `{provider: [layoutId]}` map (the ids
+// poolCardIds resolved for the remembered pools); anything else prunes no
+// pool entry.
 function poolIdMap(poolIds) {
     return poolIds && typeof poolIds === 'object' ? poolIds : {};
 }
@@ -475,7 +571,10 @@ export function enabledCardIds(data = state.data) {
     for (const id of enabledProviderIds(data)) {
         const accounts = ACCOUNT_PROVIDER_IDS.includes(id) && !split.has(id)
             ? shownAccountCards(id, data) : [];
-        const pools = split.has(id) ? poolCards(id, data) : [];
+        const visible = new Set(visiblePoolNames(id, data));
+        const pools = split.has(id)
+            ? poolCards(id, data).filter(card => visible.has(card.pool))
+            : [];
         if (id === 'codex' && options.length) {
             for (const option of selectedWorkspaces(data)) {
                 const card = codexLayoutId(option.id);
@@ -596,13 +695,16 @@ export function metricMap(data = state.data) {
     // A pool card shows only the gauges of its pool: the backend names a
     // metric label `<pool> <window>`, so the pool name is the label prefix.
     // A provider with no remembered gauges keeps the placeholder for its
-    // pool cards too (they have none to show either).
+    // pool cards too (they have none to show either).  Hidden pools keep
+    // their entries so the saved shape returns when they are shown again.
     for (const option of poolOptionsList(data)) {
         if (!result.has(option.key))
             continue;
         const labels = result.get(option.key);
-        result.set(poolLayoutId(option.key, option.pool),
-            Array.isArray(labels) ? poolMetricLabels(labels, option.pool) : []);
+        for (const card of poolCards(option.key, data)) {
+            result.set(card.id,
+                Array.isArray(labels) ? poolMetricLabels(labels, card.pool) : []);
+        }
     }
     return result;
 }
@@ -838,7 +940,14 @@ function sanitizeSavedEntry(entry, fallbackColumns) {
  * or the list could not be read).  For an account provider a missing (null)
  * list prunes nothing, but an empty list is the known saved list and prunes
  * every `<provider>:<suffix>` entry. Ambiguous title IDs are retained only
- * while their account titles remain configured. Finally the total never
+ * while their account titles remain configured.
+ *
+ * Pool card entries (`<provider>:<pool suffix>`, or the composed
+ * `<provider>:<account>@<pool>` ids) follow the same rule with `poolIds`
+ * (`{provider: [resolved layout ids]}`): an entry of a remembered pool is
+ * kept while the provider is off the grid or split, including a hidden pool
+ * (whose saved shape must survive), and a provider whose merged card is in
+ * the view keeps none, so a merge really persists.  Finally the total never
  * exceeds MAX_SAVED_LAYOUT_ENTRIES: when over, the entries that match no
  * known provider and no remembered workspace go first, last saved first.
  */
@@ -883,25 +992,27 @@ export function mergeDisabledProviders(
             ...ambiguous,
         ]));
     }
-    // Quota pool cards (`<provider>:<pool suffix>`, or the @-composed account
-    // and pool form) survive like workspace cards: a pool the popup no longer
-    // reports is pruned once the ok payload that dropped it is remembered, an
-    // empty list means "no pools any more" and prunes every entry of that
-    // provider, and a provider the map does not know prunes nothing.  The
-    // composed ids use each account's plain sanitised suffix, so a
-    // collision-resolved account id (`#2` counter) loses its pool entries;
-    // no provider has accounts and pools at once yet.
-    for (const [providerId, pools] of Object.entries(poolIdMap(poolIds))) {
-        if (!Array.isArray(pools))
+    // Quota pool cards survive like workspace cards: a pool the popup no
+    // longer reports is pruned once the ok payload that dropped it is
+    // remembered, an empty list means "no pools any more" and prunes every
+    // entry of that provider, and a provider the map does not know prunes
+    // nothing.  The ids are the shared poolCardIds ids, so a collision-
+    // resolved or composed id is kept exactly as it was saved.
+    //
+    // A provider whose merged card is in the view is NOT split: its previous
+    // pool entries are dropped here.  Without this, merging would not
+    // persist (the retained entries would make poolSplitKeys split it again
+    // on reload).  Hidden pools keep their entries, because they are still
+    // remembered pools and their saved shape returns when they are shown.
+    for (const [providerId, ids] of Object.entries(poolIdMap(poolIds))) {
+        if (!Array.isArray(ids))
             continue;
         const set = remembered.get(providerId) ?? new Set();
-        const accounts = Array.isArray(workspaceMap[providerId])
-            ? workspaceMap[providerId].map(id => sanitizeLayoutSuffix(id)) : [];
-        for (const pool of pools) {
-            const suffix = sanitizeLayoutSuffix(pool);
-            set.add(`${providerId}:${suffix}`);
-            for (const account of accounts)
-                set.add(`${providerId}:${account}@${suffix}`);
+        // A merged provider (its bare card is in the view) keeps no pool
+        // entries: the empty set prunes them.
+        if (!present.has(providerId)) {
+            for (const id of ids)
+                set.add(String(id));
         }
         remembered.set(providerId, set);
     }
@@ -1006,8 +1117,8 @@ export function addProviderEntry(
  * cannot be split.
  */
 export function splitProviderIntoPools(layout, providerId, data = state.data) {
-    const pools = providerPoolNames(providerId, data);
-    if (!pools.length || !layout)
+    const cards = poolCards(providerId, data);
+    if (!cards.length || !layout)
         return {layout, cardIds: []};
     const stripped = {
         ...layout,
@@ -1020,22 +1131,36 @@ export function splitProviderIntoPools(layout, providerId, data = state.data) {
     const legacy = legacyCardIds(data);
     let next = stripped;
     const cardIds = [];
-    for (const pool of pools) {
-        const id = poolLayoutId(providerId, pool);
-        if (cardIds.includes(id))
+    for (const card of cards) {
+        if (cardIds.includes(card.id))
             continue;
-        cardIds.push(id);
-        next = addProviderEntry(next, id, previousRaw, metrics, knownIds, legacy);
+        cardIds.push(card.id);
+        next = addProviderEntry(next, card.id, previousRaw, metrics, knownIds, legacy);
     }
     return {layout: next, cardIds};
+}
+
+// The saved entry of `id` in the `popup-layout` JSON, or null.  Used to tell a
+// legitimately saved merged card from a fresh one, so merging never rebuilds
+// over a saved order and width.
+function savedProviderEntry(raw, id) {
+    try {
+        const parsed = typeof raw === 'string' && raw ? JSON.parse(raw) : null;
+        const entries = Array.isArray(parsed?.providers) ? parsed.providers : [];
+        return entries.find(entry => entry && typeof entry === 'object' && entry.id === id) ?? null;
+    } catch (_error) {
+        return null;
+    }
 }
 
 /**
  * `layout` with every pool card of `providerId` removed and the provider's
  * merged card added back (the tray's merge action).  addProviderEntry seeds
- * the merged card from the saved bare entry that mergeDisabledProviders kept
- * while the provider was split, so its gauge shape returns; with none saved
- * it gets the defaults.  Returns `{layout, cardId}` with the bare card id.
+ * the merged card from the saved bare entry that the layout still holds, so
+ * its gauge order and width return; only when no such entry exists (the last
+ * persist pruned it while the provider was split) is the shape rebuilt from
+ * the pool cards' orders and the first pool card's width.
+ * Returns `{layout, cardId}` with the bare card id.
  */
 export function mergeProviderPools(layout, providerId, data = state.data) {
     if (!layout)
@@ -1048,22 +1173,22 @@ export function mergeProviderPools(layout, providerId, data = state.data) {
             .filter(provider => cardProviderId(provider.id) !== providerId),
     };
     const metrics = metricMap(data);
+    const previousRaw = data?.settings?.['popup-layout'] ?? '';
     const next = addProviderEntry(
-        stripped, providerId, data?.settings?.['popup-layout'] ?? '', metrics,
+        stripped, providerId, previousRaw, metrics,
         data?.providers?.map(provider => provider.id) ?? null, legacyCardIds(data));
     const merged = next.providers.find(provider => provider.id === providerId);
-    // A saved bare entry seeds the merged card's shape.  Without one (the
-    // last persist pruned it while the provider was split), rebuild the gauge
-    // order from the pool cards' orders and keep the first pool card's width.
     const available = metrics.get(providerId);
-    const fresh = removed.length && Array.isArray(available)
-        && JSON.stringify(merged?.order) === JSON.stringify(available);
-    if (fresh && merged) {
+    if (!savedProviderEntry(previousRaw, providerId) && removed.length
+        && merged && Array.isArray(available)) {
+        // No saved merged card survived the split: rebuild its gauge order and
+        // width from the pool cards, in card order.
         merged.order = normalizeMetricOrder(
             removed.flatMap(provider => provider.order ?? []), available);
         const width = removed.find(provider => Number.isInteger(provider.gaugeColumns))?.gaugeColumns;
         if (width !== undefined)
-            merged.gaugeColumns = normalizeLayoutColumns(width, normalizeLayoutColumns(layout.columns));
+            merged.gaugeColumns = normalizeLayoutColumns(
+                width, normalizeLayoutColumns(layout.columns));
     }
     return {
         layout: {...next, providers: next.providers.map(provider =>
@@ -1072,11 +1197,32 @@ export function mergeProviderPools(layout, providerId, data = state.data) {
     };
 }
 
+/** `hidden-pools` with every entry of provider `key` removed (a split or a
+ * merge shows every pool again).  Returns `entries` when nothing matched. */
+export function hiddenPoolsClearedFor(key, entries) {
+    const list = parseHiddenPoolEntries(entries);
+    if (!list.some(entry => entry.key === key))
+        return entries;
+    return list
+        .filter(entry => entry.key !== key)
+        .map(entry => hiddenPoolEntry(entry.key, entry.pool));
+}
+
 export function hydrate(data) {
     state.data = data;
     state.settings = {...data.settings};
+    // Forget hidden pool entries of pools the backend no longer reports, so
+    // the list does not grow when a pool disappears (the layout entries are
+    // pruned by mergeDisabledProviders).
+    const remembered = {};
+    for (const option of poolOptionsList({settings: state.settings}))
+        (remembered[option.key] ??= []).push(option.pool);
+    const saved = state.settings['hidden-pools'] ?? [];
+    const pruned = prunedHiddenPools(saved, remembered);
+    if (!sameValue(pruned, saved))
+        state.settings['hidden-pools'] = pruned;
     previews = {};
-    committed = structuredClone(data.settings);
+    committed = structuredClone(state.settings);
     // Keep the state object and the render model pointing at one settings
     // map; buildLayout()/enabledProviderIds() read through state.data.
     state.data.settings = state.settings;
@@ -1377,15 +1523,17 @@ function persistedLayout(layout, previousRaw) {
         layout, previousRaw, state.data?.providers.map(provider => provider.id),
         legacyCardIds(), cardWorkspaceIds(), {
             go: ambiguousLegacyAccountLayoutIds('go', state.data?.goAccounts ?? []),
-        }, poolNamesMap());
+        }, poolCardIdsMap());
 }
 
-// Remembered pool names per provider (`{gemini: ['Gemini', 'C/C']}`), the
-// pruning list of mergeDisabledProviders for pool card entries.
-function poolNamesMap(data = state.data) {
+// Resolved pool card ids per provider (`{gemini: ['gemini:Gemini', ...]}`),
+// the pruning list of mergeDisabledProviders for pool card entries.
+function poolCardIdsMap(data = state.data) {
     const map = {};
-    for (const option of poolOptionsList(data))
-        (map[option.key] ??= []).push(option.pool);
+    for (const option of poolOptionsList(data)) {
+        if (!(option.key in map))
+            map[option.key] = poolCards(option.key, data).map(card => card.id);
+    }
     return map;
 }
 
@@ -1396,7 +1544,7 @@ function poolNamesMap(data = state.data) {
 // too.  Anything else goes through /api/settings first.
 const LAYOUT_BATCH_KEYS = new Set([
     'provider-order', 'providers', 'override-providers',
-    'hidden-metrics', 'codex-workspaces', 'hidden-accounts',
+    'hidden-metrics', 'codex-workspaces', 'hidden-accounts', 'hidden-pools',
     'layout-columns', 'layout-gap', 'layout-padding', 'layout-gauge-spacing',
 ]);
 

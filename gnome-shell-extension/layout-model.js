@@ -91,36 +91,110 @@ export function codexLayoutId(workspaceId) {
 }
 
 /**
- * Suffix grammar of a scope built from an account id and a quota pool: the
- * account id alone (`go:<fingerprint>`), the pool name alone
- * (`gemini:C_C`), or both joined with `@` (`go:<fingerprint>@C_C`), so a
- * provider that has accounts AND pools can compose the two.  Both parts are
- * sanitized first and truncated so the join stays inside the 64 character
- * suffix bound; the pool-matching rule reads the tail after the LAST `@`, so
- * the one collision a hand-typed workspace id containing `@` cannot create
- * is a false pool match.
+ * Compose an already-resolved account suffix and pool suffix into one card
+ * suffix, keeping the 64 character bound (the account part gives way first).
  */
-export function scopeSuffix(workspaceId, pool) {
-    const poolName = pool ? sanitizeLayoutSuffix(pool) : '';
-    const workspace = workspaceId ? sanitizeLayoutSuffix(workspaceId) : '';
-    if (workspace && poolName) {
-        // Both parts are truncated first, so the join stays inside the 64
-        // character suffix bound whatever the two raw values are.
-        const poolPart = poolName.slice(0, 32);
-        const workspacePart = workspace.slice(0, LAYOUT_ID_SUFFIX_MAX - poolPart.length - 1);
-        return `${workspacePart}@${poolPart}`;
-    }
-    return workspace || poolName;
+function composeScope(accountSuffix, poolSuffix) {
+    if (!accountSuffix)
+        return poolSuffix;
+    if (!poolSuffix)
+        return accountSuffix;
+    const poolPart = poolSuffix.slice(0, 32);
+    const accountPart = accountSuffix.slice(0, LAYOUT_ID_SUFFIX_MAX - poolPart.length - 1);
+    return `${accountPart}@${poolPart}`;
 }
 
 /**
- * Layout id of one quota pool card of `key`: `key:<sanitised pool name>`
- * (for example `gemini:Gemini`, `gemini:C_C`).  The same sanitizer that
- * builds the workspace card ids builds the pool part, so the settings
- * server's `_LAYOUT_ID_SUFFIX` accepts the id unchanged.
+ * Resolved suffix of every remembered quota pool of one provider.
+ *
+ * Sanitised pool names, resolved with the same plain-suffix-first-then-`#n`
+ * counter rule as assignLayoutIds: plain suffixes are claimed in raw-name
+ * code-unit order, then the colliding ones get `#2`, `#3`, ... in that order,
+ * so no two pools of a provider share a suffix.  This is the ONE mapping
+ * every consumer uses (popup rendering, editor cards, metric maps, split
+ * detection and pruning), so a punctuation collision such as `C/C` vs `C_C`
+ * resolves the same everywhere.  Returns a Map from the raw pool name (first
+ * occurrence) to its suffix, inserted in remembered order.
  */
-export function poolLayoutId(key, pool) {
-    return `${String(key)}:${sanitizeLayoutSuffix(pool)}`;
+export function poolSuffixes(pools) {
+    const names = [];
+    const seen = new Set();
+    for (const pool of pools ?? []) {
+        const name = String(pool ?? '');
+        if (!name || seen.has(name))
+            continue;
+        seen.add(name);
+        names.push(name);
+    }
+    const items = names.map((pool, index) => ({pool, index, suffix: sanitizeLayoutSuffix(pool)}));
+    // Raw-name code-unit order (locale independent), then list order for
+    // duplicate names: the same rule assignLayoutIds uses, so the plain
+    // suffix goes to the same pool whatever order the pools arrive in.
+    const compare = (a, b) => (a.pool < b.pool ? -1 : a.pool > b.pool ? 1 : 0);
+    items.sort((a, b) => compare(a, b) || a.index - b.index);
+    // First pass: every distinct plain suffix is claimed before any counter
+    // suffix is generated, so a pool literally named `C_C#2` keeps its id.
+    const used = new Set();
+    const pending = [];
+    for (const item of items) {
+        if (used.has(item.suffix)) {
+            pending.push(item);
+        } else {
+            used.add(item.suffix);
+            item.resolved = item.suffix;
+        }
+    }
+    for (const item of pending) {
+        for (let n = 2; ; n++) {
+            const counter = `#${n}`;
+            const suffix = `${item.suffix.slice(0, LAYOUT_ID_SUFFIX_MAX - counter.length)}${counter}`;
+            if (!used.has(suffix)) {
+                used.add(suffix);
+                item.resolved = suffix;
+                break;
+            }
+        }
+    }
+    items.sort((a, b) => a.index - b.index);
+    return new Map(items.map(item => [item.pool, item.resolved]));
+}
+
+/** Map key of one pool card: the account suffix (or '' when the provider has
+ * no account cards) and the raw pool name. */
+export function poolCardKey(accountSuffix, pool) {
+    return `${accountSuffix ?? ''}\n${String(pool ?? '')}`;
+}
+
+/**
+ * Layout ids of every quota pool card of provider `key`, keyed by
+ * poolCardKey(accountSuffix, pool).
+ *
+ * `pools` are raw pool names in remembered order.  Without account suffixes
+ * the id is `key:<pool suffix>` (for example `gemini:C_C`).  With them the
+ * provider has one card per (account, pool) pair, `key:<account>@<pool>`,
+ * using the account suffixes accountLayoutIds resolved for the account cards
+ * and the pool suffixes poolSuffixes resolved for `pools`.  Both inputs are
+ * already collision-resolved, so the popup and the settings page build the
+ * same ids from the same remembered lists.
+ */
+export function poolCardIds(key, pools, accountSuffixes = null) {
+    const suffixes = poolSuffixes(pools);
+    const names = [...suffixes.keys()];
+    const accounts = (accountSuffixes ?? [])
+        .map(suffix => String(suffix ?? ''))
+        .filter((suffix, index, list) => suffix && list.indexOf(suffix) === index);
+    const result = new Map();
+    if (!accounts.length) {
+        for (const pool of names)
+            result.set(poolCardKey('', pool), `${String(key)}:${suffixes.get(pool)}`);
+        return result;
+    }
+    for (const account of accounts) {
+        for (const pool of names)
+            result.set(poolCardKey(account, pool),
+                `${String(key)}:${composeScope(account, suffixes.get(pool))}`);
+    }
+    return result;
 }
 
 /**
@@ -400,38 +474,39 @@ function hasWorkspaceId(status) {
  * `#n` counter (still within 64 characters, truncating the workspace part),
  * assigned in raw-id order so fetch order never matters.
  *
- * A status WITHOUT a workspace id or pool has no stable identity: the first
- * keeps the bare provider key (the id of its saved entry), later ones become
+ * A status WITHOUT a workspace id has no stable identity: the first keeps the
+ * bare provider key (the id of its saved entry), later ones become
  * `key:#<index>`.  These never take a workspace's id.
  *
- * A status that carries a quota `pool` (the backend's per-metric pool name,
- * split into per-pool cards) gets `key:<sanitised pool name>`; with both a
- * workspace id and a pool the suffix is the `@`-composed form of
- * scopeSuffix.  Pool ids claim their plain suffixes in the same first pass
- * as workspace ids, so a pool named like another card's suffix is never
- * displaced by a counter.
+ * Pool-split statuses have no workspace identity of their own; their ids come
+ * from withPoolLayoutIds, which applies the shared pool mapping after this
+ * function.  They take part in the bare-key fallback only when the caller
+ * does not override them.
  */
 export function assignLayoutIds(statuses) {
     const list = statuses ?? [];
     const ids = new Array(list.length);
     const used = new Set();
-    const withScope = [];
+    const withWorkspace = [];
     list.forEach((status, index) => {
-        const workspace = hasWorkspaceId(status) ? String(status.workspace_id) : '';
-        const pool = typeof status?.pool === 'string' ? status.pool : '';
-        const suffix = scopeSuffix(workspace, pool);
-        if (suffix)
-            withScope.push({index, key: String(status?.key ?? ''), raw: workspace || pool, suffix});
+        if (hasWorkspaceId(status)) {
+            withWorkspace.push({
+                index,
+                key: String(status?.key ?? ''),
+                raw: String(status.workspace_id),
+                suffix: sanitizeLayoutSuffix(status.workspace_id),
+            });
+        }
     });
     // Code-unit order, so it is locale independent.
     const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-    withScope.sort((a, b) =>
+    withWorkspace.sort((a, b) =>
         compare(a.key, b.key) || compare(a.raw, b.raw) || a.index - b.index);
 
     // First pass: every distinct plain id is claimed before any counter id is
     // generated, so a literal workspace id such as 'a#2' is never displaced.
     const pending = [];
-    for (const item of withScope) {
+    for (const item of withWorkspace) {
         const id = `${item.key}:${item.suffix}`;
         if (used.has(id)) {
             pending.push(item);
@@ -469,6 +544,60 @@ export function assignLayoutIds(statuses) {
         ids[index] = id;
     });
     return ids;
+}
+
+/**
+ * `layoutIds` with the id of every pool status replaced by its shared pool
+ * card id (poolCardIds).
+ *
+ * Only a status whose `pool` is one of `poolOptions` is replaced: a pool the
+ * backend no longer reports keeps the fallback id from assignLayoutIds, so it
+ * can never borrow another card's id.  `accountSuffixByStatusKey` maps
+ * `accountStatusKey(status)` to the suffix accountLayoutIds resolved for that
+ * account, so a provider with accounts AND pools composes the same
+ * `<account>@<pool>` id the editor builds.  Statuses of unsplit providers
+ * pass through unchanged.
+ */
+export function withPoolLayoutIds(
+    statuses, layoutIds, poolOptions = [], accountSuffixByStatusKey = new Map(),
+) {
+    const poolsByKey = new Map();
+    for (const option of poolOptions ?? []) {
+        if (!option || typeof option.key !== 'string' || typeof option.pool !== 'string'
+            || !option.key || !option.pool)
+            continue;
+        let pools = poolsByKey.get(option.key);
+        if (!pools) {
+            pools = [];
+            poolsByKey.set(option.key, pools);
+        }
+        if (!pools.includes(option.pool))
+            pools.push(option.pool);
+    }
+    if (!poolsByKey.size)
+        return layoutIds;
+    const idsByKey = new Map();
+    return layoutIds.map((fallback, index) => {
+        const status = statuses[index];
+        const pool = typeof status?.pool === 'string' ? status.pool : '';
+        const key = String(status?.key ?? '');
+        const pools = poolsByKey.get(key);
+        if (!pool || !pools || !pools.includes(pool))
+            return fallback;
+        if (!idsByKey.has(key)) {
+            // Every resolved account suffix of this provider, so the composed
+            // ids match the ones the layout page builds for its account cards.
+            const accounts = [...new Set([...accountSuffixByStatusKey.entries()]
+                .filter(([statusKey]) => statusKey.startsWith(`${key}\n`))
+                .map(([, suffix]) => suffix)
+                .filter(Boolean))];
+            idsByKey.set(key, poolCardIds(key, pools, accounts.length ? accounts : null));
+        }
+        const accountSuffix = hasWorkspaceId(status)
+            ? accountSuffixByStatusKey.get(`${key}\n${String(status.workspace_id)}`) ?? ''
+            : '';
+        return idsByKey.get(key).get(poolCardKey(accountSuffix, pool)) ?? fallback;
+    });
 }
 
 /**
@@ -679,7 +808,7 @@ export function expandFailedWorkspaceStatuses(statuses, key, remembered = [], se
  * Split the statuses of pool-split providers into one status per quota pool.
  *
  * A provider key in `splitKeys` (the set poolSplitKeys computes from the
- * saved layout and the remembered pools) whose status is ok has its metrics
+ * saved layout and the VISIBLE remembered pools) whose status is ok has its metrics
  * grouped by the backend's per-metric `pool` name, in first-appearance
  * order; each group becomes one status with `pool` set to that name, so
  * `assignLayoutIds` gives it the pool card id and the header shows the pool
@@ -733,10 +862,15 @@ export function expandPoolStatuses(statuses, splitKeys = [], poolOptions = []) {
                 result.push({...status, pool, metrics: [], placeholder: true});
             continue;
         }
+        // Only pools listed for this key get a card: a hidden pool is not
+        // expanded even when the payload still reports metrics for it.
+        const allowed = new Set(poolsByKey.get(key) ?? []);
         const groups = new Map();
         const order = [];
         for (const metric of status.metrics ?? []) {
             const pool = typeof metric?.pool === 'string' ? metric.pool : '';
+            if (!pool || (allowed.size && !allowed.has(pool)))
+                continue;
             let group = groups.get(pool);
             if (!group) {
                 group = [];
@@ -746,18 +880,12 @@ export function expandPoolStatuses(statuses, splitKeys = [], poolOptions = []) {
             group.push(metric);
         }
         // No pool identities at all: the status cannot be split.
-        if (!order.length || (order.length === 1 && !order[0])) {
+        if (!order.length) {
             result.push(status);
             continue;
         }
-        for (const pool of order) {
-            const metrics = groups.get(pool);
-            result.push({
-                ...status,
-                ...(pool ? {pool} : {}),
-                metrics,
-            });
-        }
+        for (const pool of order)
+            result.push({...status, pool, metrics: groups.get(pool)});
     }
     return result;
 }
@@ -766,50 +894,66 @@ export function expandPoolStatuses(statuses, splitKeys = [], poolOptions = []) {
  * Provider keys that are pool-split in the saved layout.
  *
  * `layoutRaw` is the saved `popup-layout` JSON.  A provider `key` is split
- * when the layout holds at least one entry whose id is `key:<pool suffix>`
- * for a pool the provider remembers, or the `@`-composed form with that pool
- * suffix as its tail (scopeSuffix's account+pool ids).  The pool suffixes
- * come from `poolOptions` (`{key, pool}` objects, the parsed `pool-options`
- * key), so an entry for an id the backend no longer reports never splits a
- * provider on its own.  The editor answers the same question from the same
- * two settings, so the popup and the layout page always agree.
+ * when the layout holds an entry with one of the ids poolCardIds generates
+ * for its remembered pools - the plain `key:<pool suffix>` form, or the
+ * `key:<account>@<pool>` form when `accountSuffixesByKey[key]` lists the
+ * provider's resolved account suffixes.  Matching generated ids (never
+ * parsing the saved suffix) keeps detection consistent with rendering even
+ * when a pool name contains `@` or the composed parts were truncated.
+ *
+ * `poolOptions` is the parsed `pool-options` list.  The caller decides which
+ * pools are visible (the editor and the popup exclude hidden pools before
+ * calling), so a provider whose pool entries were all hidden does not count
+ * as split and keeps its merged card.
  */
-export function poolSplitKeys(layoutRaw, poolOptions = []) {
+/**
+ * Provider keys that are pool-split in the saved layout.
+ *
+ * `layoutRaw` is the saved `popup-layout` JSON.  A provider `key` is split
+ * when the layout holds an entry with one of the ids poolCardIds generates
+ * for its remembered pools - the plain `key:<pool suffix>` form, or the
+ * `key:<account>@<pool>` form when `accountSuffixesByKey[key]` lists the
+ * provider's resolved account suffixes.  Matching generated ids (never
+ * parsing the saved suffix) keeps detection consistent with rendering even
+ * when a pool name contains `@` or the composed parts were truncated.
+ *
+ * `poolOptions` is the parsed `pool-options` list.  The caller decides which
+ * pools are visible (the editor and the popup exclude hidden pools before
+ * calling), so a provider whose pool entries were all hidden does not count
+ * as split and keeps its merged card.
+ */
+export function poolSplitKeys(layoutRaw, poolOptions = [], accountSuffixesByKey = {}) {
     const parsed = parseLayoutObject(layoutRaw);
     const entries = Array.isArray(parsed?.providers) ? parsed.providers : [];
     if (!entries.length)
         return new Set();
-    const suffixes = new Map();
+    const ids = new Set(entries
+        .map(entry => (typeof entry?.id === 'string' ? entry.id : ''))
+        .filter(Boolean));
+    const poolsByKey = new Map();
     for (const option of poolOptions ?? []) {
         if (!option || typeof option.key !== 'string' || typeof option.pool !== 'string'
             || !option.key || !option.pool)
             continue;
-        let set = suffixes.get(option.key);
-        if (!set) {
-            set = new Set();
-            suffixes.set(option.key, set);
+        let pools = poolsByKey.get(option.key);
+        if (!pools) {
+            pools = [];
+            poolsByKey.set(option.key, pools);
         }
-        set.add(sanitizeLayoutSuffix(option.pool));
+        if (!pools.includes(option.pool))
+            pools.push(option.pool);
     }
     const split = new Set();
-    for (const entry of entries) {
-        const id = typeof entry?.id === 'string' ? entry.id : '';
-        const separator = id.indexOf(':');
-        if (separator <= 0)
-            continue;
-        const key = id.slice(0, separator);
-        const set = suffixes.get(key);
-        if (!set)
-            continue;
-        const suffix = id.slice(separator + 1);
-        if (set.has(suffix)) {
-            split.add(key);
-            continue;
+    for (const [key, pools] of poolsByKey) {
+        const accounts = Array.isArray(accountSuffixesByKey?.[key])
+            ? accountSuffixesByKey[key] : null;
+        const cards = poolCardIds(key, pools, accounts && accounts.length ? accounts : null);
+        for (const id of cards.values()) {
+            if (ids.has(id)) {
+                split.add(key);
+                break;
+            }
         }
-        // The @-composed account and pool form matches on the pool tail.
-        const at = suffix.lastIndexOf('@');
-        if (at > 0 && set.has(suffix.slice(at + 1)))
-            split.add(key);
     }
     return split;
 }

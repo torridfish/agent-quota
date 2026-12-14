@@ -994,11 +994,15 @@ test('the popup hides account cards and migrates the bare go entry to the first 
     // Account ids are fixed over every account before the hidden ones go.
     const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go'])");
     assert.ok(ids >= 0 && ids < hidden);
-    // Pool-split statuses are expanded before ids are assigned, so a pool
-    // card gets its own id.
+    // Pool-split statuses are expanded before ids are assigned, then the
+    // shared pool mapping overrides their ids (the ids the layout page builds).
     const expand = render.indexOf('expandPoolStatuses(');
-    const layoutIds = render.indexOf('withAccountLayoutIds(\n            poolStatuses, assignLayoutIds(poolStatuses), this._accountLayoutIds)');
-    assert.ok(expand >= 0 && layoutIds > expand);
+    const accountIds = render.indexOf(
+        'withAccountLayoutIds(\n                poolStatuses, assignLayoutIds(poolStatuses), this._accountLayoutIds)');
+    const poolIds = render.indexOf('withPoolLayoutIds(\n            poolStatuses,');
+    assert.ok(expand >= 0 && poolIds > expand && accountIds > poolIds);
+    // Hidden pool cards stay out of the popup and its split detection.
+    assert.match(extensionSource, /hiddenPoolTokens\(this\._settings\.get_strv\('hidden-pools'\)\)/);
 });
 
 // --- Issue #53: pool-split cards ---
@@ -1045,5 +1049,17 @@ test('the layout editor offers split and merge for providers with pools', () => 
 
 test('the appearance preview labels a pool card with the pool name', () => {
     const appearance = readFileSync(`${REPO_DIR}gnome-shell-extension/web-settings/appearance.js`, 'utf8');
-    assert.match(appearance, /info\.pool \?\? SAMPLE_PLANS\[providerId\] \?\? providerName/);
+    assert.match(appearance, /info\.pool \? providerName : \(SAMPLE_PLANS\[providerId\]/);
+});
+
+test('hidden pool cards have their own extension-owned setting', () => {
+    const schema = readFileSync(SCHEMA_PATH, 'utf8');
+    assert.match(schema, /<key name="hidden-pools" type="as">/);
+    const server = readFileSync(`${REPO_DIR}gnome-shell-extension/settings_server.py`, 'utf8');
+    assert.match(server, /"hidden-pools",\n/);
+    const owned = server.slice(server.indexOf('EXTENSION_OWNED_KEYS = frozenset({'),
+        server.indexOf('})', server.indexOf('EXTENSION_OWNED_KEYS = frozenset({')) + 2);
+    assert.match(owned, /"hidden-pools"/);
+    // The layout endpoint accepts it with the other per-card lists.
+    assert.match(server, /\{"hidden-metrics", "codex-workspaces", "hidden-accounts", "hidden-pools"\}/);
 });

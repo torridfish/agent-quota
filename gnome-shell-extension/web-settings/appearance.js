@@ -223,11 +223,12 @@ function liveSampleCard() {
             const providerId = cardProviderId(provider.id);
             const info = cardInfo(provider.id);
             const providerName = info.title;
-            // A pool card shows its pool name as the derived label; the other
-            // cards keep the fabricated plan (or the provider name).
+            // A pool card shows its pool name (and its account, when the
+            // provider has one) as the derived label; the other cards keep the
+            // fabricated plan (or the provider name).
             let plan = provider.placeholder
                 ? providerName
-                : (info.pool ?? SAMPLE_PLANS[providerId] ?? providerName);
+                : (info.pool ? providerName : (SAMPLE_PLANS[providerId] ?? providerName));
             if (!provider.placeholder && (providerId === 'claude' || providerId === 'codex'))
                 plan = `${plan} (Acme)`;
             const {title, user} = providerHeaderLabels(

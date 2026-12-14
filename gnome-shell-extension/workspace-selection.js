@@ -175,3 +175,70 @@ export function hiddenAccountsAfterToggle(key, accountIds, configuredEntries, wo
         return null;
     return hiddenAccountsWithShown(key, accountIds, configuredEntries, [...shown]);
 }
+
+// Quota pool visibility (`hidden-pools`).  Entries are JSON objects `{key,
+// pool}` rather than `<key>:<pool>` strings because a backend pool name may
+// itself contain ':'.  Pool cards of one provider are otherwise independent:
+// hiding one never hides or renumbers another (the ids come from
+// poolSuffixes/poolCardIds over the full remembered list).
+
+/** The `hidden-pools` entry that hides one pool of provider `key`. */
+export function hiddenPoolEntry(key, pool) {
+    return JSON.stringify({key: String(key), pool: String(pool)});
+}
+
+/** Parsed `hidden-pools` entries as `{key, pool}` objects (invalid ones skipped). */
+export function parseHiddenPoolEntries(entries) {
+    const result = [];
+    for (const entry of entries ?? []) {
+        let option = null;
+        try {
+            option = JSON.parse(entry);
+        } catch (_error) {
+            continue;
+        }
+        if (!option || typeof option !== 'object')
+            continue;
+        if (typeof option.key !== 'string' || !option.key
+            || typeof option.pool !== 'string' || !option.pool)
+            continue;
+        result.push({key: option.key, pool: option.pool});
+    }
+    return result;
+}
+
+/** Set of `${key}\n${pool}` tokens that `hidden-pools` hides. */
+export function hiddenPoolTokens(entries) {
+    return new Set(parseHiddenPoolEntries(entries).map(entry => `${entry.key}\n${entry.pool}`));
+}
+
+/**
+ * `hidden-pools` with the entry of one pool of `key` added (hidden) or
+ * removed (shown).  The other entries are kept as they are, and adding an
+ * entry twice writes it once.
+ */
+export function hiddenPoolsWith(key, pool, configuredEntries, hidden) {
+    const exact = hiddenPoolEntry(key, pool);
+    const kept = (configuredEntries ?? []).filter(entry => String(entry) !== exact);
+    return hidden ? [...kept, exact] : kept;
+}
+
+/**
+ * `hidden-pools` without invalid entries and without entries of pools that
+ * are no longer remembered, so the list does not grow when a backend drops a
+ * pool.  `remembered` is a `{key: [pool, ...]}` map; entries of a provider
+ * the map does not list are kept (nothing is known about it).  Returns the
+ * input array itself when nothing changes, so a caller can skip the write.
+ */
+export function prunedHiddenPools(configuredEntries, remembered) {
+    const configured = [...(configuredEntries ?? [])];
+    const known = remembered && typeof remembered === 'object' ? remembered : {};
+    const kept = configured.filter(entry => {
+        const parsed = parseHiddenPoolEntries([entry])[0];
+        if (!parsed)
+            return false;
+        const pools = Array.isArray(known[parsed.key]) ? known[parsed.key].map(String) : null;
+        return pools === null || pools.includes(parsed.pool);
+    });
+    return kept.length === configured.length ? configured : kept;
+}

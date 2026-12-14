@@ -11,7 +11,12 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {effectiveWorkspaceIds, filterCodexStatuses, filterHiddenAccounts} from './workspace-selection.js';
+import {
+    effectiveWorkspaceIds,
+    filterCodexStatuses,
+    filterHiddenAccounts,
+    hiddenPoolTokens,
+} from './workspace-selection.js';
 import {
     resetText,
     resetTextGlobal,
@@ -33,6 +38,7 @@ import {
     parseLayoutAtColumns,
     poolSplitKeys,
     withAccountLayoutIds,
+    withPoolLayoutIds,
 } from './layout-model.js';
 import {
     circleGaugeLayout,
@@ -371,14 +377,33 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // Their layout ids are fixed first, over every account, so hiding one
         // account never changes the id of another (see accountLayoutIdMap).
         this._accountLayoutIds = accountLayoutIdMap(statuses, ['go']);
+        // The resolved suffix of each account card id (`abc123` in
+        // `go:abc123`).  A composed pool card reuses it, so an id with both an
+        // account and a pool is `go:abc123@C_C` in the popup and in the page.
+        this._accountSuffixes = new Map();
+        this._accountSuffixesByKey = {};
+        for (const [statusKey, id] of this._accountLayoutIds) {
+            const separator = id.indexOf(':');
+            const suffix = id.slice(separator + 1);
+            const key = statusKey.slice(0, statusKey.indexOf('\n'));
+            this._accountSuffixes.set(statusKey, suffix);
+            (this._accountSuffixesByKey[key] ??= []).push(suffix);
+        }
         // Quota pools the backend reports, remembered for the layout editor's
         // pool split (and for a failed split provider's placeholder cards).
         this._rememberPoolOptions(statuses);
         // Which providers the user split into per-pool cards: the saved layout
         // holds their pool card ids, matched against the remembered pools.
+        // Hidden pools (`hidden-pools`) are left out, so a provider whose
+        // every pool is hidden keeps its merged card.
+        this._poolOptions = parsePoolOptions(this._settings.get_strv('pool-options'));
+        const hiddenPools = hiddenPoolTokens(this._settings.get_strv('hidden-pools'));
+        this._visiblePoolOptions = this._poolOptions.filter(option =>
+            !hiddenPools.has(`${option.key}\n${option.pool}`));
         this._poolSplit = poolSplitKeys(
             this._settings.get_string('popup-layout'),
-            parsePoolOptions(this._settings.get_strv('pool-options')),
+            this._visiblePoolOptions,
+            this._accountSuffixesByKey,
         );
         statuses = filterHiddenAccounts(statuses, this._settings.get_strv('hidden-accounts'));
         this._rememberMetricOptions(statuses);
@@ -549,18 +574,31 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             ),
         );
         // A provider the user split into pool cards renders one card per
-        // quota pool (see expandPoolStatuses); every other status passes
-        // through.  The merged card's ids, positions and shapes stay saved.
+        // visible quota pool (see expandPoolStatuses); every other status
+        // passes through.  The merged card's ids, positions and shapes stay
+        // saved.
+        const visiblePools = this._visiblePoolOptions
+            ?? parsePoolOptions(this._settings.get_strv('pool-options'));
+        const splitForRender = new Set([...(this._poolSplit ?? new Set())]
+            .filter(key => visiblePools.some(option => option.key === key)));
         const poolStatuses = expandPoolStatuses(
             statuses,
-            this._poolSplit ?? new Set(),
-            parsePoolOptions(this._settings.get_strv('pool-options')),
+            splitForRender,
+            visiblePools,
         );
         // Codex reports one status per workspace, all with key 'codex'; the
         // layout needs a unique id per card.  Hidden-metric keys and the
         // remembered metric options stay per provider (status.key).
-        const layoutIds = withAccountLayoutIds(
-            poolStatuses, assignLayoutIds(poolStatuses), this._accountLayoutIds);
+        // Pool statuses then take the shared pool card ids (the same
+        // poolCardIds mapping the layout page builds), composed with the
+        // account suffix when the provider has accounts AND pools.
+        const layoutIds = withPoolLayoutIds(
+            poolStatuses,
+            withAccountLayoutIds(
+                poolStatuses, assignLayoutIds(poolStatuses), this._accountLayoutIds),
+            visiblePools,
+            this._accountSuffixes ?? new Map(),
+        );
         const metricsByProvider = new Map();
         const hiddenMetrics = new Set(this._settings.get_strv('hidden-metrics'));
         const savedOrders = this._savedLayoutOrders();
