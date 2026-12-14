@@ -227,17 +227,22 @@ The Codex CLI holds one sign-in at a time: `codex login` replaces `~/.codex/auth
 CODEX_ACCESS_TOKEN_1=eyJ...
 CODEX_REFRESH_TOKEN_1=...
 CODEX_TITLE_1=Personal
+CODEX_ID_1=4f2a91c0d3e7
 CODEX_ACCESS_TOKEN_2=eyJ...
 CODEX_TITLE_2=Work
 ```
 
-`CODEX_ACCESS_TOKEN_<n>` is the account's ChatGPT access token. Copy it from the `tokens.access_token` field of that account's `~/.codex/auth.json` (sign in with `codex login`, copy the file aside, sign in as the second account), or read it from a ChatGPT session. `CODEX_REFRESH_TOKEN_<n>` is optional: when the access token is rejected, agent-quota exchanges it for a fresh access token the same way the Codex CLI does, so the card keeps working without a re-paste. `CODEX_ACCOUNT_ID_<n>` is optional and adds the `ChatGPT-Account-Id` header. `CODEX_TITLE_<n>` is the card title and must be unique; without it a card without a title shows the plan the usage endpoint reports, and a failed card shows the first free `Codex N`.
+`CODEX_ACCESS_TOKEN_<n>` is the account's ChatGPT access token. Copy it from the `tokens.access_token` field of that account's `~/.codex/auth.json` (sign in with `codex login`, copy the file aside, sign in as the second account), or read it from a ChatGPT session. `CODEX_REFRESH_TOKEN_<n>` is optional: when the access token is rejected, agent-quota exchanges it for a fresh access token through the same OAuth endpoint and client id the Codex CLI uses. The new access token and any rotated refresh token are written back to `codex.conf` immediately, under the credential-file lock, so the card keeps working without another paste, and two processes cannot spend the same single-use refresh token at once. `CODEX_ACCOUNT_ID_<n>` is optional and adds the `ChatGPT-Account-Id` header. `CODEX_TITLE_<n>` is the card title and must be unique; without it a card without a title shows the plan the usage endpoint reports, and a failed card shows the first free `Codex N`. No two accounts may share an access token or a non-empty refresh token.
+
+`CODEX_ID_<n>` is the card's immutable identity. The tool writes it on the next save, using the fingerprint of the account's current secret so an existing layout keeps its card. It never changes on its own, so a token rotation, a replaced access token or a rename does not move the card. Delete the line and the next save derives a new id from the current secret (a new card with a default layout).
+
+Sharing a refresh token with an active Codex CLI installation or another tool is risky: a rotating refresh token can be valid only once, so whichever program exchanges it first may invalidate the copy held by the other. Use separate sign-ins for agent-quota and the CLI when possible, or paste a fresh access token when a card reports a rejected token.
 
 Each saved account becomes its own card. `agent-quota setup`, or **Providers → Codex** in the GNOME settings page, writes this file for you and asks for a token and a title with every account. The editors add up to 10 accounts; more entries in the file are still shown. Stale spellings such as `CODEX_ACCESS_TOKEN_0` are ignored and removed on the next save.
 
-With saved accounts, the browser sign-in is not fetched and the **Displayed workspaces** selection does not apply; remove the saved accounts to bring the workspaces back. In the GNOME extension, each saved account has its own card on the **Layout** page, so you can set its position and gauges separately. With two or more accounts, the **Show** switch on each account row (**Providers → Codex**) hides or shows that card in the popup; you can also drag a card to the tray on the Layout page. At least one account stays visible while Codex is on.
+With saved accounts, the browser sign-in is not fetched and the **Displayed workspaces** selection does not apply; remove the saved accounts to bring the workspaces back. A layout saved for a browser workspace is kept while accounts are active, so removing the accounts restores that workspace card with its position, gauges and label. In the GNOME extension, each saved account has its own card on the **Layout** page, so you can set its position and gauges separately. With two or more accounts, the **Show** switch on each account row (**Providers → Codex**) hides or shows that card in the popup; you can also drag a card to the tray on the Layout page. At least one account stays visible while Codex is on.
 
-A card's layout follows its refresh token (or, without one, its access token), so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing both tokens gives it a new card.
+A card's layout follows `CODEX_ID_<n>`, so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing both tokens keeps the same card because the id is separate from the credentials.
 
 ### OpenCode Go accounts
 
