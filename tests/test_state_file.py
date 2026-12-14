@@ -731,6 +731,26 @@ class ZaiMetadataCredentialTests(unittest.TestCase):
         result = self.assert_output_clean(statuses, self.OPAQUE)
         self.assertEqual(result["statuses"][0]["plan"], "Team")
 
+    def test_credential_as_a_dict_key_in_level_is_scrubbed(self) -> None:
+        token = self.OPAQUE
+        payload = {
+            "success": True,
+            "data": {
+                # A malformed level object whose key is the credential; the
+                # plan formatter stringifies it.
+                "level": {token: "Pro"},
+                "limits": [
+                    {"type": "TOKENS_LIMIT", "unit": 3, "percentage": 10}
+                ],
+            },
+        }
+        with mock.patch("urllib.request.urlopen", return_value=self.response(payload)):
+            statuses = self.statuses(token)
+        result = self.assert_output_clean(statuses, self.OPAQUE)
+        # The dict is formatted as text; only the redaction marker may remain.
+        plan = result["statuses"][0]["plan"].lower()
+        self.assertIn("[redacted]", plan)
+
 
 class DeepSeekBalancePrecisionTests(unittest.TestCase):
     """Round 3, finding 3: valid balances keep their precision."""
@@ -804,6 +824,146 @@ class NonFinitePercentageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 agent_quota.write_state_file(target, {"pct": float("nan")})
             self.assertFalse(target.exists())
+
+
+class RecursiveRedactionTests(unittest.TestCase):
+    """Second-opinion P1-a: dict keys bypass recursive redaction."""
+
+    OPAQUE = "Synth" + "etic123" + "456789"
+
+    def test_known_secret_in_dict_keys_is_removed(self) -> None:
+        value = {self.OPAQUE: {"nested": self.OPAQUE}, "safe": 1}
+        cleaned = common.redact_known_secret_json(value, self.OPAQUE)
+        text = json.dumps(cleaned)
+        self.assertNotIn(self.OPAQUE.lower(), text.lower())
+        self.assertEqual(cleaned["safe"], 1)
+
+    def test_pattern_redaction_covers_dict_keys(self) -> None:
+        secret = "sk-abcdefgh1234"
+        cleaned = agent_quota._redact_json({secret: secret, "safe": 1})
+        text = json.dumps(cleaned)
+        self.assertNotIn(secret, text)
+        self.assertEqual(cleaned["safe"], 1)
+
+    def test_serialized_payload_redacts_nested_metric_dict_keys(self) -> None:
+        # A provider-supplied object can smuggle a credential in a key; the
+        # final pass must clean it before JSON serialization.
+        secret = "sk-abcdefgh1234"
+        payload = agent_quota._redact_json({"level": {secret: "Pro"}})
+        self.assertNotIn(secret, json.dumps(payload))
+
+
+class ProseRedactionTests(unittest.TestCase):
+    """Second-opinion P2-2 / P3-2: sessionKey and prose tails."""
+
+    def test_session_key_assignment_is_redacted(self) -> None:
+        for text in ("sessionKey=abc123", "session_key=abc123", "session-key=abc123"):
+            with self.subTest(text=text):
+                redacted = agent_quota.redact_secrets(text)
+                self.assertNotIn("abc123", redacted)
+                self.assertIn("[redacted]", redacted)
+
+    def test_later_credential_in_the_same_clause_is_redacted(self) -> None:
+        redacted = agent_quota.redact_secrets(
+            "invalid token sk-abcdefgh other=1 password secret123"
+        )
+        self.assertNotIn("sk-abcdefgh", redacted)
+        self.assertNotIn("secret123", redacted)
+        self.assertIn("other=1", redacted)
+
+    def test_date_prose_is_not_a_credential(self) -> None:
+        for text in (
+            "Session 2026-04-14",
+            "Session 2026-04-14T10:30:00Z",
+            "session 2026-04-14 10:30",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(agent_quota.redact_secrets(text), text)
+
+
+class DecimalBoundTests(unittest.TestCase):
+    """Second-opinion P1-b: a huge Decimal exponent must not exhaust memory."""
+
+    def test_huge_exponents_render_none(self) -> None:
+        for value in ("1e10000", "1e-10000", "9" * 2000):
+            with self.subTest(value=value[:12]):
+                self.assertIsNone(common.decimal_text(value))
+
+    def test_zero_with_a_large_exponent_renders_zero(self) -> None:
+        self.assertEqual(common.decimal_text("0E-10000"), "0")
+
+    def test_normal_values_still_keep_precision(self) -> None:
+        self.assertEqual(common.decimal_text("12345.67"), "12345.67")
+        self.assertEqual(common.decimal_text("0.12345678"), "0.12345678")
+
+
+class CacheWriteFailureTests(unittest.TestCase):
+    """Second-opinion P2-1: a failed cache write reports the fetch time."""
+
+    def setUp(self) -> None:
+        import time as _time
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.cache_dir = Path(self._tmp.name)
+        self._patch = mock.patch.object(common, "CACHE_DIR", self.cache_dir)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        self.addCleanup(common.take_cache_events)
+        self._time = _time
+
+    def test_failed_write_keeps_the_fetch_time(self) -> None:
+        cache_file = self.cache_dir / "write-failure-probe.json"
+        cache_file.write_text(json.dumps({"old": True}))
+        old = self._time.time() - 3600
+        os.utime(cache_file, (old, old))
+        cache_file.chmod(0o444)
+        self.addCleanup(cache_file.chmod, 0o644)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            data = common.get_cached_or_fetch(
+                "write-failure-probe", lambda: {"fresh": True}, ttl=0
+            )
+        self.assertEqual(data, {"fresh": True})
+        events = common.take_cache_events()
+        self.assertEqual(events[-1].name, "write-failure-probe")
+        self.assertLess(abs(self._time.time() - events[-1].mtime), 5)
+        self.assertIn("could not write cache", err.getvalue())
+
+
+class PlatformImportTests(unittest.TestCase):
+    """Second-opinion P2-4: non-POSIX platforms must still import the CLI."""
+
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def run_python(self, code: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(self.ROOT), capture_output=True, text=True, timeout=30,
+        )
+
+    def test_import_succeeds_without_fcntl(self) -> None:
+        result = self.run_python(
+            "import sys; sys.modules['fcntl'] = None; import agent_quota; print('ok')"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ok", result.stdout)
+
+    def test_lock_reports_a_controlled_error_without_fcntl(self) -> None:
+        code = (
+            "import sys, tempfile, pathlib\n"
+            "sys.modules['fcntl'] = None\n"
+            "import agent_quota\n"
+            "with tempfile.TemporaryDirectory() as d:\n"
+            "    try:\n"
+            "        with agent_quota.state_writer_lock(pathlib.Path(d) / 'state.json'):\n"
+            "            pass\n"
+            "    except agent_quota.StateWriteError:\n"
+            "        print('controlled')\n"
+        )
+        result = self.run_python(code)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("controlled", result.stdout)
 
 
 class FreshnessTests(unittest.TestCase):
@@ -1129,6 +1289,20 @@ class WriteStateCliTests(unittest.TestCase):
                 self.assertIn(message, err)
                 self.assertEqual(out, "")
 
+    def test_directory_and_empty_state_paths_are_controlled_errors(self) -> None:
+        for path in (".", "/", ""):
+            with self.subTest(path=path):
+                code, out, err = run_main(["--write-state", path])
+                self.assertEqual(code, 2, err)
+                self.assertIn("cannot write state file", err)
+                self.assertIn("not a state file path", err)
+                self.assertEqual(out, "")
+
+    def test_write_state_file_rejects_a_directory_target(self) -> None:
+        with self.assertRaises(StateWriteError) as ctx:
+            agent_quota.write_state_file(".", {})
+        self.assertIn("not a state file path", str(ctx.exception))
+
 
 class FakeClock:
     """Monotonic clock plus a sleeper, advanced only by recorded work."""
@@ -1312,6 +1486,40 @@ class ExampleConsumerTests(unittest.TestCase):
         payload = self.one_line_payload(self.run_script())
         self.assertEqual(payload["class"], "warning")
         self.assertIn("stale provider data", payload["tooltip"])
+
+    def test_all_providers_failed_is_an_error_not_ok(self) -> None:
+        agent_quota.write_state_file(self.state, {
+            "schema_version": 1,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "statuses": [
+                {
+                    "key": "claude", "name": "Claude", "state": "auth_err",
+                    "error": "401 no cookie", "metrics": [],
+                },
+                {
+                    "key": "codex", "name": "Codex", "state": "net_err",
+                    "error": "timed out", "metrics": [],
+                },
+            ],
+        })
+        payload = self.one_line_payload(self.run_script())
+        self.assertEqual(payload["class"], "critical")
+        self.assertIn("error", payload["text"])
+        self.assertIn("Claude: auth_err: 401 no cookie", payload["tooltip"])
+        self.assertIn("Codex: net_err: timed out", payload["tooltip"])
+
+    def test_failed_provider_appears_in_tooltip_with_metrics(self) -> None:
+        self.write_sample()
+        raw = json.loads(self.state.read_text())
+        raw["statuses"].append({
+            "key": "codex", "name": "Codex", "state": "auth_err",
+            "error": "401 no cookie", "metrics": [],
+        })
+        agent_quota.write_state_file(self.state, raw)
+        payload = self.one_line_payload(self.run_script())
+        self.assertEqual(payload["class"], "critical")
+        self.assertIn("Claude 7d 8%", payload["text"])
+        self.assertIn("Codex: auth_err: 401 no cookie", payload["tooltip"])
 
     def test_missing_state_file_is_valid_json_for_odd_paths(self) -> None:
         odd = Path(self._tmp.name) / 'weird"name\\state.json'

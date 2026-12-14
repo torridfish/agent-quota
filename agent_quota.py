@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import math
 import os
@@ -2240,7 +2239,7 @@ def _redact_json(value: object) -> object:
     if isinstance(value, list):
         return [_redact_json(item) for item in value]
     if isinstance(value, dict):
-        return {key: _redact_json(item) for key, item in value.items()}
+        return {_text(key): _redact_json(item) for key, item in value.items()}
     return value
 
 
@@ -2290,6 +2289,20 @@ class StateWriteError(Exception):
     """The state file could not be written; `str` names the path and the reason."""
 
 
+def _state_target(path: str | os.PathLike) -> Path:
+    """The state path as a writable file target, or a controlled error.
+
+    `.` and `/` have an empty name and would otherwise raise a bare ValueError
+    from `Path.with_name` before the CLI's error handling runs.
+    """
+    target = Path(path).expanduser()
+    if not target.name:
+        raise StateWriteError(
+            f"{target}: not a state file path (is it a directory?)"
+        )
+    return target
+
+
 def write_state_file(path: str | os.PathLike, payload: dict) -> None:
     """Atomically write `payload` as JSON to `path`.
 
@@ -2301,7 +2314,7 @@ def write_state_file(path: str | os.PathLike, payload: dict) -> None:
     Raises StateWriteError when the target is unwritable; the temp file is
     removed and the previous file, if any, stays intact.
     """
-    target = Path(path).expanduser()
+    target = _state_target(path)
     directory = target.parent if str(target.parent) else Path(".")
     temp_name: str | None = None
     try:
@@ -2351,13 +2364,21 @@ def state_writer_lock(path: str | os.PathLike) -> Iterator[None]:
     still holds the old one. Refuses immediately with StateWriteError when
     another writer holds the lock.
     """
-    target = Path(path).expanduser()
+    target = _state_target(path)
     lock_path = target.with_name(target.name + ".lock")
     directory = target.parent if str(target.parent) else Path(".")
     try:
         directory.mkdir(parents=True, exist_ok=True)
     except OSError:
         pass  # os.open below reports the same problem with the lock path
+    try:
+        # POSIX-only module: import it where the lock is used, so CLI commands
+        # that never write a state file keep working on non-POSIX platforms.
+        import fcntl
+    except ImportError as exc:
+        raise StateWriteError(
+            "state file locking is not supported on this platform"
+        ) from exc
     try:
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError as exc:
@@ -2506,13 +2527,13 @@ def main() -> int:
 
     if args.json and args.watch is not None:
         parser.error("--json cannot be combined with --watch")
-    if args.write_state and args.json:
+    if args.write_state is not None and args.json:
         parser.error("--write-state cannot be combined with --json")
-    if args.write_state and args.watch is not None:
+    if args.write_state is not None and args.watch is not None:
         parser.error("--write-state cannot be combined with --watch")
-    if args.write_state and args.command:
+    if args.write_state is not None and args.command:
         parser.error("--write-state cannot be combined with a subcommand")
-    if args.interval is not None and not args.write_state:
+    if args.interval is not None and args.write_state is None:
         parser.error("--interval requires --write-state")
     if args.interval is not None and args.interval < 1:
         parser.error("--interval must be at least 1 second")
@@ -2546,7 +2567,7 @@ def main() -> int:
     console = Console()
     browsers = args.browser
 
-    if args.watch is None and not args.write_state:
+    if args.watch is None and args.write_state is None:
         statuses = fetch_all(providers, browsers, provider_browsers)
         if args.json:
             print(
@@ -2558,7 +2579,7 @@ def main() -> int:
         console.print(render_tables(statuses, show_user=show_user))
         return 0 if all(s.state == "ok" for s in statuses) else 1
 
-    if args.write_state:
+    if args.write_state is not None:
         # Provider problems stay inside the payload (state/error fields); the
         # exit code only answers whether the state file itself was written, so
         # a panel treats "auth expired" as data, not as a dead daemon.

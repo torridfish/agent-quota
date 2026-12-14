@@ -35,7 +35,15 @@ _SECRET_LABEL = (
     r"(?:api|access|secret|private|master)[_-]?key|key|"
     r"access[_-]?token|refresh[_-]?token|"
     r"auth(?:orization)?(?:[_-]?(?:token|key))?|"
-    r"token|secret|password|passwd|cookie|set-cookie|session(?:[_-]?id)?"
+    r"token|secret|password|passwd|cookie|set-cookie|"
+    r"session[_-]?key|session(?:[_-]?id)?"
+)
+
+# Date and timestamp values follow "Session 2026-04-14" prose in ordinary
+# errors; they are not credentials.
+_DATE_LIKE_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}"
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
 )
 
 # Credential-bearing headers are redacted whole: one header can carry several
@@ -98,6 +106,8 @@ def _looks_secret(value: str) -> bool:
     """
     if len(value) < 6:
         return False
+    if _DATE_LIKE_RE.fullmatch(value):
+        return False
     if any(char.isdigit() or char in "_-./+=~:" for char in value):
         return True
     if value.isupper():
@@ -121,9 +131,10 @@ def _redact_context(match: re.Match[str]) -> str:
         return match.group(0)
     # Drop unlabelled trailing tokens, but keep a recognizable following
     # assignment (`other=1`); the assignment pass redacts it if it is itself a
-    # credential.
+    # credential. Re-run the full redaction on the tail so a later credential
+    # in the same clause (`other=1 password secret`) is not skipped.
     later = _ASSIGNMENT_START_RE.search(rest)
-    tail = rest[later.start() :] if later else ""
+    tail = redact_secrets(rest[later.start() :]) if later else ""
     return f"{label} [redacted]{tail}"
 
 
@@ -170,7 +181,11 @@ def redact_known_secret_json(value: object, *secrets: str | None) -> object:
         return [redact_known_secret_json(item, *secrets) for item in value]
     if isinstance(value, dict):
         return {
-            key: redact_known_secret_json(item, *secrets)
+            (
+                redact_known_secret(key, *secrets)
+                if isinstance(key, str)
+                else key
+            ): redact_known_secret_json(item, *secrets)
             for key, item in value.items()
         }
     return value
@@ -225,15 +240,27 @@ class CacheEvent:
 # thread-local list records exactly the cache events of one provider fetch even
 # when several run concurrently. `take_cache_events` clears it after the read.
 _CACHE_EVENTS = threading.local()
+_CACHE_WRITE_WARNED: set[str] = set()
 
 
-def _record_cache_event(name: str, cache_file: Path, ttl: int) -> None:
-    try:
-        mtime = cache_file.stat().st_mtime
-    except OSError:
-        # The data is fresh in this process even if the cache write failed;
-        # the file name still tells a reader which cache it corresponds to.
-        mtime = time.time()
+def _warn_cache_write_failure(name: str, path: Path, exc: BaseException) -> None:
+    """Report a cache write failure once per cache name, without its payload."""
+    if name in _CACHE_WRITE_WARNED:
+        return
+    _CACHE_WRITE_WARNED.add(name)
+    sys.stderr.write(f"agent-quota: could not write cache {path}: {exc}\n")
+
+
+def _record_cache_event(
+    name: str, cache_file: Path, ttl: int, mtime: float | None = None
+) -> None:
+    if mtime is None:
+        try:
+            mtime = cache_file.stat().st_mtime
+        except OSError:
+            # The data is fresh in this process even if the cache write failed;
+            # the file name still tells a reader which cache it corresponds to.
+            mtime = time.time()
     events = getattr(_CACHE_EVENTS, "events", None)
     if events is None:
         events = _CACHE_EVENTS.events = []
@@ -332,19 +359,25 @@ def get_cached_or_fetch(
         # Fetch fresh data
         data = fetch_func()
 
-        # Save to cache
+        # Save to cache. A failure is reported once and the freshness event
+        # keeps the fetch time, not the stale mtime of the file left on disk.
+        cache_written = False
         try:
             with open(cache_file, 'w') as f:
                 json.dump(data, f)
-        except Exception:
+            cache_written = True
+        except Exception as exc:
             # Failed to save cache, but we have the data
-            pass
+            _warn_cache_write_failure(cache_name, cache_file, exc)
 
         # Record the policy a later normal read would apply, not the `ttl=0`
         # passed by a forced refresh.
         policy = ttl if policy_ttl is None else policy_ttl
         _record_cache_event(
-            cache_name, cache_file, _effective_ttl(policy, ttl_for, data)
+            cache_name,
+            cache_file,
+            _effective_ttl(policy, ttl_for, data),
+            mtime=None if cache_written else time.time(),
         )
         return data
 
@@ -595,6 +628,13 @@ def decimal_text(value: object) -> str | None:
     except (InvalidOperation, ValueError):
         return None
     if not number.is_finite():
+        return None
+    if number == 0:
+        return "0"
+    # A provider can send `1e999999999`: format(number, "f") would try to
+    # materialise a billion digits. Bound both the exponent and the digit
+    # count so a hostile response cannot exhaust memory.
+    if abs(number.adjusted()) > 1000 or len(number.as_tuple().digits) > 1000:
         return None
     return format(number, "f")
 
