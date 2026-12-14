@@ -16,7 +16,7 @@ import {
     filterCodexStatuses,
     filterHiddenAccounts,
     filterHiddenPoolMetrics,
-    hiddenPoolTokens,
+    isPoolHidden,
 } from './workspace-selection.js';
 import {
     resetText,
@@ -36,7 +36,11 @@ import {
     migrateAccountTitleTopbarPins,
     migrateBareAccountLayoutJson,
     migrateBareProviderLayoutJson,
+    LAYOUT_ID_SUFFIX_MAX,
     parseLayoutAtColumns,
+    poolNamesAcross,
+    poolSuffixHints,
+    poolSuffixes,
     poolSplitKeys,
     withAccountLayoutIds,
     withPoolLayoutIds,
@@ -403,9 +407,9 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // pool never renumbers the others; visibility only decides which of
         // the resulting cards are rendered.
         this._poolOptions = parsePoolOptions(this._settings.get_strv('pool-options'));
-        const hiddenPools = hiddenPoolTokens(this._settings.get_strv('hidden-pools'));
+        const hiddenPools = this._settings.get_strv('hidden-pools');
         this._visiblePoolOptions = this._poolOptions.filter(option =>
-            !hiddenPools.has(`${option.key}\n${option.pool}`));
+            !isPoolHidden(option.key, option.pool, hiddenPools, option.workspace ?? ''));
         this._poolSplit = poolSplitKeys(
             this._settings.get_string('popup-layout'),
             this._poolOptions,
@@ -797,11 +801,38 @@ class AgentQuotaIndicator extends PanelMenu.Button {
     }
 
     _rememberPoolOptions(statuses) {
-        const options = mergePoolOptions(
+        const merged = mergePoolOptions(
             this._settings.get_strv('pool-options'), statuses);
+        const options = parsePoolOptions(merged);
+        // Resolve one layout suffix per pool and persist it.  A pool keeps
+        // the suffix it resolved to before, so when a colliding pool
+        // disappears the survivor does not rename and inherit the other
+        // card's saved entry.
+        const byKey = new Map();
+        for (const option of options) {
+            let entries = byKey.get(option.key);
+            if (!entries) {
+                entries = [];
+                byKey.set(option.key, entries);
+            }
+            entries.push(option);
+        }
+        const stored = [];
+        for (const [key, entries] of byKey) {
+            const suffixes = poolSuffixes(
+                poolNamesAcross(entries), LAYOUT_ID_SUFFIX_MAX, poolSuffixHints(entries));
+            for (const entry of entries) {
+                stored.push(JSON.stringify({
+                    key,
+                    pool: entry.pool,
+                    ...(entry.workspace ? {workspace: entry.workspace} : {}),
+                    ...(suffixes.get(entry.pool) ? {suffix: suffixes.get(entry.pool)} : {}),
+                }));
+            }
+        }
         const current = this._settings.get_strv('pool-options');
-        if (current.length !== options.length || current.some((value, index) => value !== options[index]))
-            this._settings.set_strv('pool-options', options);
+        if (current.length !== stored.length || current.some((value, index) => value !== stored[index]))
+            this._settings.set_strv('pool-options', stored);
     }
 
     _rememberCodexWorkspaces(statuses) {

@@ -124,3 +124,58 @@ class PoolIdentityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GroupNameCollisionTests(unittest.TestCase):
+    """Two source groups must never share one pool identity (brief P2-3)."""
+
+    def test_unknown_groups_sharing_a_first_word_stay_separate(self) -> None:
+        payload = {
+            "groups": [
+                {"name": "Premium Models",
+                 "buckets": [{"window": "5h", "remaining_fraction": 0.9}]},
+                {"name": "Premium Extended",
+                 "buckets": [{"window": "5h", "remaining_fraction": 0.8}]},
+            ]
+        }
+
+        rows = gemini_usage_windows({"groups": _parse_usage(payload)})
+
+        self.assertEqual(
+            sorted(window["pool"] for _, window in rows),
+            ["Premium Extended", "Premium Models"],
+        )
+        self.assertEqual(
+            sorted(label for label, _ in rows),
+            ["Premium Extended 5h", "Premium Models 5h"],
+        )
+
+    def test_identical_group_titles_get_distinct_pools(self) -> None:
+        payload = {
+            "groups": [
+                {"name": "Premium", "buckets": [{"window": "5h", "remaining_fraction": 0.9}]},
+                {"name": "Premium", "buckets": [{"window": "5h", "remaining_fraction": 0.8}]},
+            ]
+        }
+
+        rows = gemini_usage_windows({"groups": _parse_usage(payload)})
+
+        self.assertEqual(
+            sorted(window["pool"] for _, window in rows),
+            ["Premium#1", "Premium#2"],
+        )
+
+    def test_unknown_group_still_joins_a_known_pool(self) -> None:
+        payload = {
+            "groups": [
+                {"name": "Gemini Research",
+                 "buckets": [{"window": "5h", "remaining_fraction": 0.7}]},
+                {"name": "Gemini Models",
+                 "buckets": [{"window": "weekly", "remaining_fraction": 0.6}]},
+            ]
+        }
+
+        rows = gemini_usage_windows({"groups": _parse_usage(payload)})
+
+        self.assertEqual([window["pool"] for _, window in rows], ["Gemini", "Gemini"])
+

@@ -681,11 +681,17 @@ export function parsePoolOptions(entries) {
             || typeof option.pool !== 'string' || !option.pool)
             continue;
         // An account-scoped entry remembers that ONE account reports the pool;
-        // a provider-wide entry (no `workspace`) applies to every account.
+        // a provider-wide entry (no `workspace`) applies to every account.  A
+        // `suffix` is the layout suffix this pool resolved to last time; it
+        // keeps the card id stable when another pool appears or disappears.
         const workspace = typeof option.workspace === 'string' ? option.workspace : '';
-        result.push(workspace
-            ? {key: option.key, pool: option.pool, workspace}
-            : {key: option.key, pool: option.pool});
+        const suffix = typeof option.suffix === 'string' ? option.suffix : '';
+        result.push({
+            key: option.key,
+            pool: option.pool,
+            ...(workspace ? {workspace} : {}),
+            ...(suffix ? {suffix} : {}),
+        });
     }
     return result;
 }
@@ -752,6 +758,13 @@ export function mergePoolOptions(previous, statuses) {
         }
     }
 
+    // A pool keeps the suffix it resolved to before, so a colliding pool that
+    // disappears does not rename the survivor (and steal its saved entry).
+    const previousSuffix = new Map();
+    for (const option of previousOptions) {
+        if (option.suffix)
+            previousSuffix.set(`${option.key}\n${option.pool}`, option.suffix);
+    }
     const result = [];
     const seen = new Set();
     const push = (key, pool, workspace) => {
@@ -759,7 +772,13 @@ export function mergePoolOptions(previous, statuses) {
         if (seen.has(id))
             return;
         seen.add(id);
-        result.push(JSON.stringify(workspace ? {key, pool, workspace} : {key, pool}));
+        const suffix = previousSuffix.get(`${key}\n${pool}`) ?? '';
+        result.push(JSON.stringify({
+            key,
+            pool,
+            ...(workspace ? {workspace} : {}),
+            ...(suffix ? {suffix} : {}),
+        }));
     };
     const previousOf = key => previousOptions.filter(option => option.key === key);
 

@@ -19,6 +19,7 @@ import {
     poolCardKey,
     poolNamesAcross,
     poolNamesFor,
+    poolSuffixHints,
     poolSplitKeys,
     PREVIEW_METRICS_UNAVAILABLE,
     providerGridSpan,
@@ -30,6 +31,7 @@ import {
     hiddenAccountsAfterToggle,
     hiddenAccountsWithShown,
     hiddenPoolEntry,
+    isPoolHidden,
     parseHiddenPoolEntries,
     prunedHiddenPools,
     prunedHiddenAccounts,
@@ -306,18 +308,19 @@ export function hiddenPools(data = state.data) {
 }
 
 /**
- * Remembered pools of `providerId` that are not hidden, in stored order.
- * `includeHidden` is for the split action, which shows every remembered pool
- * again.
+ * Remembered pools of `providerId` with at least one visible card, in stored
+ * order.  `includeHidden` is for the split action, which shows every
+ * remembered pool again.  A pool hidden for one account can still be visible
+ * through another account's card (hidden-pools entries are account-aware).
  */
 export function visiblePoolNames(providerId, data = state.data, includeHidden = false) {
     const names = providerPoolNames(providerId, data);
     if (includeHidden)
         return names;
-    const hidden = new Set(hiddenPools(data)
-        .filter(entry => entry.key === providerId)
-        .map(entry => entry.pool));
-    return names.filter(pool => !hidden.has(pool));
+    const hidden = data?.settings?.['hidden-pools'] ?? [];
+    return names.filter(pool => poolCards(providerId, data).some(card =>
+        card.pool === pool
+        && !isPoolHidden(card.providerId, card.pool, hidden, card.workspaceId ?? '')));
 }
 
 /**
@@ -334,9 +337,10 @@ export function poolCards(providerId, data = state.data) {
     const pools = poolNamesAcross(options);
     if (!pools.length)
         return [];
+    const hints = poolSuffixHints(options);
     const accounts = accountOptions(providerId, data);
     if (!accounts.length) {
-        const ids = poolCardIds(providerId, pools);
+        const ids = poolCardIds(providerId, pools, null, hints);
         return pools.map(pool => ({
             id: ids.get(poolCardKey('', pool)),
             providerId,
@@ -350,7 +354,7 @@ export function poolCards(providerId, data = state.data) {
     // remembered list is account-scoped.
     const accountIds = accountLayoutIds(providerId, accounts.map(option => option.id));
     const suffixes = accountIds.map(id => id.slice(providerId.length + 1));
-    const ids = poolCardIds(providerId, pools, suffixes);
+    const ids = poolCardIds(providerId, pools, suffixes, hints);
     const provider = data?.providers?.find(item => item.id === providerId);
     const cards = [];
     accounts.forEach((account, index) => {
@@ -385,10 +389,12 @@ export function poolSplitProviders(data = state.data) {
         options,
         poolAccounts(data),
     );
-    const hidden = new Set(hiddenPools(data).map(entry => `${entry.key}\n${entry.pool}`));
+    const hidden = data?.settings?.['hidden-pools'] ?? [];
     for (const key of [...split]) {
-        const visible = options.some(option =>
-            option.key === key && !hidden.has(`${key}\n${option.pool}`));
+        // Account-aware: one account's pool card can stay visible while
+        // another account's copy of it is hidden.
+        const visible = poolCards(key, data).some(card =>
+            !isPoolHidden(card.providerId, card.pool, hidden, card.workspaceId ?? ''));
         if (!visible)
             split.delete(key);
     }
@@ -420,9 +426,10 @@ export function poolCardAccountShown(card, data = state.data) {
 export function shownPoolCards(providerId, data = state.data) {
     if (!poolSplitProviders(data).has(providerId))
         return [];
-    const pools = new Set(visiblePoolNames(providerId, data));
+    const hidden = data?.settings?.['hidden-pools'] ?? [];
     return poolCards(providerId, data).filter(card =>
-        pools.has(card.pool) && poolCardAccountShown(card, data));
+        !isPoolHidden(card.providerId, card.pool, hidden, card.workspaceId ?? '')
+        && poolCardAccountShown(card, data));
 }
 
 /**
@@ -1247,6 +1254,42 @@ export function mergeProviderPools(layout, providerId, data = state.data) {
     };
 }
 
+/**
+ * `layout` with the card(s) of one pool restored (the tray's show action).
+ * Removing every pool card turns the provider off, so showing a pool has to
+ * bring the provider back with that pool's card instead of only editing
+ * `hidden-pools`.  `workspace` narrows the restore to one account's card.
+ * Returns `{layout, cardIds}`; `cardIds` lists the restored card ids (the
+ * merged provider card when the provider has no pool card to restore).
+ */
+export function showPoolCards(layout, key, pool, data = state.data, workspace = '') {
+    if (!layout)
+        return {layout, cardIds: []};
+    const cards = poolCards(key, data).filter(card =>
+        card.pool === pool
+        && (!workspace || card.workspaceId === workspace)
+        && poolCardAccountShown(card, data));
+    const knownIds = data?.providers?.map(provider => provider.id) ?? null;
+    const previousRaw = data?.settings?.['popup-layout'] ?? '';
+    const metrics = metricMap(data);
+    const legacy = legacyCardIds(data);
+    let next = layout;
+    const cardIds = [];
+    const restore = id => {
+        if (next.providers.some(provider => provider.id === id))
+            return;
+        next = addProviderEntry(next, id, previousRaw, metrics, knownIds, legacy);
+        cardIds.push(id);
+    };
+    for (const card of cards)
+        restore(card.id);
+    if (!cards.length)
+        // No pool card exists for it: bring the merged provider back so it is
+        // not left disabled.
+        restore(key);
+    return {layout: next, cardIds};
+}
+
 /** `hidden-pools` with every entry of provider `key` removed (a split or a
  * merge shows every pool again).  Returns `entries` when nothing matched. */
 export function hiddenPoolsClearedFor(key, entries) {
@@ -1255,7 +1298,7 @@ export function hiddenPoolsClearedFor(key, entries) {
         return entries;
     return list
         .filter(entry => entry.key !== key)
-        .map(entry => hiddenPoolEntry(entry.key, entry.pool));
+        .map(entry => hiddenPoolEntry(entry.key, entry.pool, entry.workspace ?? ''));
 }
 
 export function hydrate(data) {

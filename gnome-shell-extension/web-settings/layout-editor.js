@@ -30,6 +30,7 @@ import {
     layoutCards,
     legacyCardIds,
     mergeProviderPools,
+    accountOptions,
     metricMap,
     poolCardAccountShown,
     poolCards,
@@ -39,6 +40,7 @@ import {
     providerTitle,
     saveChange,
     saveLayoutColumns,
+    showPoolCards,
     showToast,
     splitProviderIntoPools,
     state,
@@ -523,7 +525,8 @@ export function renderLayout(container) {
         const poolCard = poolCardOf(providerId);
         if (poolCard) {
             settings['hidden-pools'] = hiddenPoolsWith(
-                poolCard.key, poolCard.pool, state.settings['hidden-pools'] ?? [], true);
+                poolCard.key, poolCard.pool, state.settings['hidden-pools'] ?? [], true,
+                poolCard.workspaceId);
         }
         commit(next, settings);
     };
@@ -532,28 +535,17 @@ export function renderLayout(container) {
     const poolCardOf = cardId => {
         const key = cardProviderId(cardId);
         const card = poolCards(key, data).find(item => item.id === cardId);
-        return card ? {key, pool: card.pool} : null;
+        return card ? {key, pool: card.pool, workspaceId: card.workspaceId ?? ''} : null;
     };
 
     // Show a hidden pool again: drop its hidden entry, and when the provider
     // is split put its card(s) back on the grid so it is visible at once.
-    const showPool = (key, pool) => {
+    const showPool = (key, pool, workspace = '') => {
         const hidden = hiddenPoolsWith(
-            key, pool, state.settings['hidden-pools'] ?? [], false);
-        if (!poolSplitProviders(data).has(key)) {
-            commit(layout, {'hidden-pools': hidden});
-            return;
-        }
-        const available = poolCards(key, data)
-            .filter(card => card.pool === pool && poolCardAccountShown(card, data));
-        let next = layout;
-        for (const card of available) {
-            if (next.providers.some(provider => provider.id === card.id))
-                continue;
-            next = addProviderEntry(
-                next, card.id, state.settings['popup-layout'], metrics, allIds,
-                legacyCardIds());
-        }
+            key, pool, state.settings['hidden-pools'] ?? [], false, workspace);
+        // Showing a pool restores its card even when the provider was turned
+        // off by removing its last pool card.
+        const {layout: next} = showPoolCards(layout, key, pool, data, workspace);
         commit(next, {
             ...cardSelectionSettings([...next.providers.map(provider => provider.id)]),
             'hidden-pools': hidden,
@@ -1164,15 +1156,19 @@ export function renderLayout(container) {
     });
     // Pools the user removed from the grid (`hidden-pools`) come back through
     // one chip each; the other pool cards are untouched.
-    const hiddenPoolChips = hiddenPools(data).map(({key, pool}) => {
+    const hiddenPoolChips = hiddenPools(data).map(({key, pool, workspace}) => {
+        const account = workspace
+            ? accountOptions(key, data).find(option => option.id === workspace)?.label ?? workspace
+            : '';
+        const label = account
+            ? `${providerTitle(key)} \u00b7 ${account} \u00b7 ${pool}`
+            : `${providerTitle(key)} \u00b7 ${pool}`;
         const chip = h('button', {
             class: 'tray-chip provider-chip',
             type: 'button',
-            title: `Show the ${providerTitle(key)} ${pool} card again`,
-        }, icon(key),
-            h('span', {text: `Show ${providerTitle(key)} \u00b7 ${pool}`}),
-            uiIcon('plus', 'chip-plus'));
-        chip.addEventListener('click', () => showPool(key, pool));
+            title: `Show the ${label} card again`,
+        }, icon(key), h('span', {text: `Show ${label}`}), uiIcon('plus', 'chip-plus'));
+        chip.addEventListener('click', () => showPool(key, pool, workspace ?? ''));
         return chip;
     });
 

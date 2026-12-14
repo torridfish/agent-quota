@@ -182,12 +182,20 @@ export function hiddenAccountsAfterToggle(key, accountIds, configuredEntries, wo
 // hiding one never hides or renumbers another (the ids come from
 // poolSuffixes/poolCardIds over the full remembered list).
 
-/** The `hidden-pools` entry that hides one pool of provider `key`. */
-export function hiddenPoolEntry(key, pool) {
-    return JSON.stringify({key: String(key), pool: String(pool)});
+/**
+ * The `hidden-pools` entry that hides one pool of provider `key`.
+ * `workspace` scopes it to one account of the provider; without it the pool is
+ * hidden for every account (the legacy/provider-wide form).
+ */
+export function hiddenPoolEntry(key, pool, workspace = '') {
+    const entry = {key: String(key), pool: String(pool)};
+    if (workspace)
+        entry.workspace = String(workspace);
+    return JSON.stringify(entry);
 }
 
-/** Parsed `hidden-pools` entries as `{key, pool}` objects (invalid ones skipped). */
+/** Parsed `hidden-pools` entries as `{key, pool, workspace?}` objects
+ * (invalid ones skipped). */
 export function parseHiddenPoolEntries(entries) {
     const result = [];
     for (const entry of entries ?? []) {
@@ -202,23 +210,46 @@ export function parseHiddenPoolEntries(entries) {
         if (typeof option.key !== 'string' || !option.key
             || typeof option.pool !== 'string' || !option.pool)
             continue;
-        result.push({key: option.key, pool: option.pool});
+        const workspace = typeof option.workspace === 'string' ? option.workspace : '';
+        result.push(workspace
+            ? {key: option.key, pool: option.pool, workspace}
+            : {key: option.key, pool: option.pool});
     }
     return result;
 }
 
-/** Set of `${key}\n${pool}` tokens that `hidden-pools` hides. */
+/**
+ * Set of `${key}\n${pool}` tokens of every hidden pool, ignoring the account
+ * scope (a scoped entry still names its pool).  Use isPoolHidden when the
+ * account matters.
+ */
 export function hiddenPoolTokens(entries) {
     return new Set(parseHiddenPoolEntries(entries).map(entry => `${entry.key}\n${entry.pool}`));
 }
 
 /**
- * `hidden-pools` with the entry of one pool of `key` added (hidden) or
- * removed (shown).  The other entries are kept as they are, and adding an
- * entry twice writes it once.
+ * Whether one pool card of `key` is hidden for `workspaceId`: a
+ * provider-wide entry (no workspace) hides every account, and a scoped entry
+ * hides only its own account.
  */
-export function hiddenPoolsWith(key, pool, configuredEntries, hidden) {
-    const exact = hiddenPoolEntry(key, pool);
+export function isPoolHidden(key, pool, entries, workspaceId = '') {
+    const workspace = String(workspaceId ?? '');
+    for (const entry of parseHiddenPoolEntries(entries)) {
+        if (entry.key !== String(key) || entry.pool !== String(pool))
+            continue;
+        if (!entry.workspace || entry.workspace === workspace)
+            return true;
+    }
+    return false;
+}
+
+/**
+ * `hidden-pools` with the entry of one pool of `key` added (hidden) or
+ * removed (shown), scoped to `workspace` when given.  The other entries are
+ * kept as they are, and adding an entry twice writes it once.
+ */
+export function hiddenPoolsWith(key, pool, configuredEntries, hidden, workspace = '') {
+    const exact = hiddenPoolEntry(key, pool, workspace);
     const kept = (configuredEntries ?? []).filter(entry => String(entry) !== exact);
     return hidden ? [...kept, exact] : kept;
 }
@@ -258,27 +289,24 @@ export function prunedHiddenPools(configuredEntries, remembered) {
 export function filterHiddenPoolMetrics(statuses, entries, splitKeys = null) {
     const list = statuses ?? [];
     const limited = splitKeys instanceof Set ? splitKeys : null;
-    const hiddenByKey = new Map();
-    for (const entry of parseHiddenPoolEntries(entries)) {
-        if (limited && !limited.has(entry.key))
-            continue;
-        let pools = hiddenByKey.get(entry.key);
-        if (!pools) {
-            pools = new Set();
-            hiddenByKey.set(entry.key, pools);
-        }
-        pools.add(entry.pool);
-    }
-    if (!hiddenByKey.size)
+    const parsed = parseHiddenPoolEntries(entries)
+        .filter(entry => !limited || limited.has(entry.key));
+    if (!parsed.length)
         return list;
     return list.map(status => {
-        const hidden = hiddenByKey.get(String(status?.key ?? ''));
-        if (!hidden)
+        const key = String(status?.key ?? '');
+        if (!parsed.some(entry => entry.key === key))
             return status;
-        return {
-            ...status,
-            metrics: (status.metrics ?? []).filter(metric =>
-                !hidden.has(typeof metric?.pool === 'string' ? metric.pool : '')),
-        };
+        const workspace = status?.workspace_id === undefined || status?.workspace_id === null
+            ? '' : String(status.workspace_id);
+        const metrics = status.metrics ?? [];
+        const kept = metrics.filter(metric => {
+            const pool = typeof metric?.pool === 'string' ? metric.pool : '';
+            return !parsed.some(entry => entry.key === key && entry.pool === pool
+                && (!entry.workspace || entry.workspace === workspace));
+        });
+        if (kept.length === metrics.length)
+            return status;
+        return {...status, metrics: kept};
     });
 }

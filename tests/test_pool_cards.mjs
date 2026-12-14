@@ -26,6 +26,7 @@ const {
     poolCardIds,
     poolCardKey,
     poolSplitKeys,
+    poolSuffixHints,
     poolSuffixes,
     setProviderTitle,
     withPoolLayoutIds,
@@ -41,11 +42,13 @@ const {
 } = meters;
 
 const selection = await loadModule('workspace-selection.js');
+const {providerHeaderLabels} = await loadModule('provider-header.js');
 const {
     filterHiddenPoolMetrics,
     hiddenPoolEntry,
     hiddenPoolTokens,
     hiddenPoolsWith,
+    isPoolHidden,
     parseHiddenPoolEntries,
     prunedHiddenPools,
 } = selection;
@@ -366,6 +369,7 @@ const {
     poolSplitProviders,
     providerPoolNames,
     saveChange,
+    showPoolCards,
     shownPoolCards,
     splitProviderIntoPools,
     state,
@@ -1131,4 +1135,145 @@ test('split detection follows membership changes in both consumers (finding 2)',
         {title: 'B', workspaceId: workspaceB},
     ];
     assert.deepEqual([...poolSplitProviders(movedData)], ['go']);
+});
+
+// ---- Second-opinion review: P2/P3 findings ----
+
+test('showing a hidden pool re-enables a provider whose cards were all removed (P2-1)', async () => {
+    const log = installServer();
+    const data = splitData();
+    hydrate(data);
+    for (const cardId of ['gemini:Gemini', 'gemini:C_C']) {
+        const pool = poolCards('gemini').find(card => card.id === cardId).pool;
+        const removed = state.layout.providers.filter(provider => provider.id !== cardId);
+        await saveChange({
+            settings: {
+                ...cardSelectionSettings(removed.map(provider => provider.id)),
+                'hidden-pools': hiddenPoolsWith(
+                    'gemini', pool, state.settings['hidden-pools'] ?? [], true),
+            },
+            layout: {...state.layout, providers: removed},
+        });
+    }
+    assert.deepEqual(enabledCardIds(), ['claude']);
+    // The tray's show action restores the card and the provider with it.
+    const hidden = hiddenPoolsWith(
+        'gemini', 'Gemini', state.settings['hidden-pools'] ?? [], false);
+    const {layout: next, cardIds} = showPoolCards(state.layout, 'gemini', 'Gemini', data);
+    assert.deepEqual(cardIds, ['gemini:Gemini']);
+    await saveChange({
+        settings: {...cardSelectionSettings(next.providers.map(provider => provider.id)),
+            'hidden-pools': hidden},
+        layout: next,
+    });
+    const saved = log.finished.filter(entry => entry.path === '/api/layout').at(-1).payload;
+    assert.ok(saved.settings.providers.includes('gemini'));
+    assert.deepEqual(enabledCardIds(), ['claude', 'gemini:Gemini']);
+    // The restored pool renders, the other one stays hidden.
+    assert.deepEqual(shownPoolCards('gemini', {
+        ...data,
+        settings: {...data.settings, 'popup-layout': JSON.stringify(saved.layout),
+            'hidden-pools': saved.settings['hidden-pools']},
+    }).map(card => card.id), ['gemini:Gemini']);
+});
+
+test('a surviving colliding pool keeps its id and card settings (P2-2)', () => {
+    // C/C held the plain suffix; when it disappears, C_C must keep C_C#2 and
+    // not inherit the freed id.
+    const hints = poolSuffixHints([{key: 'gemini', pool: 'C_C', suffix: 'C_C#2'}]);
+    assert.deepEqual([...poolCardIds('gemini', ['C_C'], null, hints)],
+        [[poolCardKey('', 'C_C'), 'gemini:C_C#2']]);
+    assert.deepEqual([...poolCardIds('gemini', ['C_C'])],
+        [[poolCardKey('', 'C_C'), 'gemini:C_C']]);
+    // The remembered suffix survives the refresh that dropped the other pool.
+    const previous = [
+        JSON.stringify({key: 'gemini', pool: 'C/C', suffix: 'C_C'}),
+        JSON.stringify({key: 'gemini', pool: 'C_C', suffix: 'C_C#2'}),
+    ];
+    assert.deepEqual(
+        parsePoolOptions(mergePoolOptions(previous, [
+            {key: 'gemini', state: 'ok', metrics: [{pool: 'C_C'}]},
+        ])),
+        [{key: 'gemini', pool: 'C_C', suffix: 'C_C#2'}],
+    );
+    // The saved entry, its order and its custom label stay with that id.
+    const data = baseData({
+        'pool-options': [JSON.stringify({key: 'gemini', pool: 'C_C', suffix: 'C_C#2'})],
+        'metric-options': ['gemini:C_C 5h'],
+        'popup-layout': JSON.stringify({columns: 3, providers: [
+            {id: 'claude', order: ['5h']},
+            {id: 'gemini:C_C#2', order: ['C_C 5h'], title: 'Survivor'},
+        ]}),
+    });
+    assert.deepEqual(poolCards('gemini', data).map(card => card.id), ['gemini:C_C#2']);
+    assert.deepEqual([...poolSplitProviders(data)], ['gemini']);
+    hydrate(data);
+    const entry = state.layout.providers.find(provider => provider.id === 'gemini:C_C#2');
+    assert.equal(entry.title, 'Survivor');
+    assert.deepEqual(entry.order, ['C_C 5h']);
+});
+
+test('hidden-pools entries can hide one account\'s card (P3-1)', () => {
+    const workspaceA = 'aaa111';
+    const workspaceB = 'bbb222';
+    const scoped = [hiddenPoolEntry('go', 'A', workspaceA)];
+    assert.deepEqual(parseHiddenPoolEntries(scoped),
+        [{key: 'go', pool: 'A', workspace: workspaceA}]);
+    assert.equal(isPoolHidden('go', 'A', scoped, workspaceA), true);
+    assert.equal(isPoolHidden('go', 'A', scoped, workspaceB), false);
+    // A legacy/provider-wide entry still hides every account.
+    const wide = [hiddenPoolEntry('go', 'A')];
+    assert.equal(isPoolHidden('go', 'A', wide, workspaceB), true);
+    // Showing one account's entry keeps the other accounts' entries.
+    assert.deepEqual(
+        hiddenPoolsWith('go', 'A', [hiddenPoolEntry('go', 'B', workspaceB), ...scoped], false, workspaceA),
+        [hiddenPoolEntry('go', 'B', workspaceB)],
+    );
+    // The editor keeps the other account's card while A's copy is hidden.
+    const suffixes = accountSuffixByName('go', [workspaceA, workspaceB]);
+    const options = [
+        {key: 'go', pool: 'A', workspace: workspaceA},
+        {key: 'go', pool: 'A', workspace: workspaceB},
+    ];
+    const data = goData({
+        'pool-options': options.map(option => JSON.stringify(option)),
+        'hidden-pools': scoped,
+        'popup-layout': JSON.stringify({columns: 3, providers: [
+            {id: 'claude', order: ['5h']},
+            {id: `go:${suffixes[workspaceA]}@A`, order: []},
+            {id: `go:${suffixes[workspaceB]}@A`, order: []},
+        ]}),
+    });
+    data.goAccounts = [
+        {title: 'A', workspaceId: workspaceA},
+        {title: 'B', workspaceId: workspaceB},
+    ];
+    assert.deepEqual(shownPoolCards('go', data).map(card => card.workspaceId), [workspaceB]);
+});
+
+test('same-pool cards of different accounts get distinct titles (P3-2)', () => {
+    const workspaceA = 'aaa111';
+    const workspaceB = 'bbb222';
+    const statuses = [
+        {key: 'go', workspace_id: workspaceA, state: 'ok',
+            metrics: [{label: 'A 5h', pool: 'A'}]},
+        {key: 'go', workspace_id: workspaceB, state: 'ok',
+            metrics: [{label: 'A 5h', pool: 'A'}]},
+    ];
+    const options = [
+        {key: 'go', pool: 'A', workspace: workspaceA},
+        {key: 'go', pool: 'A', workspace: workspaceB},
+    ];
+    const expanded = expandPoolStatuses(statuses, ['go'], options);
+    const headerOptions = {showCardTitle: true, showOrgName: true, showUserInfo: false};
+    assert.deepEqual(
+        expanded.map(status => providerHeaderLabels(status, headerOptions).title),
+        ['A \u00b7 1', 'A \u00b7 2'],
+    );
+    // A custom label still wins, and a pool only one account shows keeps the
+    // plain pool name.
+    assert.equal(providerHeaderLabels(expanded[0], {...headerOptions, customTitle: 'Mine'}).title, 'Mine');
+    const single = expandPoolStatuses([statuses[0]], ['go'], [options[0]]);
+    assert.equal(single[0].poolLabel, 'A');
+    assert.equal(providerHeaderLabels(single[0], headerOptions).title, 'A');
 });

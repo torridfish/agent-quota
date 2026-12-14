@@ -38,6 +38,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 from common import finite_float, format_eta, get_cached_or_fetch
@@ -416,6 +417,54 @@ def _short_group_name(display_name: str) -> str:
     return display_name.strip().split()[0] if display_name.strip() else "Quota"
 
 
+def _group_pool_prefixes(groups: list[dict]) -> list[str]:
+    """Canonical pool name per source group, unique among unknown groups.
+
+    A known alias always names its pool, and an unknown group's first word
+    keeps joining that pool (the long-standing rule).  Two UNKNOWN groups that
+    share a first word, however, would merge into one pool: ``Premium Models``
+    and ``Premium Extended`` both shorten to ``Premium`` while the renderers
+    key pool cards by the pool name.  Such a group is named by its full title
+    instead; if two full titles still collide, a deterministic ``#n`` suffix
+    keeps the pools apart.
+    """
+    names: list[str] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get("name") or "")
+        if _is_argon_quota(name):
+            continue
+        names.append(name)
+
+    unknown_bases = Counter(
+        _short_group_name(name) for name in names if _known_quota_pool(name) is None
+    )
+    expanded = Counter()
+    for name in names:
+        if _known_quota_pool(name) is None and unknown_bases[_short_group_name(name)] > 1:
+            expanded[" ".join(name.split()) or "Quota"] += 1
+
+    seen: Counter[str] = Counter()
+    prefixes: list[str] = []
+    for name in names:
+        alias = _known_quota_pool(name)
+        if alias is not None:
+            prefixes.append(alias)
+            continue
+        base = _short_group_name(name)
+        if unknown_bases[base] <= 1:
+            prefixes.append(base)
+            continue
+        full = " ".join(name.split()) or "Quota"
+        if expanded[full] > 1:
+            seen[full] += 1
+            prefixes.append(f"{full}#{seen[full]}")
+        else:
+            prefixes.append(full)
+    return prefixes
+
+
 def _window_label(bucket: dict) -> str:
     window = str(bucket.get("window") or "")
     bucket_id = str(bucket.get("bucket_id") or "")
@@ -497,7 +546,9 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
     groups = usage.get("groups") if isinstance(usage, dict) else None
     if not isinstance(groups, list):
         return []
+    prefixes = _group_pool_prefixes(groups)
     sortable: list[tuple[tuple[int, int, int, int], str, dict]] = []
+    prefix_idx = 0
     for group_idx, group in enumerate(groups):
         if not isinstance(group, dict):
             continue
@@ -506,7 +557,9 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
         if _is_argon_quota(name):
             continue
         pool = _known_quota_pool(name)
-        prefix = pool or _short_group_name(name)
+        # `prefixes` has one entry per non-argon group, in this order.
+        prefix = prefixes[prefix_idx]
+        prefix_idx += 1
         group_rank = _GROUP_ORDER.get(prefix, len(_GROUP_ORDER))
         buckets = group.get("buckets")
         if not isinstance(buckets, list):
