@@ -13,15 +13,20 @@ fallback for workspaces that were not migrated.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import re
 import sys
+import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 
 from curl_cffi import requests
 
+import common
+import zen_workspaces
 from common import get_cached_or_fetch, load_cookies
-from toml_edit import read_secret_lines
 
 
 # ==================== Configuration ====================
@@ -50,27 +55,16 @@ MAX_REQUEST_ATTEMPTS = 3
 # (the console's centsToMicroCents() multiplies cents by 1e6).
 MICRO_CENTS_PER_DOLLAR = 100_000_000
 
-CONFIG_PATH = Path("~/.config/agent-quota/zen.conf").expanduser()
+CONFIG_PATH = zen_workspaces.ZEN_CONFIG_PATH
+WORKSPACE_FETCH_DEADLINE = 20.0
+MAX_CONCURRENT_WORKSPACES = 4
+# Limit requests across watch rounds, including workers still in a blocking call.
+_IN_FLIGHT: dict[str, Future] = {}
+_SLOTS = threading.Condition()
 
 
 def load_zen_config(config_path: Path | None = None) -> dict:
-    """Load Zen config from file. Returns dict with WORKSPACE_ID."""
-    path = config_path or CONFIG_PATH
-    config: dict = {"WORKSPACE_ID": None}
-
-    if not path.exists():
-        return config
-
-    for line in read_secret_lines(path):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" in line:
-            key, _, value = line.partition("=")
-            if key.strip() == "WORKSPACE_ID" and value.strip():
-                config["WORKSPACE_ID"] = value.strip()
-
-    return config
+    return zen_workspaces.load_zen_config(config_path or CONFIG_PATH)
 
 
 class _FatalUsageError(RuntimeError):
@@ -125,8 +119,18 @@ def _parse_balance_from_html(html_content: str) -> float | None:
     return None
 
 
-def _resolve_org(cookies: dict, workspace_id: str | None = None) -> str:
-    """Read the workspace id from the console API.
+def _request_timeout(deadline: float | None) -> float:
+    if deadline is None:
+        return REQUEST_TIMEOUT
+    remaining = deadline - time.monotonic()
+    # curl converts seconds to integer milliseconds. Zero disables the timeout.
+    if remaining < 0.001:
+        raise TimeoutError("Zen workspace timed out")
+    return min(REQUEST_TIMEOUT, remaining)
+
+
+def _list_orgs(cookies: dict, deadline: float | None = None) -> list[str]:
+    """Read workspace ids from the console API.
 
     The old discovery (the ``/auth`` redirect to ``/workspace/<id>``) no
     longer works for migrated workspaces: ``/auth`` now redirects to
@@ -134,16 +138,13 @@ def _resolve_org(cookies: dict, workspace_id: str | None = None) -> str:
     account's workspaces at ``GET /console/api/orgs``, authenticated by
     the ``__Host-console_session`` cookie.
 
-    Accounts with several workspaces resolve to the first entry unless
-    ``WORKSPACE_ID`` is set in ``~/.config/agent-quota/zen.conf``; setting
-    it keeps the balance deterministic.
     """
     resp = requests.get(
         f"{CONSOLE_API_BASE}/orgs",
         cookies=cookies,
         headers=API_HEADERS,
         impersonate="chrome",
-        timeout=REQUEST_TIMEOUT,
+        timeout=_request_timeout(deadline),
     )
     if resp.status_code == 403:
         raise _FatalUsageError(
@@ -155,27 +156,33 @@ def _resolve_org(cookies: dict, workspace_id: str | None = None) -> str:
         orgs = resp.json()
     except ValueError as e:
         raise RuntimeError(f"Could not parse /console/api/orgs response: {e}")
-    if isinstance(orgs, list):
-        if workspace_id:
-            for org in orgs:
-                if isinstance(org, dict) and org.get("id") == workspace_id:
-                    return workspace_id
-            raise _FatalUsageError(
-                f"Workspace {workspace_id} is not among the account's "
-                "workspaces; fix WORKSPACE_ID in "
-                "~/.config/agent-quota/zen.conf."
-            )
-        for org in orgs:
-            if isinstance(org, dict) and isinstance(org.get("id"), str):
-                if org["id"].startswith("wrk_"):
-                    return org["id"]
+    if not isinstance(orgs, list):
+        raise RuntimeError("Invalid response from /console/api/orgs")
+    return [org["id"] for org in orgs
+            if isinstance(org, dict) and isinstance(org.get("id"), str)]
+
+
+def _resolve_org(cookies: dict, workspace_id: str | None = None) -> str:
+    orgs = _list_orgs(cookies)
+    if workspace_id:
+        if workspace_id in orgs:
+            return workspace_id
+        raise _FatalUsageError(
+            f"Workspace {workspace_id} is not among the account's "
+            "workspaces. Check WORKSPACE_ID in ~/.config/agent-quota/zen.conf."
+        )
+    for org_id in orgs:
+        if org_id.startswith("wrk_"):
+            return org_id
     raise RuntimeError(
         "Could not locate workspace id in /console/api/orgs response. "
         "Open opencode.ai/console in your browser and confirm you are signed in."
     )
 
 
-def _fetch_balance_from_console(cookies: dict, org_id: str) -> float:
+def _fetch_balance_from_console(
+    cookies: dict, org_id: str, deadline: float | None = None
+) -> float:
     """Read the balance from ``GET /console/api/billing/status``.
 
     The response carries ``balanceMicroCents``; 1 dollar = 1e8 micro-cents.
@@ -185,7 +192,7 @@ def _fetch_balance_from_console(cookies: dict, org_id: str) -> float:
         cookies=cookies,
         headers={**API_HEADERS, "x-org-id": org_id},
         impersonate="chrome",
-        timeout=REQUEST_TIMEOUT,
+        timeout=_request_timeout(deadline),
     )
     if resp.status_code == 403:
         raise _FatalUsageError(
@@ -309,7 +316,107 @@ def _fetch_zen_balance_uncached(browsers: list[str] | None = None) -> dict:
     raise RuntimeError(f"Request failed: {last_error}")
 
 
-def get_zen_balance(browsers: list[str] | None = None) -> dict:
+class _ConsoleSession:
+    """Discover accessible workspaces once, on the first cache miss of a round."""
+
+    def __init__(self, browsers: list[str] | None, deadline: float):
+        self.browsers = browsers
+        self.deadline = deadline
+        self._lock = threading.Lock()
+        self._session = Future()
+
+    def balance(self, workspace_id: str) -> float:
+        with self._lock:
+            if not self._session.done():
+                try:
+                    _request_timeout(self.deadline)
+                    cookies, _ = load_cookies(ZEN_DOMAIN, self.browsers)
+                    orgs = _list_orgs(cookies, self.deadline)
+                    self._session.set_result((cookies, set(orgs)))
+                except Exception as exc:
+                    self._session.set_exception(exc)
+        cookies, orgs = self._session.result()
+        if workspace_id not in orgs:
+            raise _FatalUsageError("Workspace unavailable for this browser sign-in")
+        # The legacy redirect chooses the default workspace. It cannot be
+        # used as a fallback for a numbered selector.
+        return _fetch_balance_from_console(cookies, workspace_id, self.deadline)
+
+
+def _run_workspace(
+    session: _ConsoleSession, name: str, identity: dict, result: Future
+) -> None:
+    def fetch() -> dict:
+        balance = session.balance(identity["workspace_id"])
+        _request_timeout(session.deadline)
+        return {"balance": round(balance, 2), "currency": "USD", "identity": identity}
+
+    try:
+        data = get_cached_or_fetch(
+            name, fetch, ttl=CACHE_TTL,
+            ttl_for=lambda item: CACHE_TTL if isinstance(item, dict)
+            and item.get("identity") == identity and "balance" in item else 0,
+            wait_timeout=_request_timeout(session.deadline) / 2,
+        )
+        # Cache events are thread-local. Pass the event to the adapter only
+        # after writing the JSON cache so each card reports its own age.
+        events = common.take_cache_events()
+        result.set_result({**data, "_cache_event": events[-1] if events else None})
+    except Exception as exc:
+        result.set_exception(exc)
+    finally:
+        with _SLOTS:
+            del _IN_FLIGHT[name]
+            _SLOTS.notify_all()
+
+
+def _workspace_balances(workspaces: list[dict], browsers: list[str] | None) -> list[dict]:
+    budget = WORKSPACE_FETCH_DEADLINE
+    if common.ACTIVE_PROVIDER_TIMEOUT and common.ACTIVE_PROVIDER_TIMEOUT > 0:
+        budget = min(budget, common.ACTIVE_PROVIDER_TIMEOUT / 2)
+    deadline = time.monotonic() + budget
+    session = _ConsoleSession(browsers, deadline)
+    pending = []
+    for workspace, title in zip(workspaces, zen_workspaces.workspace_titles(workspaces)):
+        workspace_id = workspace["workspaceId"]
+        identity = {"workspace_id": workspace_id, "plan": title,
+                    "account_title": title, "source": "browser"}
+        # Keep titles and browser names out of file paths. A title change
+        # also needs a new in-flight request, even during a slow refresh.
+        scope = json.dumps([workspace_id, title, browsers or []]).encode()
+        name = "zen-workspace-" + hashlib.sha256(scope).hexdigest()[:24]
+        with _SLOTS:
+            _SLOTS.wait_for(
+                lambda: name in _IN_FLIGHT or len(_IN_FLIGHT) < MAX_CONCURRENT_WORKSPACES,
+                timeout=max(0, deadline - time.monotonic()),
+            )
+            future = _IN_FLIGHT.get(name)
+            if future is None and time.monotonic() < deadline:
+                future = _IN_FLIGHT[name] = Future()
+                threading.Thread(
+                    target=_run_workspace, args=(session, name, identity, future), daemon=True
+                ).start()
+        pending.append((identity, future))
+
+    results = []
+    for identity, future in pending:
+        try:
+            if future is None:
+                raise TimeoutError
+            results.append(future.result(timeout=max(0, deadline - time.monotonic())))
+            continue
+        except TimeoutError:
+            message = f"Zen workspace timed out after {budget:g}s"
+        except _FatalUsageError:
+            message = "Workspace unavailable. Check the workspace ID and browser cookies."
+        except Exception:
+            # Never echo the request, session cookies or a response body.
+            message = "Could not fetch the Zen workspace balance."
+        results.append({"identity": identity, "_error": {"message": message}})
+    return results
+
+
+def get_zen_balance(browsers: list[str] | None = None) -> dict | list[dict]:
     """
     Fetch Zen balance using curl_cffi to impersonate Chrome.
     Uses file-based caching to prevent multiple Waybar instances from making
@@ -317,7 +424,10 @@ def get_zen_balance(browsers: list[str] | None = None) -> dict:
     (if any) so changing WORKSPACE_ID in zen.conf is not masked by a stale
     cache entry within its TTL.
     """
-    workspace_id = load_zen_config()["WORKSPACE_ID"]
+    config = load_zen_config()
+    if config.get("workspaces"):
+        return _workspace_balances(config["workspaces"], browsers)
+    workspace_id = config["WORKSPACE_ID"]
     cache_key = f"zen-balance-{workspace_id}" if workspace_id else "zen-balance"
     if browsers:
         # Different browsers can be signed in to different accounts.
@@ -353,7 +463,17 @@ def main() -> None:
         print(f"[!] {e}", file=sys.stderr)
         sys.exit(1)
 
-    print_cli(balance_data)
+    if isinstance(balance_data, list):
+        for item in balance_data:
+            title = item["identity"]["plan"]
+            if "_error" in item:
+                print(f"{title}: {item['_error']['message']}", file=sys.stderr)
+            else:
+                print(f"{title}: ${item['balance']:.2f} {item['currency']}")
+        if all("_error" in item for item in balance_data):
+            sys.exit(1)
+    else:
+        print_cli(balance_data)
 
 
 if __name__ == "__main__":
