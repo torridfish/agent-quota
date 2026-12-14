@@ -89,6 +89,7 @@ Open **Settings** at the bottom of the popup, or run `gnome-extensions prefs age
 
 - One shared gauge grid across every provider card: gauges line up on the same columns and rows across cards.
 - A visual layout editor with drag-to-arrange cards, drag-to-reorder gauges, card gauge-column controls, undo/redo, reset, and JSON import/export.
+- A provider with several quota pools (for example Antigravity) can be split into one card per pool from the layout editor's Quota pools section, so each pool is placed and labelled on its own; the merge action puts the single card back, and removing one pool card hides only that pool until it is shown again. A custom card label still overrides the pool name.
 - Shared controls for grid columns (1–5), gauge spacing, card gap, card padding, and reset display.
 - Gauge styling controls: 240° arc, percentage text mode, percentage offset, font sizes, and gauge radius.
 - Provider headers with icon, plan, and optional user/organisation information.
@@ -98,7 +99,7 @@ Open **Settings** at the bottom of the popup, or run `gnome-extensions prefs age
 
 | Provider | Source | What it shows |
 |---|---|---|
-| **Claude** | Browser cookies | Plan/team/user metadata and reported 5-hour and 7-day windows |
+| **Claude** | Browser cookies, or several session keys in `claude.conf` | Plan/team/user metadata and reported 5-hour and 7-day windows per account |
 | **OpenAI Codex** | Browser cookies, or several accounts in `codex.conf` | Standard-seat 5-hour/7-day windows; workspace credit allowance when spend controls expose it; legacy usage-based seats show credits only |
 | **GitHub Copilot** | GitHub PAT or browser cookies | Monthly included Copilot quota and remaining allowance |
 | **Z.ai** | API token (web JWT or GLM Coding Plan key) | Quota windows and remaining allowance |
@@ -115,7 +116,7 @@ Pay-as-you-go balances are secondary to subscription windows, but remain first-c
 
 | Provider | Authentication |
 |---|---|
-| Claude | Be logged into [claude.ai](https://claude.ai) in any supported browser. |
+| Claude | Be logged into [claude.ai](https://claude.ai) in any supported browser. For several accounts, add session keys to `~/.config/agent-quota/claude.conf` (see below). |
 | Codex | Be logged into [chatgpt.com](https://chatgpt.com). For several accounts, add access tokens to `~/.config/agent-quota/codex.conf` (see below). |
 | Copilot | Put a GitHub PAT with **Plan (read)** permission in `~/.config/agent-quota/copilot.conf`, or be logged into github.com for org-managed Copilot. |
 | Z.ai | Put a web JWT or GLM Coding Plan API key in `~/.config/agent-quota/zai.conf`. |
@@ -260,6 +261,23 @@ GO_TITLE_2=Work
 Each key becomes its own card. `GO_TITLE_<n>` is the card title and must be unique; without it the first free `Go N` is used. `agent-quota setup`, or **Providers → OpenCode** in the GNOME settings page, writes this file for you and asks for a title with every key. The editors add up to 10 accounts; more keys in the file are still shown. Stale spellings such as `GO_API_KEY_0` or `GO_API_KEY_01` are ignored and removed on the next save.
 
 In the GNOME extension, each saved account has its own card on the **Layout** page, so you can set its position and gauges separately. With two or more accounts, the **Show** switch on each account row (**Providers → OpenCode**) hides or shows that card in the popup; you can also drag a card to the tray on the Layout page. At least one account stays visible while OpenCode Go is on. A card's layout follows its API key, so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing the key gives it a new card.
+
+### Claude accounts
+
+A browser holds one signed-in claude.ai session at a time, so browser cookies show one Claude account. To show several accounts at once, save each account's session key in `~/.config/agent-quota/claude.conf`:
+
+```ini
+CLAUDE_SESSION_KEY_1=<session key for account 1>
+CLAUDE_TITLE_1=Personal
+CLAUDE_SESSION_KEY_2=<session key for account 2>
+CLAUDE_TITLE_2=Work
+```
+
+The session key is the value of the `sessionKey` cookie for claude.ai in the browser profile that is signed in to that account. In Firefox or a Chromium browser, open the developer tools, choose **Application → Cookies → claude.ai**, and copy `sessionKey`.
+
+A session key that belongs to more than one organization shows the first organization listed by Claude, so one account makes one card.
+
+Each key becomes its own card. `CLAUDE_TITLE_<n>` is the card title and must be unique; without it the first free `Claude N` is used. With no saved keys the provider keeps the original behaviour and reads the cookies of the signed-in browser. `agent-quota setup`, or **Providers → Claude** in the GNOME settings page, adds, renames and removes these accounts, and the same Show switch, Layout page and card rules as OpenCode Go apply. A card's layout follows the session key, so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing the key gives it a new card.
 
 ### OpenCode Zen workspace
 

@@ -85,6 +85,7 @@ export const api = {
     // Replace-all: entries keep an existing account by index or add one with a key.
     // `expected` is the list the page rendered, so the server can refuse a stale edit.
     goAccounts: (accounts, expected) => request('/api/go-accounts', {method: 'POST', body: {accounts, expected}}),
+    claudeAccounts: (accounts, expected) => request('/api/claude-accounts', {method: 'POST', body: {accounts, expected}}),
     // Same replace-all contract as goAccounts, for the Codex accounts in codex.conf.
     codexAccounts: (accounts, expected) => request('/api/codex-accounts', {method: 'POST', body: {accounts, expected}}),
     // Both Gemini labels at once; an empty value removes that label.

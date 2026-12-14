@@ -38,6 +38,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 from common import finite_float, format_eta, get_cached_or_fetch
@@ -416,6 +417,89 @@ def _short_group_name(display_name: str) -> str:
     return display_name.strip().split()[0] if display_name.strip() else "Quota"
 
 
+def _unknown_pool_name(display_name: str) -> str:
+    """Stable pool name of an unknown group: its full normalized title.
+
+    The name must depend on the group's own title alone.  A per-refresh
+    decision (first word when nothing collides, full title when it does)
+    lets a group inherit another group's saved card as soon as the CLI list
+    changes, so unknown groups always use the whole title.
+    """
+    return " ".join(str(display_name or "").split()) or "Quota"
+
+
+def _group_pool_prefixes(groups: list[dict]) -> list[str]:
+    """Stable pool name per source group, unique among unknown groups.
+
+    A known alias always names its pool.  An UNKNOWN group uses its first word
+    when that word is itself a canonical pool name (``Gemini Research`` joins
+    the ``Gemini`` pool, the long-standing rule), and its full normalized
+    title otherwise.  The name is a function of the group's own title: it
+    never depends on which other groups the CLI reports this refresh, so a
+    group cannot inherit another group's card when the list changes.
+
+    Two groups with the SAME title are indistinguishable by name; they get a
+    deterministic ``#n`` suffix, skipping names that other groups literally
+    carry (``Premium``, ``Premium``, ``Premium#1`` must not generate a second
+    ``Premium#1``).
+    """
+    names: list[str] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get("name") or "")
+        if _is_argon_quota(name):
+            continue
+        names.append(name)
+
+    # Candidate pool name per group, and whether it may be given a counter.
+    # A known alias always keeps its canonical name, even when two groups map
+    # to it (those groups share one pool by design).
+    candidates: list[tuple[str, bool]] = []
+    for name in names:
+        alias = _known_quota_pool(name)
+        if alias is not None:
+            candidates.append((alias, False))
+            continue
+        base = _short_group_name(name)
+        if _known_quota_pool(base) is not None:
+            # The first word IS a canonical pool name: the group joins that
+            # pool, a rule that also depends only on its own title.
+            candidates.append((base, False))
+            continue
+        candidates.append((_unknown_pool_name(name), True))
+
+    # A literal name that appears once is reserved: generating `Premium#1` for
+    # two identical titles must not duplicate a third group literally named
+    # `Premium#1` (the renderers key cards by the raw pool name, so a
+    # duplicate would be indistinguishable).
+    reserved = {
+        name for name, count in Counter(name for name, _ in candidates).items()
+        if count == 1
+    }
+    allocated: set[str] = set()
+    seen: Counter[str] = Counter()
+    prefixes: list[str] = []
+    for name, dedupe in candidates:
+        if not dedupe:
+            prefixes.append(name)
+            continue
+        occurrences = sum(1 for other, may_number in candidates
+                          if may_number and other == name)
+        if occurrences == 1:
+            prefixes.append(name)
+            continue
+        number = seen[name] + 1
+        candidate = f"{name}#{number}"
+        while candidate in reserved or candidate in allocated:
+            number += 1
+            candidate = f"{name}#{number}"
+        seen[name] = number
+        allocated.add(candidate)
+        prefixes.append(candidate)
+    return prefixes
+
+
 def _window_label(bucket: dict) -> str:
     window = str(bucket.get("window") or "")
     bucket_id = str(bucket.get("bucket_id") or "")
@@ -490,12 +574,16 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
     first, C/C second, and any other pools after them. Each window has
     a constraint group and a flag that marks weekly windows as blocking.
     Known pool aliases share one group. Each unknown source group has
-    its own index as its constraint group.
+    its own index as its constraint group. Every row also carries the
+    canonical pool name in ``pool``, so renderers can split one provider
+    into per-pool cards.
     """
     groups = usage.get("groups") if isinstance(usage, dict) else None
     if not isinstance(groups, list):
         return []
+    prefixes = _group_pool_prefixes(groups)
     sortable: list[tuple[tuple[int, int, int, int], str, dict]] = []
+    prefix_idx = 0
     for group_idx, group in enumerate(groups):
         if not isinstance(group, dict):
             continue
@@ -504,7 +592,9 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
         if _is_argon_quota(name):
             continue
         pool = _known_quota_pool(name)
-        prefix = pool or _short_group_name(name)
+        # `prefixes` has one entry per non-argon group, in this order.
+        prefix = prefixes[prefix_idx]
+        prefix_idx += 1
         group_rank = _GROUP_ORDER.get(prefix, len(_GROUP_ORDER))
         buckets = group.get("buckets")
         if not isinstance(buckets, list):
@@ -528,6 +618,7 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
                         **bucket,
                         "constraint_group": pool if pool is not None else group_idx,
                         "is_blocking_period": win == "7d",
+                        "pool": prefix,
                     },
                 )
             )

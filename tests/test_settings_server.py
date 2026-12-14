@@ -34,6 +34,7 @@ spec.loader.exec_module(server)
 # which is also what makes it importable from a checkout.
 toml_edit = importlib.import_module("toml_edit")
 go_accounts = importlib.import_module("go_accounts")
+claude_accounts = importlib.import_module("claude_accounts")
 codex_accounts = importlib.import_module("codex_accounts")
 
 _HOME = tempfile.TemporaryDirectory()
@@ -586,6 +587,182 @@ class CodexAccountStoreTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"# \xff\nCODEX_ACCESS_TOKEN_1=tok\n")
 
 
+class ClaudeAccountStoreTests(unittest.TestCase):
+    def store(self, directory: Path, providers=None) -> "server.SecretStore":
+        return server.SecretStore(
+            providers or [{"id": "claude", "title": "Claude"}], directory
+        )
+
+    def test_add_rename_remove_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = self.store(directory)
+            self.assertEqual(store.claude_accounts(), [])
+            self.assertEqual(
+                store.set_claude_accounts([{"key": "k1", "title": "Personal"}], []),
+                [
+                    {
+                        "index": 1,
+                        "title": "Personal",
+                        "workspaceId": claude_accounts.key_fingerprint("k1"),
+                    }
+                ],
+            )
+            self.assertEqual(
+                store.set_claude_accounts(
+                    [{"index": 1, "title": "Work"}, {"key": "k2"}],
+                    [
+                        {
+                            "index": 1,
+                            "title": "Personal",
+                            "workspaceId": claude_accounts.key_fingerprint("k1"),
+                        }
+                    ],
+                ),
+                [
+                    {
+                        "index": 1,
+                        "title": "Work",
+                        "workspaceId": claude_accounts.key_fingerprint("k1"),
+                    },
+                    {
+                        "index": 2,
+                        "title": "Claude",
+                        "workspaceId": claude_accounts.key_fingerprint("k2"),
+                    },
+                ],
+            )
+            text = (directory / "claude.conf").read_text(encoding="utf-8")
+            self.assertIn("CLAUDE_SESSION_KEY_1=k1", text)
+            self.assertIn("CLAUDE_SESSION_KEY_2=k2", text)
+            for account in store.claude_accounts():
+                self.assertNotIn("key", account)
+            # An empty list reverts the provider to the signed-in browser.
+            self.assertEqual(
+                store.set_claude_accounts(
+                    [],
+                    [
+                        {
+                            "index": 1,
+                            "title": "Work",
+                            "workspaceId": claude_accounts.key_fingerprint("k1"),
+                        },
+                        {
+                            "index": 2,
+                            "title": "Claude",
+                            "workspaceId": claude_accounts.key_fingerprint("k2"),
+                        },
+                    ],
+                ),
+                [],
+            )
+            text = (directory / "claude.conf").read_text(encoding="utf-8")
+            self.assertNotIn("CLAUDE_SESSION_KEY_1", text)
+            self.assertNotIn("k1", text)
+
+    def test_unknown_index_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "unknown account index"):
+                store.set_claude_accounts([{"index": 4, "title": "Work"}], [])
+
+    def test_stale_expected_list_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            store.set_claude_accounts([{"key": "k1", "title": "A"}], [])
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                store.set_claude_accounts(
+                    [],
+                    [
+                        {
+                            "index": 1,
+                            "title": "B",
+                            "workspaceId": claude_accounts.key_fingerprint("k1"),
+                        }
+                    ],
+                )
+
+    def test_a_replaced_key_is_not_deleted_by_a_stale_page(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = self.store(directory)
+            # What the reviewed settings page sent: only index and title.
+            stale_page = [{"index": 1, "title": "Claude"}]
+            # Another session replaces the credential; index and title stay.
+            (directory / "claude.conf").write_text(
+                "CLAUDE_SESSION_KEY_1=new\nCLAUDE_TITLE_1=Claude\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                store.set_claude_accounts([], stale_page)
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                store.set_claude_accounts(
+                    [{"index": 1, "title": "Renamed"}], stale_page
+                )
+            # The current page's snapshot also carries the key fingerprint.
+            stale_full = [
+                {
+                    "index": 1,
+                    "title": "Claude",
+                    "workspaceId": claude_accounts.key_fingerprint("old"),
+                }
+            ]
+            with self.assertRaisesRegex(ValueError, "changed since"):
+                store.set_claude_accounts([], stale_full)
+            self.assertEqual(
+                [account["workspaceId"] for account in store.claude_accounts()],
+                [claude_accounts.key_fingerprint("new")],
+            )
+            self.assertIn(
+                "new", (directory / "claude.conf").read_text(encoding="utf-8")
+            )
+
+    def test_new_account_needs_a_session_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "needs a session key"):
+                store.set_claude_accounts([{"title": "Work"}], [])
+
+    def test_titles_must_be_unique_and_printable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "must be unique"):
+                store.set_claude_accounts(
+                    [{"key": "k1", "title": "Work"}, {"key": "k2", "title": "Work"}],
+                    [],
+                )
+            with self.assertRaisesRegex(ValueError, r"new account: .*printable"):
+                store.set_claude_accounts([{"key": "k", "title": "a\nb"}], [])
+
+    def test_a_rejected_title_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = self.store(directory)
+            store.set_claude_accounts([{"key": "k1", "title": "ok"}], [])
+            before = (directory / "claude.conf").read_text(encoding="utf-8")
+            with self.assertRaises(ValueError):
+                store.set_claude_accounts(
+                    [{"index": 1, "title": "ok"}, {"key": "k2", "title": "a\u2028b"}],
+                    [
+                        {
+                            "index": 1,
+                            "title": "ok",
+                            "workspaceId": claude_accounts.key_fingerprint("k1"),
+                        }
+                    ],
+                )
+            self.assertEqual(
+                (directory / "claude.conf").read_text(encoding="utf-8"), before
+            )
+
+    def test_provider_without_claude_has_no_accounts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp), providers=[{"id": "zai"}])
+            self.assertEqual(store.claude_accounts(), [])
+            with self.assertRaisesRegex(ValueError, "not a known provider"):
+                store.set_claude_accounts([])
+
+
 class GeminiLabelStoreTests(unittest.TestCase):
     """The settings page reads and writes the Gemini plan and user labels."""
 
@@ -1104,6 +1281,7 @@ class FakeBackend:
         "popup-width", "meter-style", "popup-layout", "hidden-metrics",
         "metric-options", "codex-workspace-options", "codex-workspaces", "layout-gap", "layout-columns",
         "provider-order", "providers", "override-providers", "hidden-accounts",
+        "pool-options", "hidden-pools",
     }
     ranges = {"popup-width": (50, 720), "layout-gap": (0, 32), "layout-columns": (1, 5)}
     choices = {"meter-style": {"circle", "bar"}}
@@ -1114,7 +1292,7 @@ class FakeBackend:
             "hidden-metrics": ["claude:5h"], "metric-options": ["claude:5h"],
             "codex-workspace-options": [], "codex-workspaces": [], "layout-gap": 12, "layout-columns": 3,
             "provider-order": [], "providers": ["claude"], "override-providers": False,
-            "hidden-accounts": [],
+            "hidden-accounts": [], "pool-options": [], "hidden-pools": [],
         }
         self.ranges = dict(type(self).ranges)
         self.writes: list[str] = []
@@ -1561,6 +1739,22 @@ class SetLayoutTests(unittest.TestCase):
         return app
 
     layout = {"columns": 3, "providers": [{"id": "claude", "gaugeColumns": 1, "order": []}]}
+
+    def test_hidden_pools_are_owned_but_still_settable_and_never_mirrored(self) -> None:
+        self.assertIn("hidden-pools", server.EXTENSION_OWNED_KEYS)
+        self.assertIn("hidden-pools", server.USER_WRITABLE_OWNED_KEYS)
+        self.assertIn("hidden-pools", server.LAYOUT_STRING_LIST_SETTINGS)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            path.write_text('enabled = ["claude"]\n')
+            app = self.app(path)
+            app.set_layout({"layout": self.layout, "settings": {
+                "hidden-pools": ['{"key":"gemini","pool":"C/C"}']}})
+            self.assertEqual(app.backend.values["hidden-pools"], ['{"key":"gemini","pool":"C/C"}'])
+            self.assertNotIn("hidden-pools", tomllib.loads(path.read_text()).get("gnome", {}))
+            with self.assertRaises(ValueError):
+                app.set_layout({"layout": self.layout, "settings": {"hidden-pools": ["a", 1]}})
+            self.assertEqual(app.backend.values["hidden-pools"], ['{"key":"gemini","pool":"C/C"}'])
 
     def test_rejected_key_leaves_nothing_applied(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -3563,7 +3757,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 12)
+        self.assertEqual(server.SERVER_VERSION, 15)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)
