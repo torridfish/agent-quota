@@ -9,6 +9,37 @@
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_LAYOUT_COLUMNS = 3;
 export const MAX_LAYOUT_COLUMNS = 5;
+// A custom card label is one short line.  The settings server keeps the same
+// bound (MAX_CARD_TITLE_LENGTH in settings_server.py), so a value this
+// normalizes is always accepted there.
+export const MAX_CARD_TITLE_LENGTH = 120;
+
+/**
+ * A custom card label as it is stored and rendered, or '' for none.  User text
+ * stays text (never markup); control characters and line breaks collapse to
+ * spaces because the card header is a single line.
+ */
+export function normalizeCardTitle(value) {
+    if (typeof value !== 'string')
+        return '';
+    // Drop lone surrogates first so the removed characters cannot leave
+    // double spaces behind, and trim after slicing so the length bound can
+    // neither create a trailing space nor diverge from validate_layout in
+    // settings_server.py.
+    const cleaned = Array.from(value)
+        .filter(character => {
+            const code = character.codePointAt(0);
+            return code < 0xd800 || code > 0xdfff;
+        })
+        .join('')
+        .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    // The bound counts code points, so slice the character array, never the
+    // UTF-16 string.
+    return Array.from(cleaned).slice(0, MAX_CARD_TITLE_LENGTH).join('').trim();
+}
+
 // Only the settings previews use this value in their metric map.
 export const PREVIEW_METRICS_UNAVAILABLE = Symbol('preview metrics unavailable');
 // The one row bound.  Saved coordinates come from dconf, which a user can
@@ -909,6 +940,9 @@ function resolveParsedLayout(parsed, providerIds, metricsByProvider, options) {
             gaugeColumns: normalizeLayoutColumns(entry.gaugeColumns ?? gaugeDefault, columns),
             order: entry.order,
         };
+        const title = normalizeCardTitle(entry.title);
+        if (title)
+            provider.title = title;
         const col = clampGridCoordinate(entry.col, columns - 1);
         const row = clampGridCoordinate(entry.row, MAX_LAYOUT_ROW);
         if (col !== null)
@@ -1125,5 +1159,23 @@ export function setProviderGaugeColumns(layout, providerId, gaugeColumns, column
         provider.id === providerId
             ? {...provider, gaugeColumns: normalizeLayoutColumns(gaugeColumns, columns)}
             : provider);
+    return {...layout, providers};
+}
+
+/**
+ * `layout` with the custom label of one card set to `title`.  An empty or
+ * whitespace-only value removes the override, so the card falls back to its
+ * derived label; the field is omitted rather than stored empty.
+ */
+export function setProviderTitle(layout, providerId, title) {
+    const normalized = normalizeCardTitle(title);
+    const providers = (layout?.providers ?? []).map(provider => {
+        if (provider.id !== providerId)
+            return provider;
+        if (normalized)
+            return {...provider, title: normalized};
+        const {title: _title, ...rest} = provider;
+        return rest;
+    });
     return {...layout, providers};
 }

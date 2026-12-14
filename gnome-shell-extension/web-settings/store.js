@@ -10,6 +10,7 @@ import {
     migrateAccountTitleHiddenEntries,
     migrateAccountTitleLayoutJson,
     migrateAccountTitleTopbarPins,
+    normalizeCardTitle,
     normalizeLayoutColumns,
     normalizeMetricOrder,
     packLayout,
@@ -601,7 +602,7 @@ export function adaptSavedLayout(raw, {
  */
 export function planLayoutImport(text, {
     enabledIds = [], cardIds = [], knownProviderIds = [], columns, metrics = new Map(),
-    legacyCardId = null,
+    legacyCardId = null, currentLayout = null,
 } = {}) {
     let parsed;
     try {
@@ -620,13 +621,50 @@ export function planLayoutImport(text, {
     // The imported width never wins: the popup keeps the user's maximum.  A
     // legacy bare codex entry goes to the first workspace.
     const adapted = adaptSavedLayout(text, {cardIds, columns, metrics, legacyCardId});
-    const listed = new Set(JSON.parse(adapted).providers
-        .filter(entry => entry && typeof entry === 'object')
-        .map(entry => entry.id));
+    const adaptedEntries = JSON.parse(adapted).providers
+        .filter(entry => entry && typeof entry === 'object' && typeof entry.id === 'string');
+    const listed = new Set(adaptedEntries.map(entry => entry.id));
+    // Presence of the field matters, not its parsed value: parseLayout drops an
+    // empty title, so an omitted field and an explicit "" would otherwise be
+    // indistinguishable.  Keep the first entry for an id, as parseLayout does.
+    const importedEntries = new Map();
+    for (const entry of adaptedEntries) {
+        if (!importedEntries.has(entry.id))
+            importedEntries.set(entry.id, entry);
+    }
     const matched = enabledIds.filter(id => listed.has(id)).length;
     if (!matched)
         return {error: 'none of the cards in the file is shown in the popup.'};
-    const layout = parseLayout(adapted, enabledIds, metrics, {columns, gaugeColumns: columns});
+    const parsedLayout = parseLayout(adapted, enabledIds, metrics, {columns, gaugeColumns: columns});
+    // An import restores what the file contains; it is not a request to reset
+    // the rest.  A card the file omits keeps its current gauge shape, order
+    // and custom label.  A card the file lists without a title field keeps its
+    // current label (files from before custom labels have no title field), but
+    // an explicit empty title clears the override.
+    const previous = new Map((currentLayout?.providers ?? []).map(provider => [provider.id, provider]));
+    const merged = parsedLayout.providers.map(provider => {
+        const saved = previous.get(provider.id);
+        if (!saved)
+            return provider;
+        const next = {...provider};
+        if (!listed.has(provider.id)) {
+            next.gaugeColumns = normalizeLayoutColumns(saved.gaugeColumns, columns);
+            if (Array.isArray(saved.order))
+                next.order = [...saved.order];
+            // The saved position was fitted to the old width.  Drop it so the
+            // packer places the card by its restored shape instead of keeping
+            // coordinates that may collide or leave gaps.
+            delete next.col;
+            delete next.row;
+        }
+        const imported = importedEntries.get(provider.id);
+        const hasTitleField = Boolean(imported
+            && Object.prototype.hasOwnProperty.call(imported, 'title'));
+        if (!hasTitleField && saved.title)
+            next.title = saved.title;
+        return next;
+    });
+    const layout = packLayout({...parsedLayout, providers: merged}, metrics, {columns});
     return {layout, repacked: enabledIds.length - matched};
 }
 
@@ -675,13 +713,16 @@ function parseSavedProviders(previousRaw) {
     }
 }
 
-/** A saved entry reduced to id, gaugeColumns, order and in-range col/row. */
+/** A saved entry reduced to id, gaugeColumns, order, title and in-range col/row. */
 function sanitizeSavedEntry(entry, fallbackColumns) {
     const item = {id: entry.id};
     item.gaugeColumns = normalizeLayoutColumns(entry.gaugeColumns, fallbackColumns);
     item.order = Array.isArray(entry.order)
         ? entry.order.filter(label => typeof label === 'string')
         : [];
+    const title = normalizeCardTitle(entry.title);
+    if (title)
+        item.title = title;
     // Columns are at most MAX_LAYOUT_COLUMNS wide; the server allows a col up
     // to 100.  Rows share the packer's MAX_LAYOUT_ROW.
     for (const [axis, max] of [['col', 100], ['row', MAX_LAYOUT_ROW]]) {
@@ -716,7 +757,6 @@ function sanitizeSavedEntry(entry, fallbackColumns) {
  * MAX_LAYOUT_PROVIDERS cap rejects every save.  With `workspaceIds` (the
  * remembered workspace ids, from workspaceOptions), a saved `codex:<suffix>`
  * entry is dropped unless it is the card of a remembered workspace (whether
- * or not that workspace is selected or currently fetching: it keeps its
  * slot) or is already in the view.  Known providers keep their entry, and an
  * empty or missing `workspaceIds` prunes nothing (nothing is remembered yet,
  * or the list could not be read).  For an account provider a missing (null)
@@ -1294,14 +1334,21 @@ function rollbackApplied(applied) {
     state.layout = buildLayout();
 }
 
+/**
+ * Save one provider secret.  Like every settings write this goes through the
+ * queue, so `pending` and `editEpoch` cover it: a /api/state read that started
+ * before the secret was written must not be applied over the result.
+ */
 export async function saveSecret(provider, key, value) {
     setSaving(1);
     let succeeded = false;
     try {
-        const response = await api.secret(provider, key, value);
-        state.data.secrets[provider] = response.configured;
-        succeeded = true;
-        return response.configured;
+        return await enqueue(async () => {
+            const response = await api.secret(provider, key, value);
+            state.data.secrets[provider] = response.configured;
+            succeeded = true;
+            return response.configured;
+        });
     } catch (error) {
         showToast(error.message, true);
         throw error;
@@ -1310,35 +1357,42 @@ export async function saveSecret(provider, key, value) {
     }
 }
 
-/** Replace the saved OpenCode Go account list (keys are never returned). */
+/**
+ * Replace the saved OpenCode Go account list (keys are never returned).
+ * Queued with the settings writes for the same reason as saveSecret: a
+ * /api/state read that started before this save may carry the old list, and
+ * it must not hydrate over the saved one (issue #49).
+ */
 export async function saveGoAccounts(accounts, expected = null) {
     setSaving(1);
     let succeeded = false;
     try {
-        const response = await api.goAccounts(accounts, expected);
-        // The accounts before the save, or null when go.conf was unreadable.
-        const previousIds = state.data.goAccountsError ? null
-            : (state.data.goAccounts ?? []).map(account => account.workspaceId).filter(Boolean);
-        state.data.goAccounts = response.accounts;
-        state.data.goAccountsError = null;
-        // The account list decides which OpenCode Go cards exist.
-        state.layout = buildLayout();
-        // Forget hidden entries of accounts that are gone (see
-        // prunedHiddenAccounts).  The entries are first pruned against the
-        // accounts before the save: entries that already showed every
-        // account (go.conf changed outside this page, or a failed write)
-        // must not hide an account that was shown when one is added or
-        // renamed.  saveSetting reports its own failure.
-        const configured = state.settings['hidden-accounts'] ?? [];
-        const current = previousIds === null ? configured
-            : prunedHiddenAccounts('go', previousIds, configured);
-        const pruned = prunedHiddenAccounts(
-            'go', (response.accounts ?? []).map(account => account.workspaceId).filter(Boolean),
-            current);
-        if (!sameValue(pruned, configured))
-            saveSetting('hidden-accounts', pruned).catch(() => {});
-        succeeded = true;
-        return response.accounts;
+        return await enqueue(async () => {
+            const response = await api.goAccounts(accounts, expected);
+            // The accounts before the save, or null when go.conf was unreadable.
+            const previousIds = state.data.goAccountsError ? null
+                : (state.data.goAccounts ?? []).map(account => account.workspaceId).filter(Boolean);
+            state.data.goAccounts = response.accounts;
+            state.data.goAccountsError = null;
+            // The account list decides which OpenCode Go cards exist.
+            state.layout = buildLayout();
+            // Forget hidden entries of accounts that are gone (see
+            // prunedHiddenAccounts).  The entries are first pruned against the
+            // accounts before the save: entries that already showed every
+            // account (go.conf changed outside this page, or a failed write)
+            // must not hide an account that was shown when one is added or
+            // renamed.  saveSetting reports its own failure.
+            const configured = state.settings['hidden-accounts'] ?? [];
+            const current = previousIds === null ? configured
+                : prunedHiddenAccounts('go', previousIds, configured);
+            const pruned = prunedHiddenAccounts(
+                'go', (response.accounts ?? []).map(account => account.workspaceId).filter(Boolean),
+                current);
+            if (!sameValue(pruned, configured))
+                saveSetting('hidden-accounts', pruned).catch(() => {});
+            succeeded = true;
+            return response.accounts;
+        });
     } catch (error) {
         showToast(error.message, true);
         throw error;

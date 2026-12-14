@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
 
 // store.js reads window/document at call time and api.js reads the token at
@@ -19,7 +20,7 @@ const {previewSetting, previewedSettings, clearPreview, hasPreview} = store;
 // The editor module runs its module-level bookkeeping on import and only
 // touches the DOM inside its render functions, so its pure helpers load here.
 const {createEditHistory} = await import('../gnome-shell-extension/web-settings/edit-history.js');
-const {snapshot, cardWidthControls, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
+const {snapshot, cardWidthControls, cardDisplayTitle, cardTitleEdit, cardTitleKeyAction, beginDragWithPendingTitlesIn, committedCardTitle, layoutExportJson, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -552,12 +553,40 @@ test('a reload that finishes after a newer edit is discarded', async () => {
     assert.equal(state.settings['circle-radius'], 31);
 });
 
+test('a custom card label is saved, previewed, and restored to the derived label when cleared', async () => {
+    const saved = JSON.stringify({
+        version: 1,
+        columns: 3,
+        providers: [{id: 'claude', gaugeColumns: 2, order: ['5h', '7d'], title: 'My Claude'}],
+    });
+    const log = installServer();
+    hydrate(baseData({'popup-layout': saved}));
+    const claudeCard = () => layoutModel.layoutGrid(state.layout, store.metricMap())
+        .providers.find(card => card.id === 'claude');
+    assert.equal(claudeCard().title, 'My Claude');
+    assert.equal(cardDisplayTitle(claudeCard(), store.cardInfo('claude')), 'My Claude');
+
+    // A layout save carries the label, and a reload keeps it.
+    await saveChange({layout: state.layout});
+    const sent = log.finished.filter(entry => entry.path === '/api/layout').at(-1).payload.layout;
+    assert.equal(sent.providers.find(card => card.id === 'claude').title, 'My Claude');
+    hydrate({...state.data, settings: {...state.settings, 'popup-layout': JSON.stringify(sent)}});
+    assert.equal(claudeCard().title, 'My Claude');
+
+    // Clearing it removes the field, so the card shows the derived title again.
+    await saveChange({layout: layoutModel.setProviderTitle(state.layout, 'claude', '')});
+    const cleared = log.finished.filter(entry => entry.path === '/api/layout').at(-1).payload.layout;
+    assert.ok(!('title' in cleared.providers.find(card => card.id === 'claude')));
+    assert.equal(claudeCard().title, undefined);
+    assert.equal(cardDisplayTitle(claudeCard(), store.cardInfo('claude')), 'claude');
+});
+
 test('persisted layout keeps entries of disabled providers', async () => {
     const saved = JSON.stringify({
         version: 1,
         columns: 3,
         providers: [
-            {id: 'claude', gaugeColumns: 2, order: ['7d', '5h'], col: 0, row: 0},
+            {id: 'claude', gaugeColumns: 2, order: ['7d', '5h'], col: 0, row: 0, title: 'Claude work'},
             {id: 'codex', gaugeColumns: 1, order: ['5h'], col: 1, row: 0},
         ],
     });
@@ -573,12 +602,14 @@ test('persisted layout keeps entries of disabled providers', async () => {
     const claude = sent.payload.layout.providers.find(p => p.id === 'claude');
     assert.ok(claude, 'disabled provider is still persisted');
     assert.equal(claude.gaugeColumns, 2);
+    assert.equal(claude.title, 'Claude work');
     assert.deepEqual(claude.order, ['7d', '5h']);
     assert.equal(state.settings['popup-layout'], JSON.stringify(sent.payload.layout));
 
     // Re-enabling restores the arrangement instead of the default.
     const view = parseLayout(state.settings['popup-layout'], ['claude', 'codex'], new Map(), {});
     assert.equal(view.providers.find(p => p.id === 'claude').gaugeColumns, 2);
+    assert.equal(view.providers.find(p => p.id === 'claude').title, 'Claude work');
     assert.deepEqual(view.providers.find(p => p.id === 'claude').order, ['7d', '5h']);
 });
 
@@ -667,6 +698,15 @@ test('addProviderEntry seeds a re-added provider from its saved entry', () => {
     const packed = packLayout(seeded, metrics, {columns: 3});
     const placed = packed.providers.find(p => p.id === 'claude');
     assert.deepEqual([placed.col, placed.row, placed.gaugeColumns], [1, 0, 2]);
+});
+
+test('a re-added card keeps its saved custom label', () => {
+    const raw = JSON.stringify({version: 1, columns: 3, providers: [
+        {id: 'claude', gaugeColumns: 1, order: ['5h'], title: 'Work'},
+    ]});
+    const view = {version: 1, columns: 3, providers: []};
+    const seeded = store.addProviderEntry(view, 'claude', raw, new Map(), ['claude']);
+    assert.equal(seeded.providers[0].title, 'Work');
 });
 
 test('addProviderEntry keeps the saved order when no metrics are known', () => {
@@ -1901,6 +1941,119 @@ test('a threshold edit that moves its sibling is one /api/settings/batch request
     assert.deepEqual(log.finished[0].payload.settings, edits);
 });
 
+test('beginDragWithPendingTitlesIn flushes and blurs the focused label field', () => {
+    // startCardDrag and its siblings preventDefault on pointerdown, which
+    // suppresses focus transfer; the flush must run before the interaction
+    // rebuilds the panel, or the typed label is silently lost.
+    const beginDragWithPendingTitles = flush =>
+        beginDragWithPendingTitlesIn(document, flush);
+    let blurCount = 0;
+    let flushed = null;
+    const focused = {
+        classList: {contains: name => name === 'card-title-input'},
+        blur: () => blurCount += 1,
+    };
+    document.activeElement = focused;
+    const flushCardTitles = () => { flushed = 'flushed'; };
+    beginDragWithPendingTitles(flushCardTitles);
+    assert.equal(flushed, 'flushed');
+    assert.equal(blurCount, 1);
+    // A focused element outside the label fields is left alone.
+    document.activeElement = {classList: {contains: () => false}, blur: () => blurCount += 10};
+    beginDragWithPendingTitles(flushCardTitles);
+    assert.equal(blurCount, 1);
+    document.activeElement = undefined;
+});
+
+test('every drag start flushes pending labels and the label field keeps full width', () => {
+    const editorSource = readFileSync(
+        new URL('../gnome-shell-extension/web-settings/layout-editor.js', import.meta.url), 'utf8');
+    const cssSource = readFileSync(
+        new URL('../gnome-shell-extension/web-settings/settings.css', import.meta.url), 'utf8');
+    // All six pointerdown handlers that rebuild or replace the panel flush the
+    // label fields first: preventingDefault on pointerdown suppresses focus
+    // transfer, so the field would neither blur nor fire change on its own.
+    const handlers = ['grip', 'startCardDrag', 'startCardResize', 'startGaugeDrag',
+        'startTrayProviderDrag', 'startTrayGaugeDrag'];
+    for (const handler of handlers) {
+        const start = editorSource.indexOf(`const ${handler} = `) >= 0
+            ? editorSource.indexOf(`const ${handler} = `)
+            : editorSource.indexOf(`${handler}.addEventListener('pointerdown'`);
+        assert.ok(start >= 0, handler);
+        const body = editorSource.slice(start, start + 900);
+        assert.match(body, /beginDragWithPendingTitles\(\)/, handler);
+    }
+    // input[type="text"] caps width at 320px with a higher-specificity
+    // selector; the label field must out-specify it to fill the tray column.
+    assert.match(cssSource, /\.card-title-row input\.card-title-input \{[^}]*width: 100%/);
+});
+
+test('export applies a label that is still being typed', () => {
+    const layout = {
+        version: 1, columns: 3,
+        providers: [{id: 'claude', gaugeColumns: 1, order: ['5h']}],
+    };
+    const exported = layoutExportJson(layout, [
+        {id: 'claude', title: 'Typed before blur'},
+        {id: 'codex', title: 'not in this layout'},
+    ]);
+    assert.equal(JSON.parse(exported).providers.find(provider => provider.id === 'claude').title,
+        'Typed before blur');
+    assert.ok(!('title' in layout.providers[0]), 'the editor layout is not mutated');
+    // An emptied field exports the derived label, exactly like a commit.
+    const cleared = JSON.parse(layoutExportJson(layout, [{id: 'claude', title: '   '}]));
+    assert.ok(!('title' in cleared.providers[0]));
+});
+
+test('Escape restores the latest committed label and cancels without a save', () => {
+    const base = {
+        version: 1, columns: 3,
+        providers: [{id: 'claude', gaugeColumns: 1, order: ['5h']}],
+    };
+    // Work was committed without a re-render, so the field still holds the
+    // value it captured when it was rendered (which was empty).
+    const saved = layoutModel.setProviderTitle(base, 'claude', 'Work');
+    assert.equal(committedCardTitle(saved, 'claude'), 'Work');
+
+    const cancel = cardTitleEdit(saved, 'claude', committedCardTitle(saved, 'claude'));
+    assert.equal(cancel.title, 'Work');
+    assert.equal(cancel.changed, false);
+    assert.equal(cancel.layout, null, 'a cancelled edit commits nothing');
+
+    const edit = cardTitleEdit(saved, 'claude', 'Unfinished');
+    assert.equal(edit.changed, true);
+    assert.equal(committedCardTitle(edit.layout, 'claude'), 'Unfinished');
+});
+
+test('IME composition keys commit nothing, and the completed text blur writes once', () => {
+    // An IME uses Enter and Escape to confirm or cancel its own composition;
+    // the field must not react to them, whatever key they carry.
+    assert.equal(cardTitleKeyAction({key: 'Enter', isComposing: true}), null);
+    assert.equal(cardTitleKeyAction({key: 'Escape', isComposing: true, keyCode: 0}), null);
+    assert.equal(cardTitleKeyAction({key: 'Enter', isComposing: false, keyCode: 229}), null);
+    assert.equal(cardTitleKeyAction({key: 'Enter', isComposing: false}), 'commit');
+    assert.equal(cardTitleKeyAction({key: 'Escape', isComposing: false}), 'cancel');
+    assert.equal(cardTitleKeyAction({key: 'a', isComposing: false}), null);
+
+    // Reproduction of the reported sequence: 你 is saved, the user composes
+    // 'ni', presses Enter (ignored) and Escape (ignored), then completes the
+    // composition.  The ordinary blur then sees the text is unchanged from the
+    // saved label and writes nothing.
+    const base = {
+        version: 1, columns: 3,
+        providers: [{id: 'claude', gaugeColumns: 1, order: ['5h']}],
+    };
+    const saved = layoutModel.setProviderTitle(base, 'claude', '\u4f60');
+    const blur = cardTitleEdit(saved, 'claude', '\u4f60');
+    assert.equal(blur.changed, false);
+    assert.equal(blur.layout, null, 'a completed composition equal to the saved label saves nothing');
+
+    // A completed composition that does change the text commits once on blur.
+    const changed = cardTitleEdit(saved, 'claude', '\u4f60\u4f60');
+    assert.equal(changed.changed, true);
+    assert.equal(committedCardTitle(changed.layout, 'claude'), '\u4f60\u4f60');
+});
+
 test('planLayoutImport applies positions only and never selects providers', () => {
     const metrics = new Map();
     const base = {
@@ -1930,6 +2083,48 @@ test('planLayoutImport applies positions only and never selects providers', () =
         {id: 'zai', col: 0, row: 0}, {id: 'claude', col: 2, row: 0},
     ]}), base);
     assert.ok(!withDisabled.layout.providers.some(p => p.id === 'zai'));
+});
+
+test('a partial import keeps current labels and gauge state for cards it omits', () => {
+    const metrics = new Map([['claude', ['5h', '7d']], ['codex', ['5h', '7d']]]);
+    const currentLayout = {version: 1, columns: 3, providers: [
+        {id: 'claude', gaugeColumns: 1, order: ['7d'], col: 2, row: 3, title: 'Claude work'},
+        {id: 'codex', gaugeColumns: 2, order: ['5h', '7d'], title: 'Codex work'},
+    ]};
+    const options = {
+        enabledIds: ['claude', 'codex'], cardIds: ['claude', 'codex'],
+        knownProviderIds: ['claude', 'codex'], columns: 3, metrics, currentLayout,
+    };
+    const file = JSON.stringify({version: 1, columns: 3, providers: [
+        {id: 'codex', col: 0, row: 0, gaugeColumns: 2, order: ['7d', '5h']},
+    ]});
+    const plan = store.planLayoutImport(file, options);
+    const at = id => plan.layout.providers.find(provider => provider.id === id);
+    // Claude is not in the file at all: its label, width and order survive.
+    assert.equal(at('claude').title, 'Claude work');
+    assert.equal(at('claude').gaugeColumns, 1);
+    assert.deepEqual(at('claude').order, ['7d', '5h']);
+    // Codex is in the file without a title: the file order wins, the label stays.
+    assert.equal(at('codex').title, 'Codex work');
+    assert.deepEqual(at('codex').order, ['7d', '5h']);
+    // An unlisted card drops its parse-time coordinates (parseLayout already
+    // packed it once at its default shape), so the packer places it by the
+    // restored shape instead of pinning it to a stale cell.
+    assert.deepEqual([at('claude').col, at('claude').row], [2, 0]);
+    // A title that the file does carry wins over the current one.
+    const titled = store.planLayoutImport(JSON.stringify({providers: [
+        {id: 'codex', col: 0, row: 0, gaugeColumns: 2, order: ['5h', '7d'], title: 'Imported'},
+    ]}), options);
+    assert.equal(titled.layout.providers.find(provider => provider.id === 'codex').title, 'Imported');
+    // An explicit empty title is a request to clear the override, while an
+    // omitted title keeps it.  Whitespace behaves like empty.
+    for (const title of ['', '   ']) {
+        const cleared = store.planLayoutImport(JSON.stringify({providers: [
+            {id: 'codex', col: 0, row: 0, gaugeColumns: 2, order: ['5h', '7d'], title},
+        ]}), options);
+        const codex = cleared.layout.providers.find(provider => provider.id === 'codex');
+        assert.ok(!('title' in codex), `explicit ${JSON.stringify(title)} clears the label`);
+    }
 });
 
 test('planLayoutImport rejects files that are not layouts, without a layout', () => {
@@ -2457,6 +2652,133 @@ test('saveGoAccounts keeps the entries when go.conf was unreadable before the sa
     await store.saveGoAccounts([{index: 1, title: 'Home'}, {index: 2, title: 'Lab'}], null);
     await sleep(0);
     assert.deepEqual(state.settings['hidden-accounts'], ['go:Lab']);
+});
+
+// A server model for write-ordering tests: GET /api/state answers with the
+// state as of the moment the read starts, and each successful write updates
+// that state, so a read is stale exactly when it started before the write.
+function installMirroredServer({
+    serverState, delay = () => 0, fail = () => false, stateDelay = 0,
+} = {}) {
+    const log = {stateReads: 0, maxActive: 0, active: 0, started: [], finished: []};
+    globalThis.fetch = async (path, {body = null} = {}) => {
+        const payload = body ? JSON.parse(body) : null;
+        if (path === '/api/state') {
+            log.stateReads += 1;
+            const snapshot = structuredClone(serverState);
+            await new Promise(resolve => setTimeout(resolve, stateDelay));
+            return {ok: true, json: async () => snapshot};
+        }
+        const entry = {path, payload};
+        log.started.push(entry);
+        log.active += 1;
+        log.maxActive = Math.max(log.maxActive, log.active);
+        await new Promise(resolve => setTimeout(resolve, delay(path, payload)));
+        log.active -= 1;
+        log.finished.push(entry);
+        if (fail(path, payload))
+            return {ok: false, status: 400, json: async () => ({error: 'rejected'})};
+        if (path === '/api/settings') {
+            serverState.settings[payload.key] = payload.value;
+            return {ok: true, json: async () => ({key: payload.key, value: payload.value})};
+        }
+        if (path === '/api/settings/batch') {
+            Object.assign(serverState.settings, payload.settings);
+            return {ok: true, json: async () => ({settings: payload.settings})};
+        }
+        if (path === '/api/secret') {
+            serverState.secrets[payload.provider] = Boolean(payload.value.trim());
+            return {ok: true, json: async () => ({configured: serverState.secrets[payload.provider]})};
+        }
+        if (path === '/api/go-accounts') {
+            const accounts = mirroredAccounts(serverState.goAccounts ?? [], payload.accounts ?? []);
+            serverState.goAccounts = accounts;
+            return {ok: true, json: async () => ({accounts: structuredClone(accounts)})};
+        }
+        return {ok: true, json: async () => ({ok: true})};
+    };
+    return log;
+}
+
+// The account list after a replace-all write: a kept entry keeps its title
+// unless the write renamed it, and a new entry uses the title it carried.
+function mirroredAccounts(current, entries) {
+    return entries.map((entry, position) => {
+        const kept = current.find(account => account.index === entry.index);
+        const title = entry.title || kept?.title || entry.key?.slice(0, 8) || `Account ${position + 1}`;
+        return {index: position + 1, title, workspaceId: title};
+    });
+}
+
+function goAccountsNamed(titles) {
+    return titles.map((title, position) => ({index: position + 1, title, workspaceId: title}));
+}
+
+const workspaceIds = () => (state.data.goAccounts ?? []).map(account => account.workspaceId);
+
+// Issue #49 scenario A: the Show toggle's settings write fails and arms a
+// reload while the account save is still in flight.  The server reads go.conf
+// before that save lands, so the reload carries the old list.
+test('an account save behind a failing settings write is not overwritten by its reload', async () => {
+    const accounts = goAccountsNamed(['A', 'B', 'C']);
+    const log = installMirroredServer({
+        serverState: goData({'hidden-accounts': ['go:B']}, structuredClone(accounts)),
+        delay: path => (path === '/api/go-accounts' ? 40 : 20),
+        fail: path => path === '/api/settings',
+        stateDelay: 40,
+    });
+    hydrate(goData({'hidden-accounts': ['go:B']}, accounts));
+    const showing = store.toggleAccount('go', 'B', true).catch(() => {});
+    // Remove C while the Show write is still in flight.
+    const removing = store.saveGoAccounts(
+        [{index: 1, title: 'A'}, {index: 2, title: 'B'}],
+        accounts.map(account => ({index: account.index, title: account.title})),
+    ).catch(() => {});
+    await Promise.all([showing, removing]);
+    await sleep(120);
+    assert.deepEqual(workspaceIds(), ['A', 'B'], 'the saved list was not overwritten');
+    assert.equal(log.maxActive, 1, 'account and settings writes are serialized');
+});
+
+// A state read that already started cannot be applied after the save it
+// predates; it is dropped and retried once the queue is idle.
+test('a state read in flight when an account save starts is discarded, then retried', async () => {
+    const accounts = goAccountsNamed(['A', 'B', 'C']);
+    const log = installMirroredServer({
+        serverState: goData({}, structuredClone(accounts)),
+        delay: path => (path === '/api/go-accounts' ? 5 : 0),
+        fail: (path, payload) => path === '/api/settings' && payload.key === 'bad',
+        stateDelay: 80,
+    });
+    hydrate(goData({}, accounts));
+    await saveChange({settings: {bad: 1}});
+    assert.equal(log.stateReads, 1, 'the failed write started a re-read');
+    const saving = store.saveGoAccounts(
+        [{index: 1, title: 'A'}, {index: 2, title: 'B'}],
+        accounts.map(account => ({index: account.index, title: account.title})),
+    );
+    assert.deepEqual((await saving).map(account => account.workspaceId), ['A', 'B']);
+    await sleep(200);
+    assert.ok(log.stateReads >= 2, 'the stale re-read was retried');
+    assert.deepEqual(workspaceIds(), ['A', 'B']);
+});
+
+// saveSecret has the same shape: a stale re-read used to restore the old
+// "not configured" answer after the secret had been saved.
+test('a state read in flight when a secret save starts is discarded, then retried', async () => {
+    const accounts = goAccountsNamed(['A']);
+    const log = installMirroredServer({
+        serverState: goData({}, structuredClone(accounts)),
+        fail: (path, payload) => path === '/api/settings' && payload.key === 'bad',
+        stateDelay: 80,
+    });
+    hydrate(goData({}, accounts));
+    await saveChange({settings: {bad: 1}});
+    assert.equal(log.stateReads, 1);
+    assert.equal(await store.saveSecret('claude', 'token', 'new-token'), true);
+    await sleep(200);
+    assert.ok(log.stateReads >= 2, 'the stale re-read was retried');
+    assert.equal(state.data.secrets.claude, true);
 });
 
 test('layoutCardKeys changes when a rename keeps the go card id', () => {

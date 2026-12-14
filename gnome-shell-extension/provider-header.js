@@ -3,7 +3,9 @@
 // The popup shows the plan next to the provider icon because the icon already
 // identifies the provider. `showOrgName` only changes presentation: for
 // Claude/Codex it removes the trailing "(workspace)" from Team/Business plan
-// labels. Payloads, caches, and CLI output are never rewritten.
+// labels. Payloads, caches, and CLI output are never rewritten.  A custom card
+// label, when the user saved one, replaces the plan/name text; hide-title
+// hides the custom label too.
 
 const ORG_PLAN_PROVIDERS = new Set(['claude', 'codex']);
 const ORG_SUFFIX = /\s*\([^()]*\)\s*$/;
@@ -25,10 +27,16 @@ export function providerHeaderLabels(status, {
     showCardTitle = true,
     showOrgName = true,
     showUserInfo = true,
+    customTitle = '',
 } = {}) {
     if (!showCardTitle)
         return {title: '', user: ''};
-    return {title: providerPlan(status, showOrgName), user: providerUser(status, showUserInfo)};
+    // A custom label replaces the derived plan/name; the user label is a
+    // separate column and stays governed by showUserInfo.
+    return {
+        title: customTitle || providerPlan(status, showOrgName),
+        user: providerUser(status, showUserInfo),
+    };
 }
 
 /** Compare the natural width of the icon and title with the header width. */

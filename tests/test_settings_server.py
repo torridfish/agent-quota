@@ -130,6 +130,53 @@ class LayoutValidationTests(unittest.TestCase):
         self.assertNotIn("w", layout["providers"][0])
         self.assertNotIn("unknown", layout["providers"][0])
 
+    def test_layout_keeps_custom_card_titles_and_drops_empty_ones(self) -> None:
+        raw = server.validate_layout({"columns": 3, "providers": [
+            {"id": "copilot", "gaugeColumns": 1, "order": [], "title": "  Work\nCopilot  "},
+            {"id": "codex", "gaugeColumns": 1, "order": [], "title": "   "},
+        ]}, {"copilot", "codex"})
+        providers = json.loads(raw)["providers"]
+        self.assertEqual(providers[0]["title"], "Work Copilot")
+        # An empty override is not stored: the card keeps its derived label.
+        self.assertNotIn("title", providers[1])
+
+    def test_custom_card_title_stays_a_single_trimmed_line_at_any_length(self) -> None:
+        # The page normalizes the same value, so both sides must agree: no
+        # trailing space, no doubled space, at the bound and below it.  A lone
+        # surrogate is rejected outright (see the invalid-title test); the page
+        # drops it before saving, so the server never sees one here.
+        for text, expected in (("a" * 118 + "  b", "a" * 118 + " b"),):
+            with self.subTest(text=text):
+                raw = server.validate_layout({"columns": 3, "providers": [
+                    {"id": "copilot", "gaugeColumns": 1, "order": [], "title": text}]},
+                    {"copilot"})
+                self.assertEqual(json.loads(raw)["providers"][0]["title"], expected)
+
+    def test_layout_rejects_invalid_custom_card_titles(self) -> None:
+        # The settings page normalises the same value, so both bounds must match.
+        match = re.search(
+            r"MAX_CARD_TITLE_LENGTH\s*=\s*(\d+);",
+            (REPO / "gnome-shell-extension" / "layout-model.js").read_text(),
+        )
+        self.assertIsNotNone(match)
+        self.assertEqual(int(match.group(1)), server.MAX_CARD_TITLE_LENGTH)
+        for title in (12, ["work"], "\ud83d", "x" * (server.MAX_CARD_TITLE_LENGTH + 1)):
+            with self.subTest(title=title):
+                with self.assertRaises(ValueError):
+                    server.validate_layout({"columns": 3, "providers": [
+                        {"id": "copilot", "gaugeColumns": 1, "order": [], "title": title}]}, {"copilot"})
+
+    def test_custom_card_title_length_counts_code_points(self) -> None:
+        emoji = "\U0001F600"
+        at_limit = emoji * server.MAX_CARD_TITLE_LENGTH
+        raw = server.validate_layout({"columns": 3, "providers": [
+            {"id": "copilot", "gaugeColumns": 1, "order": [], "title": at_limit}]}, {"copilot"})
+        self.assertEqual(json.loads(raw)["providers"][0]["title"], at_limit)
+        with self.assertRaises(ValueError):
+            server.validate_layout({"columns": 3, "providers": [
+                {"id": "copilot", "gaugeColumns": 1, "order": [],
+                 "title": at_limit + emoji}]}, {"copilot"})
+
     def test_layout_rejects_unknown_provider(self) -> None:
         with self.assertRaises(ValueError):
             server.validate_layout({"columns": 3, "providers": [{"id": "nope", "gaugeColumns": 1, "order": []}]}, {"copilot"})
@@ -1481,6 +1528,15 @@ class SetLayoutTests(unittest.TestCase):
                 self.assertEqual(app.backend.values["layout-gap"], 12)
                 self.assertEqual(app.backend.values["popup-layout"], "")
                 self.assertNotIn("gnome", tomllib.loads(path.read_text()))
+
+    def test_set_layout_persists_a_custom_card_title(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self.app(Path(temporary) / "config.toml")
+            layout = {"columns": 3, "providers": [
+                {"id": "claude", "gaugeColumns": 1, "order": [], "title": " Work "}]}
+            app.set_layout({"layout": layout})
+            saved = json.loads(app.backend.values["popup-layout"])
+            self.assertEqual(saved["providers"][0]["title"], "Work")
 
     def test_unknown_layout_setting_is_still_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -3335,7 +3391,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 10)
+        self.assertEqual(server.SERVER_VERSION, 11)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)
