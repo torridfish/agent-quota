@@ -16,6 +16,7 @@ from codex_accounts import (
     CodexAccountError,
     account_ids,
     account_titles,
+    ambiguous_account_ids,
     load_saved_accounts,
     refresh_saved_account,
 )
@@ -287,6 +288,7 @@ def _fetch_codex_account_usage_uncached(
     *,
     deadline: float | None = None,
     refreshing: "_RefreshTracker | None" = None,
+    ambiguous_ids: set[str] | None = None,
 ) -> tuple[dict, dict]:
     """Fetch usage for one saved Codex account (one access token).
 
@@ -357,6 +359,7 @@ def _fetch_codex_account_usage_uncached(
                             token, timeout=_budget_timeout(deadline, 15)
                         ),
                         deadline=deadline,
+                        ambiguous_ids=ambiguous_ids,
                     )
                 except _RefreshTransient as error:
                     # 408/429/5xx/transport: retry the exchange, but never
@@ -382,8 +385,8 @@ def _fetch_codex_account_usage_uncached(
                 break
             if updated is None:
                 raise _FatalAccountError(
-                    "The Codex account was removed from codex.conf while its "
-                    "token was being refreshed."
+                    "The Codex account changed or was removed in codex.conf "
+                    "while its token was being refreshed."
                 ) from None
             refreshed = True
             access_token = str(updated["key"])
@@ -490,7 +493,9 @@ def _account_error_message(error: Exception) -> str:
     return "Codex account fetch failed"
 
 
-def _fetch_account_results(accounts: list[dict]) -> list[object]:
+def _fetch_account_results(
+    accounts: list[dict], ambiguous_ids: set[str] | None = None
+) -> list[object]:
     """Run each account fetch on a bounded worker pool, inside a deadline.
 
     Results keep the input order.  A ``(usage, used_account)`` tuple is a
@@ -523,7 +528,10 @@ def _fetch_account_results(accounts: list[dict]) -> list[object]:
                 return
             try:
                 results[index] = _fetch_codex_account_usage_uncached(
-                    accounts[index], deadline=deadline, refreshing=refreshing
+                    accounts[index],
+                    deadline=deadline,
+                    refreshing=refreshing,
+                    ambiguous_ids=ambiguous_ids,
                 )
             except Exception as error:
                 results[index] = error
@@ -547,7 +555,11 @@ def _fetch_account_results(accounts: list[dict]) -> list[object]:
 def _fetch_codex_account_usages_uncached(accounts: list[dict]) -> list[dict]:
     titles = account_titles(accounts)
     workspace_ids = account_ids(accounts)
-    results = _fetch_account_results(accounts)
+    # An id shared by several accounts in this snapshot cannot identify one
+    # of them later (a removal can make it unique), so the refresh path
+    # refuses substitution for these.
+    ambiguous_ids = ambiguous_account_ids(accounts)
+    results = _fetch_account_results(accounts, ambiguous_ids)
     usages: list[dict] = []
     for account, title, workspace_id, result in zip(
         accounts, titles, workspace_ids, results

@@ -1779,3 +1779,242 @@ class CodexClearedAccountIdTests(unittest.TestCase):
                 mock.patch.object(codex.requests, "Session", return_value=FakeSession(script)):
             usage, used = codex._fetch_codex_account_usage_uncached(account)
         self.assertEqual(used["account_id"], "")
+
+
+class CodexDuplicateIdRemovalTests(unittest.TestCase):
+    def duplicate_conf(self, path):
+        write_conf(
+            path,
+            "CODEX_ACCESS_TOKEN_1=a1\n"
+            "CODEX_REFRESH_TOKEN_1=r1\n"
+            "CODEX_ID_1=same\n"
+            "CODEX_TITLE_1=Title1\n"
+            "CODEX_ACCESS_TOKEN_2=a2\n"
+            "CODEX_REFRESH_TOKEN_2=r2\n"
+            "CODEX_ID_2=same\n"
+            "CODEX_TITLE_2=Title2\n",
+        )
+        return codex_accounts.load_saved_accounts(path)
+
+    def test_removing_the_other_duplicate_refuses_substitution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            snapshot = self.duplicate_conf(path)
+            # The settings page removes account 2 while its fetch is in flight.
+            codex_accounts.update_codex_accounts(
+                [{"index": 1, "title": "Title1"}],
+                codex_accounts.public_accounts(snapshot),
+                path,
+            )
+            exchanges = []
+
+            def exchange(refresh_token):
+                exchanges.append(refresh_token)
+                return "fresh2", "rotated2"
+
+            result = codex_accounts.refresh_saved_account(
+                snapshot[1],
+                exchange,
+                path,
+                ambiguous_ids=codex_accounts.ambiguous_account_ids(snapshot),
+            )
+            text = path.read_text(encoding="utf-8")
+        # The remaining account must not stand in for the removed one.
+        self.assertIsNone(result)
+        self.assertEqual(exchanges, [])
+        self.assertIn("CODEX_ACCESS_TOKEN_1=a1", text)
+        self.assertNotIn("fresh2", text)
+
+    def test_a_replacement_with_the_same_id_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            snapshot = self.duplicate_conf(path)
+            codex_accounts.update_codex_accounts(
+                [
+                    {"index": 1, "title": "Title1"},
+                    {"key": "a3", "refresh_token": "r3", "title": "Title2"},
+                ],
+                codex_accounts.public_accounts(snapshot),
+                path,
+            )
+            # Force the replacement to keep the ambiguous id by hand.
+            text = path.read_text(encoding="utf-8").replace("CODEX_ID_2=", "CODEX_ID_2=same\nCODEX_OLD_ID=")
+            write_conf(path, text)
+            exchanges = []
+
+            def exchange(refresh_token):
+                exchanges.append(refresh_token)
+                return "fresh2", "rotated2"
+
+            result = codex_accounts.refresh_saved_account(
+                snapshot[1],
+                exchange,
+                path,
+                ambiguous_ids=codex_accounts.ambiguous_account_ids(snapshot),
+            )
+        self.assertIsNone(result)
+        self.assertEqual(exchanges, [])
+
+    def test_renumbering_an_unchanged_duplicate_still_matches_by_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            snapshot = self.duplicate_conf(path)
+            # Remove the FIRST duplicate; account 2 is renumbered to index 1
+            # with unchanged credentials.
+            codex_accounts.update_codex_accounts(
+                [{"index": 2, "title": "Title2"}],
+                codex_accounts.public_accounts(snapshot),
+                path,
+            )
+            exchanges = []
+
+            def exchange(refresh_token):
+                exchanges.append(refresh_token)
+                return "fresh2", "rotated2"
+
+            result = codex_accounts.refresh_saved_account(
+                snapshot[1],
+                exchange,
+                path,
+                ambiguous_ids=codex_accounts.ambiguous_account_ids(snapshot),
+            )
+            saved = codex_accounts.load_saved_accounts(path)
+        self.assertEqual(exchanges, ["r2"])
+        self.assertEqual(result["key"], "fresh2")
+        self.assertEqual(saved[0]["key"], "fresh2")
+
+    def test_the_provider_never_retries_with_the_other_duplicate(self) -> None:
+        headers_used = []
+
+        def script(call):
+            method, url, headers = call
+            if url == "https://chatgpt.com/":
+                return FakeResponse(200, {})
+            auth = headers.get("Authorization")
+            headers_used.append(auth)
+            if auth == "Bearer a1":
+                return FakeResponse(200, {"plan_type": "pro", "owner": "one"})
+            return FakeResponse(401, {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            snapshot = self.duplicate_conf(path)
+            # Account 2 is removed after the snapshot, while the fetch runs.
+            codex_accounts.update_codex_accounts(
+                [{"index": 1, "title": "Title1"}],
+                codex_accounts.public_accounts(snapshot),
+                path,
+            )
+            with mock.patch.object(codex_accounts, "CODEX_CONFIG_PATH", path), \
+                    mock.patch.object(codex, "get_cached_or_fetch", self_passthrough_cache()), \
+                    mock.patch.object(codex, "ACCOUNTS_FETCH_WORKERS", 1), \
+                    mock.patch.object(codex.requests, "Session", return_value=FakeSession(script)):
+                usages = codex._fetch_codex_account_usages_uncached(snapshot)
+        # Title2's card must be its own error, never account 1's quota.
+        self.assertNotIn("_error", usages[0])
+        self.assertIn("_error", usages[1])
+        self.assertEqual(
+            usages[1]["identity"]["workspace_id"],
+            codex_accounts.account_ids(snapshot)[1],
+        )
+        # The retry for account 2 never used account 1's access token.
+        self.assertNotIn("Bearer a1", headers_used[2:])
+
+
+class CodexSetupLockedGuardTests(unittest.TestCase):
+    def test_save_guard_rejects_credentials_changed_after_the_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=old\nCODEX_REFRESH_TOKEN_1=old-rt\n"
+                "CODEX_TITLE_1=Work\n",
+            )
+            saved = codex_accounts.load_saved_accounts(path)
+            expected = codex_accounts.credential_snapshot(saved)
+            codex_accounts.refresh_saved_account(
+                saved[0], lambda token: ("fresh", "rotated"), path
+            )
+            with self.assertRaisesRegex(ValueError, "credentials changed"):
+                codex_accounts.save_codex_accounts(
+                    [{"key": "old", "refresh_token": "old-rt", "title": "Work"}],
+                    path,
+                    expected_credentials=expected,
+                )
+            text = path.read_text(encoding="utf-8")
+        self.assertIn("CODEX_ACCESS_TOKEN_1=fresh", text)
+
+    def test_setup_save_is_refused_when_a_rotation_lands_while_waiting(self) -> None:
+        import threading
+        import time as time_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=old\nCODEX_REFRESH_TOKEN_1=old-rt\n"
+                "CODEX_TITLE_1=Work\n",
+            )
+            saved = codex_accounts.load_saved_accounts(path)
+            expected_credentials = codex_accounts.credential_snapshot(saved)
+            in_exchange = threading.Event()
+            release = threading.Event()
+
+            def exchange(refresh_token):
+                in_exchange.set()
+                release.wait(5)
+                return "fresh", "rotated"
+
+            refresh_thread = threading.Thread(
+                target=codex_accounts.refresh_saved_account,
+                args=(saved[0], exchange, path),
+            )
+            refresh_thread.start()
+            self.assertTrue(in_exchange.wait(5))
+            errors = []
+
+            def save():
+                try:
+                    codex_accounts.save_codex_accounts(
+                        [{"key": "old", "refresh_token": "old-rt", "title": "Work"}],
+                        path,
+                        expected_credentials=expected_credentials,
+                    )
+                except Exception as error:  # noqa: BLE001 - recorded for assertion
+                    errors.append(error)
+
+            save_thread = threading.Thread(target=save)
+            save_thread.start()
+            time_module.sleep(0.1)  # the save is blocked on the credential lock
+            release.set()
+            refresh_thread.join(5)
+            save_thread.join(5)
+            text = path.read_text(encoding="utf-8")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("credentials changed", str(errors[0]))
+        self.assertIn("CODEX_ACCESS_TOKEN_1=fresh", text)
+        self.assertIn("CODEX_REFRESH_TOKEN_1=rotated", text)
+
+    def test_setup_passes_the_credential_snapshot_to_the_save(self) -> None:
+        import agent_quota
+
+        saved = [{"key": "tok", "refresh_token": "rt", "account_id": "acc",
+                  "title": "Work", "id": "card-1", "index": 1}]
+        captured = {}
+        console = mock.Mock()
+
+        def capture(accounts, **kwargs):
+            captured["accounts"] = accounts
+            captured["kwargs"] = kwargs
+
+        with mock.patch.object(agent_quota, "Console", return_value=console), \
+                mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
+                mock.patch.object(agent_quota, "Prompt") as prompt, \
+                mock.patch.object(codex_accounts, "load_saved_accounts", return_value=saved), \
+                mock.patch.object(codex_accounts, "save_codex_accounts", side_effect=capture):
+            prompt.ask.side_effect = ["tok", "", "Work", ""]
+            agent_quota._maybe_prompt_for_codex_accounts(console)
+        self.assertEqual(
+            captured["kwargs"]["expected_credentials"],
+            codex_accounts.credential_snapshot(saved),
+        )

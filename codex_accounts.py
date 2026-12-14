@@ -462,7 +462,9 @@ def _effective_id(account: dict) -> str:
     )
 
 
-def _find_saved_account(saved: list[dict], account: dict) -> dict | None:
+def _find_saved_account(
+    saved: list[dict], account: dict, ambiguous_ids: set[str] | None = None
+) -> dict | None:
     """The saved entry that belongs to `account`.
 
     Matching order matters for hand-edited files where two accounts share a
@@ -483,6 +485,12 @@ def _find_saved_account(saved: list[dict], account: dict) -> dict | None:
         if _same_tokens(item, account):
             return item
     wanted_id = _effective_id(account)
+    if ambiguous_ids and wanted_id in ambiguous_ids:
+        # The snapshot's id was shared by several accounts.  Once the original
+        # pair no longer matches, ownership cannot be established: a removal
+        # may have made the id unique, but the survivor is not necessarily
+        # this account.  Refuse instead of substituting its credentials.
+        return None
     index = account.get("index")
     if isinstance(index, int) and not isinstance(index, bool):
         for item in saved:
@@ -492,6 +500,39 @@ def _find_saved_account(saved: list[dict], account: dict) -> dict | None:
     if len(matches) == 1:
         return matches[0]
     return None
+
+
+def ambiguous_account_ids(accounts: list[dict]) -> set[str]:
+    """Effective ids shared by more than one account in this snapshot.
+
+    An id that is duplicated here cannot identify an account on its own: a
+    later removal can make it unique in the file, and the surviving account
+    may be a different one.  The refresh path uses this set to refuse
+    credential substitution for such ids.
+    """
+    counts: dict[str, int] = {}
+    for account in accounts:
+        raw = _effective_id(account)
+        counts[raw] = counts.get(raw, 0) + 1
+    return {raw for raw, count in counts.items() if count > 1}
+
+
+def credential_snapshot(accounts: list[dict]) -> list[tuple[str, str, str]]:
+    """The credential triple of every account, in order.
+
+    Internal to the Python process: the settings API and error messages never
+    include it.  ``save_codex_accounts`` compares it under the file lock so an
+    interactive save cannot overwrite a rotation that landed while the user
+    was typing.
+    """
+    return [
+        (
+            str(account.get("key") or ""),
+            str(account.get("refresh_token") or ""),
+            str(account.get("account_id") or ""),
+        )
+        for account in accounts
+    ]
 
 
 def _same_tokens(saved: dict, account: dict) -> bool:
@@ -583,6 +624,7 @@ def refresh_saved_account(
     config_path: Path | None = None,
     *,
     deadline: float | None = None,
+    ambiguous_ids: set[str] | None = None,
 ) -> dict | None:
     """Refresh one saved account under the credential-file lock, then persist it.
 
@@ -612,7 +654,7 @@ def refresh_saved_account(
     def edit(text: str) -> str:
         values = parse_conf(text)
         saved = accounts_from_values(values)
-        target = _find_saved_account(saved, account)
+        target = _find_saved_account(saved, account, ambiguous_ids)
         if target is None:
             return text
         if not _same_tokens(target, account):
@@ -674,7 +716,11 @@ def refresh_saved_account(
 
 
 def save_codex_accounts(
-    accounts: list[dict], config_path: Path | None = None, *, expected: object = None
+    accounts: list[dict],
+    config_path: Path | None = None,
+    *,
+    expected: object = None,
+    expected_credentials: object = None,
 ) -> None:
     """Replace the saved list in one locked, atomic update.
 
@@ -685,11 +731,23 @@ def save_codex_accounts(
     path = config_path or CODEX_CONFIG_PATH
 
     def edit(text: str) -> str:
-        _check_expected(text, expected)
         values = parse_conf(text)
+        current = accounts_from_values(values)
+        if expected_credentials is not None:
+            if not isinstance(expected_credentials, (list, tuple)):
+                raise ValueError("expected_credentials must be a list")
+            if credential_snapshot(current) != list(expected_credentials):
+                # Checked under the same lock as the write: a rotation that
+                # landed while the caller waited must not be overwritten with
+                # the credentials the caller read earlier.
+                raise ValueError(
+                    "Codex credentials changed while setup was open; "
+                    "re-run setup"
+                )
+        _check_expected(text, expected)
         # An existing list may exceed the UI limit; only growing is refused.
         checked = _checked_accounts(
-            accounts, limit=max(MAX_ACCOUNTS, len(accounts_from_values(values)))
+            accounts, limit=max(MAX_ACCOUNTS, len(current))
         )
         return _render_conf(text, values, checked)
 
