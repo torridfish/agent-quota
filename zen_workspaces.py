@@ -8,7 +8,6 @@ from pathlib import Path
 from go_accounts import check_title, parse_conf
 from toml_edit import (
     edit_secret_file,
-    file_lock,
     join_lines,
     read_secret_lines,
     secret_assignment_key,
@@ -46,18 +45,22 @@ def _workspaces(text: str) -> list[dict]:
 
 
 def load_zen_config(config_path: Path | None = None) -> dict:
-    """Read the legacy fallback and public workspace list from one snapshot."""
+    """Read the legacy fallback and public workspace list from one snapshot.
+
+    Reads do not take the writer lock. A single open reads the complete file,
+    and atomic writes replace the inode, so reads do not need writable home
+    directories or lock setup.
+    """
     path = config_path or ZEN_CONFIG_PATH
-    with file_lock(path):
-        try:
-            lines = read_secret_lines(path)
-        except FileNotFoundError:
-            lines = []
-        legacy = None
-        for line in lines:
-            if secret_assignment_key(line) == "WORKSPACE_ID":
-                legacy = line.partition("=")[2].strip() or legacy
-        return {"WORKSPACE_ID": legacy, "workspaces": _workspaces("\n".join(lines))}
+    try:
+        lines = read_secret_lines(path)
+    except FileNotFoundError:
+        lines = []
+    legacy = None
+    for line in lines:
+        if secret_assignment_key(line) == "WORKSPACE_ID":
+            legacy = line.partition("=")[2].strip() or legacy
+    return {"WORKSPACE_ID": legacy, "workspaces": _workspaces("\n".join(lines))}
 
 
 def load_saved_workspaces(config_path: Path | None = None) -> list[dict]:

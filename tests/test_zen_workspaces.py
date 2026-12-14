@@ -2,7 +2,13 @@
 
 import pytest
 
+import toml_edit
 import zen_workspaces as zen
+
+
+@pytest.fixture(autouse=True)
+def isolated_locks(tmp_path, monkeypatch):
+    monkeypatch.setattr(toml_edit, "lock_dir", lambda: tmp_path / "locks")
 
 
 def test_legacy_last_nonempty_is_separate_from_saved_list(tmp_path, monkeypatch):
@@ -16,6 +22,20 @@ def test_legacy_last_nonempty_is_separate_from_saved_list(tmp_path, monkeypatch)
         'WORKSPACE_ID': 'legacy',
         'workspaces': [{'index': 1, 'workspaceId': 'wrk_A', 'title': ''}],
     }
+
+
+def test_reads_do_not_require_a_lock_or_writable_home(tmp_path, monkeypatch):
+    path = tmp_path / 'zen.conf'
+
+    def fail_lock():
+        raise PermissionError('read-only home')
+
+    monkeypatch.setattr(toml_edit, 'lock_dir', fail_lock)
+    assert zen.load_zen_config(path) == {'WORKSPACE_ID': None, 'workspaces': []}
+    path.write_text('WORKSPACE_ID_1=wrk_A\n')
+    assert zen.load_saved_workspaces(path) == [
+        {'index': 1, 'workspaceId': 'wrk_A', 'title': ''}
+    ]
 
 
 def test_numbered_selectors_in_numeric_order(tmp_path):
