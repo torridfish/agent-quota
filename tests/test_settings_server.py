@@ -589,7 +589,9 @@ class CodexAccountStoreTests(unittest.TestCase):
 
 class ZenWorkspaceStoreTests(unittest.TestCase):
     def test_requires_current_snapshot_including_workspace_id(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            toml_edit, "lock_dir", return_value=Path(tmp) / "locks"
+        ):
             store = server.SecretStore([{"id": "zen"}], Path(tmp))
             entry = {"workspaceId": "wrk_123", "title": "Work"}
             saved = store.set_zen_workspaces([entry], [])
@@ -603,7 +605,9 @@ class ZenWorkspaceStoreTests(unittest.TestCase):
             self.assertEqual(store.zen_workspaces(), [])
 
     def test_provider_without_zen_has_no_workspaces(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            toml_edit, "lock_dir", return_value=Path(tmp) / "locks"
+        ):
             store = server.SecretStore([], Path(tmp))
             self.assertEqual(store.zen_workspaces(), [])
             with self.assertRaises(ValueError):
@@ -3090,7 +3094,9 @@ class ConfigErrorReportingTests(unittest.TestCase):
             self.assertEqual(state["metricOptions"], {"claude": ["7d"]})
 
     def test_zen_state_excludes_legacy_and_credentials(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            toml_edit, "lock_dir", return_value=Path(tmp) / "locks"
+        ):
             app = self.app(Path(tmp) / "config.toml")
             app.secrets = server.SecretStore([{"id": "zen"}], Path(tmp))
             path = Path(tmp) / "zen.conf"
@@ -3454,7 +3460,9 @@ class SettingsErrorHttpTests(unittest.TestCase):
         })
 
     def test_zen_workspaces_route_saves_and_rejects_stale_edits(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            toml_edit, "lock_dir", return_value=Path(tmp) / "locks"
+        ):
             app = mock.Mock(secrets=server.SecretStore([{"id": "zen"}], Path(tmp)))
             entry = {"workspaceId": "wrk_123", "title": "Work"}
             route = "/api/zen-workspaces"
@@ -3466,7 +3474,9 @@ class SettingsErrorHttpTests(unittest.TestCase):
             self.assertEqual(app.secrets.zen_workspaces(), payload["workspaces"])
 
     def test_zen_workspace_errors_do_not_echo_secrets(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            toml_edit, "lock_dir", return_value=Path(tmp) / "locks"
+        ):
             app = mock.Mock(secrets=server.SecretStore([{"id": "zen"}], Path(tmp)))
             for error, code in ((ValueError("private-value"), 400),
                                 (server.SecretFileUnreadable("private-value"), 500)):
