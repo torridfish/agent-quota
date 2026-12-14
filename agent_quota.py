@@ -1301,6 +1301,7 @@ def _maybe_prompt_for_codex_accounts(console: Console) -> None:
         MAX_ACCOUNTS,
         account_titles,
         check_title,
+        credential_snapshot,
         load_saved_accounts,
         public_accounts,
         save_codex_accounts,
@@ -1316,8 +1317,11 @@ def _maybe_prompt_for_codex_accounts(console: Console) -> None:
             f"  [dim]Saved Codex accounts: {', '.join(account_titles(saved))}[/]"
         )
     # The page-style stale guard: a save is refused when the list the user saw
-    # is no longer the list on disk.
+    # is no longer the list on disk.  The credential snapshot is checked again
+    # INSIDE the save's file lock, because a rotation keeps the public list
+    # unchanged and can land while this prompt is open.
     expected = public_accounts(saved)
+    expected_credentials = credential_snapshot(saved)
 
     if not Confirm.ask(
         "  Replace all saved Codex access tokens? "
@@ -1408,16 +1412,7 @@ def _maybe_prompt_for_codex_accounts(console: Console) -> None:
     except (OSError, UnicodeDecodeError) as exc:
         console.print(f"  [red]✗[/] could not re-read codex.conf: {exc}")
         return
-    def snapshot(items: list[dict]) -> list[tuple[str, str, str]]:
-        return [
-            (
-                str(item.get("key") or ""),
-                str(item.get("refresh_token") or ""),
-                str(item.get("account_id") or ""),
-            )
-            for item in items
-        ]
-    if snapshot(current) != snapshot(saved):
+    if credential_snapshot(current) != expected_credentials:
         console.print(
             "  [red]✗[/] codex.conf changed while you were entering accounts; "
             "re-run setup."
@@ -1452,7 +1447,9 @@ def _maybe_prompt_for_codex_accounts(console: Console) -> None:
 
     try:
         save_codex_accounts(
-            [carry_saved(entry) for entry in accounts], expected=expected
+            [carry_saved(entry) for entry in accounts],
+            expected=expected,
+            expected_credentials=expected_credentials,
         )
     except (ConfigError, OSError, ValueError) as exc:
         console.print(f"  [red]✗[/] {exc}")
