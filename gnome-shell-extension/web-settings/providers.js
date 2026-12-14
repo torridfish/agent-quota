@@ -401,18 +401,28 @@ function geminiLabelsEditor() {
     const save = button('Save', {
         className: 'button primary',
         onClick: async () => {
+            // One save at a time, so two responses cannot arrive out of order.
+            if (save.disabled)
+                return;
+            const controls = [planInput, userInput, save];
+            for (const control of controls)
+                control.disabled = true;
             try {
                 await saveGeminiLabels({plan: planInput.value.trim(), user: userInput.value.trim()});
                 showToast('Gemini labels saved.');
                 rerender();
             } catch (_error) {
                 // saveGeminiLabels already surfaced the error.
+            } finally {
+                for (const control of controls)
+                    control.disabled = false;
             }
         },
     });
     for (const node of [planInput, userInput]) {
         node.addEventListener('keydown', event => {
-            if (event.key === 'Enter')
+            // Enter that confirms an input method candidate is not a save.
+            if (event.key === 'Enter' && !event.isComposing)
                 save.click();
         });
     }

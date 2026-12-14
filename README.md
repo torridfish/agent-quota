@@ -199,7 +199,7 @@ The balance endpoint does not report a currency, so the host is used to infer it
 
 ### Gemini (Antigravity)
 
-The quota comes from the official CLI: agent-quota runs `agy -p /usage --output-format json` and reads the quota pools from the JSON result. This slash command does not start a model turn, so it does not use quota. agent-quota does not read the `agy` OAuth token and does not call Google endpoints directly. If the result shows a model turn or comes from a command other than `/usage`, agent-quota shows an error and does not use the output. When `agy` is not on `PATH`, agent-quota also looks in `~/.local/bin/agy` and `/usr/local/bin/agy`. Before it asks for the quota, agent-quota runs `agy login --status`, which does not open a browser. If `agy` is not signed in, agent-quota does not run `/usage` (which would open a browser login on every refresh) and shows that you must run `agy login`.
+The quota comes from the official CLI: agent-quota runs `agy -p /usage --output-format json` and reads the quota pools from the JSON result. This slash command does not start a model turn, so it does not use quota. agent-quota does not read the `agy` OAuth token and does not call Google endpoints directly. If the result shows a model turn or comes from a command other than `/usage`, agent-quota shows an error and does not use the output. When `agy` is not on `PATH`, agent-quota also looks in `~/.local/bin/agy` and `/usr/local/bin/agy`. Before it asks for the quota, agent-quota runs `agy login --status`, which does not open a browser. agent-quota runs `/usage` only when this check reports that `agy` is signed in, because a signed-out `/usage` opens a browser login on every refresh. If `agy` is not signed in, agent-quota shows that you must run `agy login`. If the check fails (for example, an old `agy` that does not have `--status`), agent-quota shows an error. The check and `/usage` together have 25 seconds; after that, agent-quota stops `agy` and the processes that it started.
 
 Antigravity shares quota across model families. Supported pools, including `Gemini` and `C/C`, can report 5-hour and 7-day windows. Usage within a pool is proportional to token cost.
 
@@ -211,7 +211,7 @@ GEMINI_PLAN=Pro
 GEMINI_USER=you@example.com
 ```
 
-Both keys are optional, and a key that is not set is not shown. agent-quota reads the file on every refresh, so a change shows at once. Earlier versions read `GEMINI_CLIENT_ID` and `GEMINI_CLIENT_SECRET` from this file. agent-quota now ignores them, and you can delete them.
+Both keys are optional. When a key is not set, agent-quota shows the same default as for any provider without a plan or user. agent-quota reads the file on every refresh, so a change shows at once. Earlier versions read `GEMINI_CLIENT_ID` and `GEMINI_CLIENT_SECRET` from this file. agent-quota now ignores them, and you can delete them.
 
 ### Codex workspaces and seats
 
@@ -276,7 +276,7 @@ If the widget layout ever throws while rendering, the popup shows a plain "Canno
 
 ## Caching
 
-Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai. Concurrent runs coordinate through `.updating` marker files.
+Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai, OpenCode Go, OpenCode Zen and Gemini. Concurrent runs coordinate through `.updating` marker files.
 
 ## Privacy
 

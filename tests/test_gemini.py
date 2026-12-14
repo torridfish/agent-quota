@@ -416,7 +416,7 @@ class UsageDataTests(unittest.TestCase):
         self.assertIs(_usage_data(_cli_result()), _cli_result()["command"]["data"])
 
     def test_failed_status_is_reported(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "status 'ERROR': not signed in"):
+        with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
             _usage_data(_cli_result(status="ERROR", response="not signed in"))
         with self.assertRaisesRegex(RuntimeError, "status 'ERROR': boom"):
             _usage_data(_cli_result(status="ERROR", response="", error="boom"))
@@ -454,6 +454,27 @@ class UsageDataTests(unittest.TestCase):
     def test_missing_data_is_rejected(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "no quota data"):
             _usage_data(_cli_result(command={"name": "usage"}))
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_signed_out_is_an_auth_error(self) -> None:
+        self.assertEqual(_classify(RuntimeError(antigravity._SIGNED_OUT_MESSAGE)), "auth_err")
+
+    def test_token_use_safety_check_is_not_an_auth_error(self) -> None:
+        with self.assertRaises(RuntimeError) as caught:
+            _usage_data(_cli_result(usage={"total_tokens": 5}))
+        self.assertEqual(_classify(caught.exception), "net_err")
+
+
+class BadFractionTests(unittest.TestCase):
+    def test_non_finite_bool_and_huge_fractions_are_skipped(self) -> None:
+        for fraction in (float("nan"), "nan", float("inf"), True, False, 10**400):
+            with self.subTest(fraction=fraction):
+                groups = _parse_usage({"groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [{"id": "g", "window": "5h", "remaining_fraction": fraction}],
+                }]})
+                self.assertEqual(groups[0]["buckets"] if groups else [], [])
 
 
 class RunAgyTests(unittest.TestCase):
@@ -533,7 +554,9 @@ class RunAgyTests(unittest.TestCase):
                 antigravity._run_agy_usage()
         self.assertEqual(self.calls(), ["login --status"])
 
-    def test_unknown_status_still_runs_the_usage_command(self) -> None:
+    def test_unknown_status_skips_the_usage_command(self) -> None:
+        # Only a confirmed sign-in runs /usage: any other run can open a
+        # browser login on every refresh.
         for status in (
             'echo "Error: unknown subcommand: login" >&2\nexit 1\n',
             'echo "something else" >&2\nexit 1\n',
@@ -542,13 +565,109 @@ class RunAgyTests(unittest.TestCase):
             with self.subTest(status=status):
                 (self.dir / "calls.txt").unlink(missing_ok=True)
                 with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result()), status=status):
-                    self.assertEqual(antigravity._run_agy_usage()["status"], "SUCCESS")
-                self.assertEqual(len(self.calls()), 2)
+                    with self.assertRaisesRegex(RuntimeError, "Could not check the agy sign-in"):
+                        antigravity._run_agy_usage()
+                self.assertEqual(self.calls(), ["login --status"])
 
-    def test_status_timeout_still_runs_the_usage_command(self) -> None:
-        with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result()), status="sleep 30\n"), \
+    def test_not_signed_in_with_another_exit_code_is_signed_out(self) -> None:
+        status = 'echo "Error: not signed in" >&2\nexit 2\n'
+        with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result()), status=status):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        self.assertEqual(self.calls(), ["login --status"])
+
+    def test_status_timeout_stops_it_and_skips_the_usage_command(self) -> None:
+        pid_file = self.dir / "status-child.pid"
+        status = f'sleep 30 &\necho $! > "{pid_file}"\nwait\n'
+        started = time.monotonic()
+        with self.fake_agy('cat "$OUT"\n', json.dumps(_cli_result()), status=status), \
                 mock.patch.object(antigravity, "STATUS_TIMEOUT", 0.5):
+            with self.assertRaisesRegex(RuntimeError, "login --status` did not finish in 0.5 s"):
+                antigravity._run_agy_usage()
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.calls(), ["login --status"])
+        # The status check runs in its own process group, which is stopped.
+        child = int(pid_file.read_text())
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def test_status_check_and_usage_share_one_deadline(self) -> None:
+        status = "sleep 1\nexit 0\n"
+        started = time.monotonic()
+        with self.fake_agy("sleep 30\n", status=status), \
+                mock.patch.object(antigravity, "AGY_TIMEOUT", 2):
+            with self.assertRaisesRegex(RuntimeError, "did not finish in 2 s"):
+                antigravity._run_agy_usage()
+        self.assertLess(time.monotonic() - started, 3.5)
+
+    def detached_child(self, name: str) -> tuple[str, Path]:
+        """Shell lines that start a detached child holding stdout and stderr."""
+        pid_file = self.dir / f"{name}.pid"
+
+        def cleanup() -> None:
+            try:
+                os.kill(int(pid_file.read_text()), 9)
+            except (OSError, ValueError):
+                pass
+
+        self.addCleanup(cleanup)
+        return f'setsid sh -c \'echo $$ > "{pid_file}"; exec sleep 30\' &\nsleep 0.2\n', pid_file
+
+    def test_detached_child_holding_the_pipes_does_not_block_a_success(self) -> None:
+        start, pid_file = self.detached_child("success")
+        started = time.monotonic()
+        with self.fake_agy(start + 'cat "$OUT"\n', json.dumps(_cli_result())):
             self.assertEqual(antigravity._run_agy_usage()["status"], "SUCCESS")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(pid_file.exists())
+
+    def test_detached_child_holding_the_pipes_does_not_block_the_login_stop(self) -> None:
+        start, _ = self.detached_child("prompt")
+        body = start + 'echo "Authentication required." >&2\nsleep 30\n'
+        started = time.monotonic()
+        with self.fake_agy(body):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_invalid_utf8_on_stderr_keeps_the_login_guard(self) -> None:
+        body = "printf 'bad \\377 byte\\nAuthentication required\\n' >&2\nsleep 30\n"
+        started = time.monotonic()
+        with self.fake_agy(body):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._run_agy_usage()
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_invalid_utf8_in_an_error_is_replaced(self) -> None:
+        with self.fake_agy("printf 'broke \\377\\n' >&2\nexit 1\n"):
+            with self.assertRaisesRegex(RuntimeError, "exit code 1: broke \ufffd"):
+                antigravity._run_agy_usage()
+
+    def test_interrupt_stops_the_process(self) -> None:
+        pid_file = self.dir / "interrupted.pid"
+        body = f'sleep 30 &\necho $! > "{pid_file}"\nwait\n'
+        def interrupted(proc, deadline):
+            # Let the script start its child, then act like Ctrl+C.
+            while not pid_file.exists() or not pid_file.read_text().strip():
+                time.sleep(0.02)
+            raise KeyboardInterrupt
+
+        started = time.monotonic()
+        with self.fake_agy(body), mock.patch.object(antigravity, "_watch", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                antigravity._run(antigravity._agy_binary(), antigravity.USAGE_COMMAND, 25)
+        self.assertLess(time.monotonic() - started, 5)
+        child = int(pid_file.read_text())
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def test_signed_out_success_exit_with_an_auth_error_says_signed_out(self) -> None:
+        result = _cli_result(status="ERROR", error="authentication failed or timed out")
+        with self.fake_agy('cat "$OUT"\n', json.dumps(result)):
+            with self.assertRaisesRegex(RuntimeError, "agy is not signed in"):
+                antigravity._fetch_gemini_usage_uncached()
 
     def test_json_auth_error_with_exit_code_1_says_signed_out(self) -> None:
         # What agy 1.5.25 prints after its 60 s login wait ends.
@@ -602,10 +721,23 @@ class RunAgyTests(unittest.TestCase):
     def test_binary_lookup_falls_back_when_path_omits_it(self) -> None:
         fake = self.dir / "agy-binary"
         fake.write_text("")
+        fake.chmod(0o755)
         with mock.patch.object(antigravity.shutil, "which", return_value=None), mock.patch.object(
             antigravity, "_AGY_BIN_CANDIDATES", (self.dir / "missing", fake)
         ):
             self.assertEqual(antigravity._agy_binary(), str(fake))
+
+    def test_binary_lookup_skips_a_file_that_cannot_run(self) -> None:
+        blocked = self.dir / "blocked-agy"
+        blocked.write_text("")
+        blocked.chmod(0o644)
+        usable = self.dir / "usable-agy"
+        usable.write_text("")
+        usable.chmod(0o755)
+        with mock.patch.object(antigravity.shutil, "which", return_value=None), mock.patch.object(
+            antigravity, "_AGY_BIN_CANDIDATES", (blocked, usable)
+        ):
+            self.assertEqual(antigravity._agy_binary(), str(usable))
 
     def test_result_without_usable_buckets_is_an_error(self) -> None:
         for data in (

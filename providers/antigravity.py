@@ -20,24 +20,27 @@ card titles::
     GEMINI_PLAN=Pro
     GEMINI_USER=you@example.com
 
-Both keys are optional. A key that is not set is not shown.
+Both keys are optional. The standalone CLI of this module does not show a
+key that is not set; agent-quota shows its usual default.
 """
 
 from __future__ import annotations
 
 import argparse
+import codecs
 import functools
 import json
 import os
 import re
+import selectors
 import shutil
 import signal
 import subprocess
 import sys
-import threading
+import time
 from pathlib import Path
 
-from common import format_eta, get_cached_or_fetch
+from common import finite_float, format_eta, get_cached_or_fetch
 from toml_edit import read_secret_lines
 
 
@@ -48,13 +51,19 @@ CONFIG_PATH = Path("~/.config/agent-quota/gemini.conf").expanduser()
 CONFIG_KEYS = ("GEMINI_PLAN", "GEMINI_USER")
 
 CACHE_TTL = 120
-# One run takes approximately 3 s. The limit stays below the 30 s provider
-# deadline in agent_quota.py, so the child is stopped before that deadline.
+# One deadline for the status check and the usage command together. A usage
+# run takes approximately 3 s. The limit stays below the 30 s provider
+# deadline in agent_quota.py, so every agy process is stopped before the
+# backend gives up on the provider.
 AGY_TIMEOUT = 25
 USAGE_COMMAND = ("-p", "/usage", "--output-format", "json")
 # Exits 0 when signed in and 1 when not. It never starts a browser login.
+# It takes approximately 0.3 s.
 STATUS_COMMAND = ("login", "--status")
-STATUS_TIMEOUT = 10
+STATUS_TIMEOUT = 5
+# How often the read loop checks whether agy has exited. A detached child of
+# agy can keep the pipes open after agy exits, so EOF alone is not enough.
+_POLL_SECONDS = 0.1
 # The extension backend can run with a PATH that omits ~/.local/bin.
 _AGY_BIN_CANDIDATES = (
     Path.home() / ".local" / "bin" / "agy",
@@ -68,6 +77,8 @@ _EPOCH_RESET_PREFIX = "1970-01-01"
 # stderr, and waits 60 s. _login_status prevents that run; this text is the
 # second guard. It is matched case-insensitively.
 _AUTH_PROMPT = "authentication required"
+# Error text from agy that means that it is not signed in.
+_SIGNED_OUT_HINTS = ("not signed in", "authentication")
 _SIGNED_OUT_MESSAGE = "agy is not signed in. Run `agy login` to sign in."
 
 
@@ -117,7 +128,7 @@ def _agy_binary() -> str | None:
     if found:
         return found
     for candidate in _AGY_BIN_CANDIDATES:
-        if candidate.is_file():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
 
@@ -129,36 +140,23 @@ def _short(text: str) -> str:
     return text
 
 
-def _login_status(binary: str) -> bool | None:
-    """Return True if agy is signed in, False if not, None if unknown.
+def _signed_out_text(text: str) -> bool:
+    text = text.casefold()
+    return any(hint in text for hint in _SIGNED_OUT_HINTS)
 
-    ``agy login --status`` only reads the stored sign-in. Running it first
-    means that a signed-out agy never gets the usage command, which would
-    open a browser login on every refresh. An agy without this subcommand,
-    or any other failure, gives None, and the usage command runs as before.
-    """
-    try:
-        proc = subprocess.run(
-            [binary, *STATUS_COMMAND],
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            cwd=Path.home(),
-            timeout=STATUS_TIMEOUT,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode == 0:
-        return True
-    output = f"{proc.stdout}\n{proc.stderr}".casefold()
-    if proc.returncode == 1 and "not signed in" in output:
-        return False
-    return None
+
+class _AgyTimeout(Exception):
+    """agy did not finish before the deadline and was stopped."""
 
 
 def _stop(proc: subprocess.Popen) -> None:
-    """Stop agy and any child that it started."""
+    """Stop agy and any child that it started, if agy still runs.
+
+    The check prevents a signal to a process group whose leader was already
+    reaped, because its id can be in use by another process.
+    """
+    if proc.poll() is not None:
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (OSError, AttributeError):
@@ -168,55 +166,111 @@ def _stop(proc: subprocess.Popen) -> None:
             pass
 
 
-def _run_agy(binary: str) -> tuple[int, str, str, bool]:
-    """Run the usage command and return ``(code, stdout, stderr, signed_out)``.
+def _run(binary: str, args: tuple[str, ...], timeout: float) -> tuple[int, str, str, bool]:
+    """Run agy and return ``(code, stdout, stderr, signed_out)``.
 
-    stderr is read while agy runs. If agy asks for a login, it is stopped at
-    once, because it would otherwise wait 60 s for a browser login.
+    agy runs in its own process group. It is stopped with all of its
+    children when the timeout ends, when it asks for a login on stderr, and
+    when the caller is interrupted (for example by Ctrl+C). Raises
+    ``_AgyTimeout`` when the timeout ends.
     """
-    with subprocess.Popen(
-        [binary, *USAGE_COMMAND],
+    proc = subprocess.Popen(
+        [binary, *args],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         cwd=Path.home(),
         start_new_session=True,
-    ) as proc:
-        return _watch_agy(proc)
-
-
-def _watch_agy(proc: subprocess.Popen) -> tuple[int, str, str, bool]:
-    stdout_parts: list[str] = []
-    stderr_lines: list[str] = []
-    signed_out = threading.Event()
-
-    def read_stdout() -> None:
-        stdout_parts.append(proc.stdout.read())
-
-    def read_stderr() -> None:
-        for line in proc.stderr:
-            stderr_lines.append(line)
-            if _AUTH_PROMPT in line.casefold():
-                signed_out.set()
-                _stop(proc)
-
-    readers = [
-        threading.Thread(target=read_stdout, daemon=True),
-        threading.Thread(target=read_stderr, daemon=True),
-    ]
-    for reader in readers:
-        reader.start()
+    )
     try:
-        code = proc.wait(timeout=AGY_TIMEOUT)
-    except subprocess.TimeoutExpired:
+        return _watch(proc, time.monotonic() + timeout)
+    finally:
         _stop(proc)
         proc.wait()
-        raise RuntimeError(f"`agy -p /usage` did not finish in {AGY_TIMEOUT} s.") from None
-    finally:
-        for reader in readers:
-            reader.join(timeout=2)
-    return code, "".join(stdout_parts), "".join(stderr_lines), signed_out.is_set()
+        # Only this thread reads the pipes, so closing them cannot block,
+        # even if a detached child of agy still holds the other end.
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _watch(proc: subprocess.Popen, deadline: float) -> tuple[int, str, str, bool]:
+    """Read both pipes in this thread until agy exits or must be stopped."""
+    stdout_fd = proc.stdout.fileno()
+    stderr_fd = proc.stderr.fileno()
+    parts: dict[int, list[str]] = {stdout_fd: [], stderr_fd: []}
+    # Invalid UTF-8 is replaced; it must never stop the reading.
+    decoders = {
+        fd: codecs.getincrementaldecoder("utf-8")(errors="replace") for fd in parts
+    }
+    tail = ""  # end of stderr, so a prompt split across two reads is found
+
+    def result(signed_out: bool) -> tuple[int, str, str, bool]:
+        for fd, decoder in decoders.items():
+            parts[fd].append(decoder.decode(b"", final=True))
+        code = proc.poll()
+        return (
+            -1 if code is None else code,
+            "".join(parts[stdout_fd]),
+            "".join(parts[stderr_fd]),
+            signed_out,
+        )
+
+    with selectors.DefaultSelector() as selector:
+        for fd in parts:
+            selector.register(fd, selectors.EVENT_READ)
+        exited = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _AgyTimeout()
+            # After agy exits, read only what is already in the pipes.
+            ready = selector.select(0 if exited else min(remaining, _POLL_SECONDS))
+            for key, _ in ready:
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    selector.unregister(key.fd)
+                    continue
+                text = decoders[key.fd].decode(chunk)
+                parts[key.fd].append(text)
+                if key.fd == stderr_fd:
+                    window = tail + text
+                    if _AUTH_PROMPT in window.casefold():
+                        return result(signed_out=True)
+                    tail = window[-len(_AUTH_PROMPT):]
+            if not selector.get_map():
+                # Both pipes are closed; wait for agy itself to exit.
+                try:
+                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    raise _AgyTimeout() from None
+                return result(signed_out=False)
+            if exited and not ready:
+                return result(signed_out=False)
+            if proc.poll() is not None:
+                exited = True
+
+
+def _login_status(binary: str, timeout: float) -> bool | None:
+    """Return True if agy is signed in, False if not, None if unknown.
+
+    ``agy login --status`` only reads the stored sign-in and never opens a
+    browser. The usage command runs only after this returns True, because
+    a signed-out agy opens a browser login for it on every refresh.
+    """
+    try:
+        code, stdout, stderr, signed_out = _run(binary, STATUS_COMMAND, timeout)
+    except _AgyTimeout:
+        raise RuntimeError(
+            f"`agy login --status` did not finish in {timeout:g} s."
+        ) from None
+    if code == 0 and not signed_out:
+        return True
+    if signed_out or (code != 0 and _signed_out_text(f"{stdout}\n{stderr}")):
+        return False
+    return None
 
 
 def _run_agy_usage() -> dict:
@@ -226,10 +280,26 @@ def _run_agy_usage() -> dict:
         raise RuntimeError(
             "Antigravity CLI (agy) not found. Install it and run `agy` once to sign in."
         )
-    if _login_status(binary) is False:
-        raise RuntimeError(_SIGNED_OUT_MESSAGE)
+    deadline = time.monotonic() + AGY_TIMEOUT
     try:
-        code, stdout, stderr, signed_out = _run_agy(binary)
+        status = _login_status(binary, min(STATUS_TIMEOUT, AGY_TIMEOUT))
+    except OSError as exc:
+        raise RuntimeError(f"Could not run agy: {exc}") from None
+    if status is False:
+        raise RuntimeError(_SIGNED_OUT_MESSAGE)
+    if status is None:
+        raise RuntimeError(
+            "Could not check the agy sign-in with `agy login --status`. "
+            "Update agy, or run `agy login --status` to see the error."
+        )
+    try:
+        code, stdout, stderr, signed_out = _run(
+            binary, USAGE_COMMAND, max(0.0, deadline - time.monotonic())
+        )
+    except _AgyTimeout:
+        raise RuntimeError(
+            f"`agy -p /usage` did not finish in {AGY_TIMEOUT} s."
+        ) from None
     except OSError as exc:
         raise RuntimeError(f"Could not run agy: {exc}") from None
     if signed_out:
@@ -245,7 +315,7 @@ def _run_agy_usage() -> dict:
         if isinstance(result, dict):
             detail = str(result.get("error") or result.get("response") or "")
         detail = _short(detail or stderr or stdout)
-        if "authentication" in detail.casefold():
+        if _signed_out_text(detail):
             raise RuntimeError(_SIGNED_OUT_MESSAGE)
         raise RuntimeError(
             f"`agy -p /usage` failed with exit code {code}"
@@ -271,6 +341,8 @@ def _usage_data(result: dict) -> dict:
     status = result.get("status")
     if status != "SUCCESS":
         detail = _short(result.get("error") or result.get("response") or "")
+        if _signed_out_text(detail):
+            raise RuntimeError(_SIGNED_OUT_MESSAGE)
         raise RuntimeError(
             f"`agy -p /usage` failed with status {status!r}"
             + (f": {detail}" if detail else "")
@@ -377,12 +449,14 @@ def _parse_usage(data: dict) -> list[dict]:
                 if _is_argon_quota(bucket_id, display_name, window):
                     continue
                 fraction = raw_bucket.get("remaining_fraction")
-                if fraction is None:
+                # A bool is not a fraction, and NaN would pass the clamp
+                # below as 1.0 (a full gauge for bad data).
+                if fraction is None or isinstance(fraction, bool):
                     continue
-                try:
-                    remaining = max(0.0, min(1.0, float(fraction)))
-                except (TypeError, ValueError):
+                number = finite_float(fraction)
+                if number is None:
                     continue
+                remaining = max(0.0, min(1.0, number))
                 buckets.append(
                     {
                         "bucket_id": bucket_id,

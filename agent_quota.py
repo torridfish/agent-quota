@@ -1324,9 +1324,10 @@ def _maybe_prompt_for_gemini_labels(console: Console) -> None:
             elif not value:
                 value = current
             try:
-                toml_edit.check_secret_value(value)
+                # The settings page uses the same rules.
+                toml_edit.check_label_value(value)
             except ValueError as exc:
-                console.print(f"  [red]✗[/] {exc}")
+                console.print(f"  [red]✗[/] {escape(str(exc))}")
                 continue
             break
         values[key] = value
@@ -1474,12 +1475,15 @@ _AUTH_HINTS = (
     "lastactiveorg",
     "api key",
     "chatgpt accounts",
+    "not signed in",
 )
 
 # Markers that pin a message to net_err even when it also contains an auth
 # hint above (e.g. a "404" caused by an API shape change, not credentials).
 _NET_HINTS = (
     "endpoint unavailable",
+    # Gemini: a CLI safety check, not a credential problem ("token" above).
+    "reported token use",
 )
 
 

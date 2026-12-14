@@ -870,6 +870,15 @@ class GeminiLabelPromptTests(unittest.TestCase):
         self.assertIn("line-break", output)
         self.assertEqual(text.splitlines()[-2:], ["GEMINI_PLAN=Pro", "GEMINI_USER="])
 
+    def test_label_that_the_settings_page_refuses_is_asked_again(self) -> None:
+        # Same rules as the settings page, so a label saved here never blocks
+        # a save there.
+        for bad, message in (("x" * 121, "longer than 120 characters"), ("Pro\tx", "printable")):
+            with self.subTest(bad=bad[:10]):
+                text, output = self.run_prompt(None, True, [bad, "Pro", ""])
+                self.assertIn(message, output)
+                self.assertEqual(text.splitlines()[-2:], ["GEMINI_PLAN=Pro", "GEMINI_USER="])
+
     def test_invalid_utf8_file_is_not_overwritten(self) -> None:
         text_bytes = b"# \xff\nGEMINI_PLAN=Pro\n"
         from providers import antigravity

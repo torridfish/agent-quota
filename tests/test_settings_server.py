@@ -422,6 +422,10 @@ class GeminiLabelStoreTests(unittest.TestCase):
                 with self.subTest(labels=labels):
                     with self.assertRaises(ValueError):
                         store.set_gemini_labels(labels)
+            with self.assertRaisesRegex(ValueError, r"^plan: longer than 120 characters$"):
+                store.set_gemini_labels({"plan": "x" * 121})
+            with self.assertRaisesRegex(ValueError, r"^user: must be printable text$"):
+                store.set_gemini_labels({"user": "a\tb"})
             self.assertFalse((Path(tmp) / "gemini.conf").exists())
 
     def test_unreadable_file_reads_empty_and_is_not_overwritten(self) -> None:
@@ -3280,7 +3284,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 8)
+        self.assertEqual(server.SERVER_VERSION, 9)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)
