@@ -1302,6 +1302,7 @@ def _maybe_prompt_for_codex_accounts(console: Console) -> None:
         account_titles,
         check_title,
         load_saved_accounts,
+        public_accounts,
         save_codex_accounts,
     )
 
@@ -1314,6 +1315,9 @@ def _maybe_prompt_for_codex_accounts(console: Console) -> None:
         console.print(
             f"  [dim]Saved Codex accounts: {', '.join(account_titles(saved))}[/]"
         )
+    # The page-style stale guard: a save is refused when the list the user saw
+    # is no longer the list on disk.
+    expected = public_accounts(saved)
 
     if not Confirm.ask(
         "  Replace all saved Codex access tokens? "
@@ -1394,8 +1398,62 @@ def _maybe_prompt_for_codex_accounts(console: Console) -> None:
         console.print("  [yellow]No change.[/]")
         return
 
+    # The prompt can stay open for minutes.  A background refresh may have
+    # rotated tokens in the meantime; overwriting it with the values read
+    # before the prompt would consume the single-use refresh token for
+    # nothing.  Refuse to save in that case (the expected list below also
+    # covers title/index changes).
     try:
-        save_codex_accounts(accounts)
+        current = load_saved_accounts()
+    except (OSError, UnicodeDecodeError) as exc:
+        console.print(f"  [red]✗[/] could not re-read codex.conf: {exc}")
+        return
+    def snapshot(items: list[dict]) -> list[tuple[str, str, str]]:
+        return [
+            (
+                str(item.get("key") or ""),
+                str(item.get("refresh_token") or ""),
+                str(item.get("account_id") or ""),
+            )
+            for item in items
+        ]
+    if snapshot(current) != snapshot(saved):
+        console.print(
+            "  [red]✗[/] codex.conf changed while you were entering accounts; "
+            "re-run setup."
+        )
+        return
+
+    # Re-entering an unchanged account keeps its immutable card id and its
+    # ChatGPT account id, and a blank refresh field does not clear a saved
+    # refresh token for the same access token.
+    def carry_saved(entry: dict) -> dict:
+        match = None
+        refresh = str(entry.get("refresh_token") or "")
+        for item in saved:
+            if refresh and item.get("refresh_token") == refresh:
+                match = item
+                break
+        if match is None:
+            for item in saved:
+                if item.get("key") == entry.get("key"):
+                    match = item
+                    break
+        if match is None:
+            return entry
+        merged = dict(entry)
+        if not merged.get("id"):
+            merged["id"] = match.get("id", "")
+        if not merged.get("account_id"):
+            merged["account_id"] = match.get("account_id", "")
+        if not merged.get("refresh_token") and match.get("refresh_token"):
+            merged["refresh_token"] = match["refresh_token"]
+        return merged
+
+    try:
+        save_codex_accounts(
+            [carry_saved(entry) for entry in accounts], expected=expected
+        )
     except (ConfigError, OSError, ValueError) as exc:
         console.print(f"  [red]✗[/] {exc}")
         return
