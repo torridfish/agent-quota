@@ -193,7 +193,12 @@ Field notes:
 - `metrics[].reset`: a short human countdown (`4h19′`) as the CLI renders it.
 - No credentials: cookies, API keys, and tokens never appear in the payload.
   Every string in the payload, including metric text and nested identity
-  values, receives a final redaction pass.
+  values, receives a final redaction pass. A provider that knows its own
+  credential removes the exact value from response-derived text at the
+  boundary, before formatting or caching: Z.ai scrubs the whole response (so
+  `data.level` and unknown `limits[].type` cannot reach the plan or a metric
+  label in a formatted or case-changed shape) and scrubs again when reading a
+  cache written by an earlier version.
 
 ## Example consumer
 
