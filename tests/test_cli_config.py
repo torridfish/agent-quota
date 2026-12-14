@@ -106,6 +106,7 @@ class PrivateConfigPathTests(unittest.TestCase):
                 mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_codex_accounts"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                 mock.patch.object(
                     agent_quota, "_maybe_prompt_for_claude_accounts"
@@ -606,6 +607,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                 mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_codex_accounts"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_claude_accounts"), \
                 mock.patch.object(agent_quota.Confirm, "ask", return_value=True) as ask:
@@ -633,6 +635,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                 mock.patch.object(agent_quota, "Console", return_value=mock.Mock()), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_codex_accounts"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_claude_accounts"), \
                 mock.patch.object(agent_quota.Confirm, "ask", side_effect=ask):
@@ -660,6 +663,7 @@ class ShowUserAndSnapshotTests(unittest.TestCase):
                                   side_effect=lambda s, show_user: rendered.append(show_user)), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_provider_secret"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_codex_accounts"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                 mock.patch.object(agent_quota, "_maybe_prompt_for_claude_accounts"), \
                 mock.patch.object(agent_quota, "Console", return_value=console), \
@@ -976,6 +980,7 @@ class ConfigProblemWordingTests(unittest.TestCase):
                     mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
                     mock.patch.object(agent_quota.Prompt, "ask", return_value=""), \
                     mock.patch.object(agent_quota, "_maybe_prompt_for_go_accounts"), \
+                mock.patch.object(agent_quota, "_maybe_prompt_for_codex_accounts"), \
                     mock.patch.object(agent_quota, "_maybe_prompt_for_gemini_labels"), \
                     mock.patch.object(agent_quota, "_maybe_prompt_for_claude_accounts"), \
                     mock.patch.object(agent_quota, "save_config", side_effect=PermissionError(30, "Read-only file system")):

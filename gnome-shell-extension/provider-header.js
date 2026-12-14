@@ -12,7 +12,9 @@ const ORG_SUFFIX = /\s*\([^()]*\)\s*$/;
 
 export function providerPlan(status, showOrgName = true) {
     const plan = status?.plan || status?.name || '';
-    if (showOrgName || !ORG_PLAN_PROVIDERS.has(status?.key))
+    // A saved Codex account title is user text, not a workspace plan: hiding
+    // organization names must not strip a parenthesized part of it.
+    if (showOrgName || !ORG_PLAN_PROVIDERS.has(status?.key) || status?.account === true)
         return plan;
     // A saved Claude account title occupies the plan field, and it is the
     // user's own text: "Work (EU)" must not become "Work" (it would then be

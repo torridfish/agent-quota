@@ -34,8 +34,11 @@ export function filterCodexStatuses(statuses, rememberedIds, configuredIds) {
         rememberedIds.length ? rememberedIds : okIds,
         configuredIds,
     ));
-    return statuses.filter(status => status.key !== 'codex' || status.state !== 'ok' ||
-        shown.has(status.workspace_id));
+    // A saved-account card (status.account, codex.conf) never carries a
+    // workspace: the codex-workspaces selection chooses workspaces of the
+    // browser sign-in only.
+    return statuses.filter(status => status.key !== 'codex' || status.account === true
+        || status.state !== 'ok' || shown.has(status.workspace_id));
 }
 
 export function selectionAfterWorkspaceToggle(
@@ -89,20 +92,24 @@ export function shownAccountIds(key, accountIds, hiddenEntries) {
 }
 
 /**
- * Drop the statuses of account cards that `hidden-accounts` hides.  Only a
- * status with a `workspace_id` is an account card; a status without one (the
- * single auth.json account, or a provider-wide failure) is always kept.
- * Codex is never filtered here: its selection is `codex-workspaces`
- * (filterCodexStatuses).  The known accounts of a provider are the statuses
- * that report one, failed or not, so hiding every account shows all of them.
+ * Drop the statuses of account cards that `hidden-accounts` hides.  A status
+ * with a `workspace_id` is an account card, except a Codex status, which is
+ * one only when the backend marks it as a saved codex.conf account (its
+ * workspaces keep their own codex-workspaces selection).  A status without a
+ * workspace id (the single auth.json account, or a provider-wide failure) is
+ * always kept.  The known accounts of a provider are the statuses that
+ * report one, failed or not, so hiding every account shows all of them.
  */
 export function filterHiddenAccounts(statuses, hiddenEntries) {
     const list = statuses ?? [];
     if (!(hiddenEntries ?? []).length)
         return list;
-    const isAccount = status => status?.key !== 'codex'
-        && status?.workspace_id !== undefined && status?.workspace_id !== null
-        && String(status.workspace_id) !== '';
+    // A Codex status is an account card only when the backend marks it as one
+    // (a saved codex.conf account); the workspaces of the browser sign-in
+    // keep their own codex-workspaces selection.
+    const isAccount = status => status?.workspace_id !== undefined
+        && status?.workspace_id !== null && String(status.workspace_id) !== ''
+        && (status?.key !== 'codex' || status?.account === true);
     const idsByKey = new Map();
     for (const status of list) {
         if (!isAccount(status))

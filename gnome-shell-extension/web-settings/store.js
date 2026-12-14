@@ -272,10 +272,11 @@ function workspaceCard(option, data) {
 
 /**
  * Providers whose saved accounts each get a card (`<provider>:<suffix>`) and
- * whose cards the `hidden-accounts` key hides.  Codex is not here: its cards
- * come from the remembered workspaces and `codex-workspaces` selects them.
+ * whose cards the `hidden-accounts` key hides.  Codex is here only while
+ * accounts are saved in codex.conf: without them its cards come from the
+ * remembered workspaces and `codex-workspaces` selects them.
  */
-export const ACCOUNT_PROVIDER_IDS = ['go', 'claude'];
+export const ACCOUNT_PROVIDER_IDS = ['go', 'claude', 'codex'];
 
 /**
  * The server-snapshot fields that carry each account provider's saved
@@ -285,6 +286,7 @@ export const ACCOUNT_PROVIDER_IDS = ['go', 'claude'];
 const ACCOUNT_STATE_FIELDS = {
     go: {accounts: 'goAccounts', error: 'goAccountsError'},
     claude: {accounts: 'claudeAccounts', error: 'claudeAccountsError'},
+    codex: {accounts: 'codexAccounts', error: 'codexAccountsError'},
 };
 
 /**
@@ -498,7 +500,8 @@ function poolAccounts(data = state.data) {
  * `workspace_id` the backend reports for the account (the server's
  * `workspaceId`), `label` its title.  Empty when the provider has no saved
  * account (OpenCode Go then uses the single auth.json key, Claude the
- * signed-in browser).  Those providers keep the bare card id.
+ * signed-in browser, Codex the browser sign-in).  Those providers keep the
+ * bare card id.
  */
 export function accountOptions(providerId, data = state.data) {
     const fields = ACCOUNT_STATE_FIELDS[providerId];
@@ -570,7 +573,9 @@ export function layoutCards(data = state.data) {
             ? accountCards(provider.id, data)
             : [];
         const pools = shownPoolCards(provider.id, data);
-        if (provider.id === 'codex' && options.length) {
+        // Saved Codex accounts replace the workspace cards of the browser
+        // sign-in (the same rule the popup follows).
+        if (provider.id === 'codex' && options.length && !accounts.length) {
             for (const option of options)
                 add(workspaceCard(option, data));
         } else if (accounts.length) {
@@ -604,9 +609,18 @@ export function legacyCodexCardId(data = state.data) {
  * has a single bare card.
  */
 export function legacyCardIds(data = state.data) {
-    const result = {codex: legacyCodexCardId(data)};
-    for (const providerId of ACCOUNT_PROVIDER_IDS)
+    const codexAccounts = accountCards('codex', data);
+    // With saved Codex accounts active, the bare `codex` entry belongs to the
+    // first account card; without them it keeps the remembered-workspace rule
+    // the extension's migration uses.
+    const result = {
+        codex: codexAccounts.length ? codexAccounts[0].id : legacyCodexCardId(data),
+    };
+    for (const providerId of ACCOUNT_PROVIDER_IDS) {
+        if (providerId === 'codex')
+            continue;
         result[providerId] = accountCards(providerId, data)[0]?.id ?? null;
+    }
     return result;
 }
 
@@ -616,11 +630,24 @@ export function legacyCardIds(data = state.data) {
  * to keep the saved entries of known cards and prune the others.
  */
 export function cardWorkspaceIds(data = state.data) {
-    const result = {codex: workspaceOptions(data).map(option => option.id)};
+    // The account list is null (unknown) while the account file cannot be
+    // read; an empty list is a known one and prunes every account entry.
+    // Codex cards are either the remembered browser workspaces or the saved
+    // accounts, depending on the active mode, and the prune keeps BOTH sets so
+    // an account-mode save never deletes a browser workspace layout (and
+    // removing the accounts brings that layout back).
+    const codexUnknown = Boolean(data?.codexAccountsError);
+    const codexIds = [
+        ...workspaceOptions(data).map(option => option.id),
+        ...(codexUnknown ? [] : accountOptions('codex', data).map(option => option.id)),
+    ];
+    const result = {
+        codex: codexUnknown ? null : [...new Set(codexIds)],
+    };
     for (const providerId of ACCOUNT_PROVIDER_IDS) {
+        if (providerId === 'codex')
+            continue;
         const fields = ACCOUNT_STATE_FIELDS[providerId];
-        // The account list is null (unknown) while the account file cannot be
-        // read; an empty list is a known one and prunes every account entry.
         result[providerId] = data?.[fields.error]
             ? null
             : accountOptions(providerId, data).map(option => option.id);
@@ -665,7 +692,7 @@ export function enabledCardIds(data = state.data) {
         const accounts = ACCOUNT_PROVIDER_IDS.includes(id) && !split.has(id)
             ? shownAccountCards(id, data) : [];
         const pools = shownPoolCards(id, data);
-        if (id === 'codex' && options.length) {
+        if (id === 'codex' && options.length && !accountOptions('codex', data).length) {
             for (const option of selectedWorkspaces(data)) {
                 const card = codexLayoutId(option.id);
                 if (!ids.includes(card))
@@ -1894,6 +1921,11 @@ export async function saveGoAccounts(accounts, expected = null) {
 /** Replace the saved Claude session-key account list (see saveAccounts). */
 export async function saveClaudeAccounts(accounts, expected = null) {
     return saveAccounts('claude', api.claudeAccounts, accounts, expected);
+}
+
+/** Replace the saved Codex account list in codex.conf (see saveAccounts). */
+export async function saveCodexAccounts(accounts, expected = null) {
+    return saveAccounts('codex', api.codexAccounts, accounts, expected);
 }
 
 /** Save the Gemini plan and user labels (agy does not report them). */

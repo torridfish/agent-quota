@@ -1567,3 +1567,71 @@ test('the layout migration persists a renamed pool card (round 13)', () => {
     );
     assert.equal(second.size, 0);
 });
+
+test('saved Codex accounts coexist with pool split and drive bare-entry migration', () => {
+    const accounts = [
+        {index: 1, title: 'Work', workspaceId: 'fp1'},
+        {index: 2, title: 'Home', workspaceId: 'fp2'},
+    ];
+    const data = baseData({
+        providers: ['claude', 'codex'],
+        'pool-options': [JSON.stringify({key: 'codex', pool: 'Codex'})],
+        'metric-options': ['claude:5h', 'codex:Codex 5h'],
+        'hidden-accounts': [],
+    });
+    data.providers = [{id: 'claude'}, {id: 'codex', title: 'Codex'}];
+    data.codexAccounts = accounts;
+
+    // The bare `codex` entry goes to the first saved account while accounts
+    // are active, and to the first remembered workspace without them.
+    const migrated = migrateStoredLayout({
+        layout: JSON.stringify({columns: 3, providers: [{id: 'codex'}]}),
+        statuses: [
+            {key: 'codex', state: 'ok', workspace_id: 'fp1', account: true},
+            {key: 'codex', state: 'ok', workspace_id: 'fp2', account: true},
+        ],
+    });
+    assert.deepEqual(
+        JSON.parse(migrated.layout).providers.map(provider => provider.id),
+        ['codex:fp1']);
+    const browser = migrateStoredLayout({
+        layout: JSON.stringify({columns: 3, providers: [{id: 'codex'}]}),
+        codexWorkspaceIds: ['ws-a'],
+        statuses: [{key: 'codex', state: 'ok', workspace_id: 'ws-a'}],
+    });
+    assert.deepEqual(
+        JSON.parse(browser.layout).providers.map(provider => provider.id),
+        ['codex:ws-a']);
+
+    hydrate(data);
+    assert.equal(store.legacyCardIds().codex, 'codex:fp1');
+    assert.deepEqual(
+        store.layoutCards(data).map(card => card.id),
+        ['claude', 'codex:fp1', 'codex:fp2']);
+
+    // Split into pools: the saved accounts compose with the pool id, and a
+    // hidden account drops its own pool card.
+    const poolIds = poolCardIds('codex', ['Codex'], ['fp1', 'fp2']);
+    const splitLayout = JSON.stringify({
+        columns: 3,
+        providers: [
+            {id: poolIds.get(poolCardKey('fp1', 'Codex'))},
+            {id: poolIds.get(poolCardKey('fp2', 'Codex'))},
+        ],
+    });
+    const splitOptions = data.settings['metric-options'];
+    const split = {
+        ...data,
+        settings: {...data.settings, 'popup-layout': splitLayout,
+            'metric-options': splitOptions},
+    };
+    const cards = store.layoutCards(split).filter(card => card.providerId === 'codex');
+    assert.equal(cards.length, 2);
+    assert.ok(cards.every(card => card.id.includes('@Codex')));
+    const hidden = {
+        ...split,
+        settings: {...split.settings, 'hidden-accounts': ['codex:fp2']},
+    };
+    const shown = store.shownPoolCards('codex', hidden);
+    assert.deepEqual([...new Set(shown.map(card => card.workspaceId))], ['fp1']);
+});

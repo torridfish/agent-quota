@@ -473,11 +473,21 @@ export function migrateStoredLayout({
     const claudeAccountIds = statuses
         .filter(status => status?.key === 'claude' && status.workspace_id)
         .map(status => String(status.workspace_id));
+    // Saved Codex accounts (codex.conf) use fingerprint card ids and replace
+    // the browser workspace cards while they are active: the bare `codex`
+    // entry then moves to the first account card, and without saved accounts
+    // it keeps the remembered-workspace rule.
+    const codexAccountIds = statuses
+        .filter(status => status?.key === 'codex' && status.workspace_id
+            && status.account === true)
+        .map(status => String(status.workspace_id));
+    const codexBare = codexAccountIds.length
+        ? migrateBareAccountLayoutJson(poolMigration.layout, 'codex', codexAccountIds)
+        : migrateBareProviderLayoutJson(poolMigration.layout, 'codex', codexWorkspaceIds);
     // Title-based entries rename before the bare `go` entry moves, so the
     // newer title entry keeps its account when both exist.
     const titleMigrated = migrateAccountTitleLayoutJson(
-        migrateBareProviderLayoutJson(poolMigration.layout, 'codex', codexWorkspaceIds),
-        'go', goAccounts);
+        codexBare, 'go', goAccounts);
     return {
         layout: migrateBareAccountLayoutJson(
             migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds),
@@ -762,6 +772,21 @@ export function poolNamesFor(poolOptions, workspaceId = '') {
         return poolNamesAcross(plain.length ? plain : entries);
     return poolNamesAcross(entries.filter(option =>
         !option.workspace || option.workspace === workspace));
+}
+
+/**
+ * Whether one status is a saved-account card of a provider in `keys`.
+ *
+ * For Codex only a status the backend marks as a saved codex.conf account
+ * counts (`account === true`): the workspaces of the browser sign-in also
+ * carry a workspace id, but they are workspace cards with their own
+ * codex-workspaces selection, never account cards.
+ */
+function isAccountStatus(status, keys) {
+    const key = status?.key;
+    if (!keys?.includes(key) || !hasWorkspaceId(status))
+        return false;
+    return key === 'codex' ? status?.account === true : true;
 }
 
 /**
@@ -1266,9 +1291,7 @@ export function migrateBareAccountLayoutJson(raw, key, workspaceIds) {
  * gives the same ids (accountLayoutIds over every saved account).
  */
 export function accountLayoutIdMap(statuses, keys) {
-    const wanted = new Set(keys ?? []);
-    const accounts = (statuses ?? []).filter(status =>
-        wanted.has(status?.key) && hasWorkspaceId(status));
+    const accounts = (statuses ?? []).filter(status => isAccountStatus(status, keys));
     const ids = assignLayoutIds(accounts);
     return new Map(accounts.map((status, index) => [accountStatusKey(status), ids[index]]));
 }
