@@ -491,19 +491,27 @@ def _field_key(
 ) -> str | None:
     """The key spelling that supplies one field of an account at `index`.
 
-    `parse_conf` keeps the first appearance order of the file, and the loader
-    takes the first truthy spelling, so this is the line a targeted update
-    must rewrite.  Hand-written files may use the unnumbered form (account 1)
-    or sparse indexes.
+    The loader (`accounts_from_values`) overwrites the field for every
+    matching truthy assignment while it walks `parse_conf`'s order, so the
+    LAST matching spelling is the effective one.  Returning that same key
+    keeps the loader and the targeted writer in agreement when the
+    unnumbered and numbered forms coexist (hand-written files may use either,
+    and sparse indexes are allowed).
+
+    With ``require_value=False`` the last matching key is returned even when
+    its value is empty; the id renderer uses that only when no effective
+    (nonempty) spelling exists, so an empty leftover line is updated in
+    place instead of being shadowed by a new one.
     """
+    effective: str | None = None
     for key, value in values.items():
         match = pattern.match(key)
         if not match or int(match.group(1) or 1) != index:
             continue
         if require_value and not value:
             continue
-        return key
-    return None
+        effective = key
+    return effective
 
 
 def _refresh_keys(values: dict[str, str], index: int) -> tuple[str, str]:
@@ -533,7 +541,9 @@ def _render_refreshed_conf(
     byte-for-byte as it was.
     """
     access_key, refresh_key = _refresh_keys(values, index)
-    id_key = _field_key(values, STABLE_ID_RE, index, require_value=False)
+    id_key = _field_key(values, STABLE_ID_RE, index) or _field_key(
+        values, STABLE_ID_RE, index, require_value=False
+    )
     updates = {
         access_key: access_token,
         refresh_key: refresh_token,
@@ -597,17 +607,28 @@ def refresh_saved_account(
         if not target["refresh_token"]:
             result["account"] = target
             return text
-        # Locate the lines now, before anything is spent.
+        # Locate the lines now, before anything is spent, and dry-run the
+        # targeted rewrite with the current values.  This validates the
+        # effective id line and every target field the renderer will write
+        # (for example a hand-written CODEX_ID value a token cannot contain)
+        # while the single-use refresh token is still usable.
         _refresh_keys(values, target["index"])
+        stable_id = str(target.get("id") or "") or key_fingerprint(
+            _account_secret(target)
+        )
+        _render_refreshed_conf(
+            text,
+            values,
+            target["index"],
+            target["key"],
+            target["refresh_token"],
+            stable_id,
+        )
         if deadline is not None and deadline - time.monotonic() < REFRESH_RESERVE_SECONDS:
             raise CodexRefreshDeferred(
                 "Codex account refresh was deferred because the fetch "
                 "deadline was reached"
             )
-        # The id the card rendered with must survive the rotation.
-        stable_id = str(target.get("id") or "") or key_fingerprint(
-            _account_secret(target)
-        )
         access_token, refresh_token = exchange(target["refresh_token"])
         updated = dict(target, key=access_token, id=stable_id)
         if refresh_token:

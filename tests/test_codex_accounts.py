@@ -1480,3 +1480,110 @@ def self_passthrough_cache():
         return fetch()
 
     return fake
+
+
+class CodexAliasResolutionTests(unittest.TestCase):
+    """The loader and the targeted writer must agree on the effective line.
+
+    The loader lets the LAST matching nonempty spelling of a field win; a
+    writer that picks the first one writes into a shadowed assignment and the
+    next load still sees the expired token.
+    """
+
+    def refresh(self, text, index=0):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(path, text)
+            snapshot = codex_accounts.load_saved_accounts(path)
+            exchanges = []
+
+            def exchange(refresh_token):
+                exchanges.append(refresh_token)
+                return "fresh", "rotated"
+
+            returned = codex_accounts.refresh_saved_account(
+                snapshot[index], exchange, path
+            )
+            loaded = codex_accounts.load_saved_accounts(path)
+            final = path.read_text(encoding="utf-8")
+        return returned, loaded[index], exchanges, final
+
+    def test_unnumbered_then_numbered_updates_the_effective_lines(self) -> None:
+        returned, loaded, exchanges, text = self.refresh(
+            "CODEX_ACCESS_TOKEN=legacy\n"
+            "CODEX_REFRESH_TOKEN=legacy-rt\n"
+            "CODEX_ACCESS_TOKEN_1=old\n"
+            "CODEX_REFRESH_TOKEN_1=sample-single-use\n"
+        )
+        # The exchange consumed the effective (numbered) token, and the
+        # effective lines are the ones the writer replaced.
+        self.assertEqual(exchanges, ["sample-single-use"])
+        self.assertIn("CODEX_ACCESS_TOKEN_1=fresh", text)
+        self.assertIn("CODEX_REFRESH_TOKEN_1=rotated", text)
+        self.assertIn("CODEX_ACCESS_TOKEN=legacy", text)
+        self.assertIn("CODEX_REFRESH_TOKEN=legacy-rt", text)
+        # The returned account and the reloaded file agree.
+        self.assertEqual(returned["key"], "fresh")
+        self.assertEqual(loaded["key"], "fresh")
+        self.assertEqual(loaded["refresh_token"], "rotated")
+        self.assertEqual(
+            (returned["key"], returned["refresh_token"]),
+            (loaded["key"], loaded["refresh_token"]),
+        )
+
+    def test_numbered_then_unnumbered_updates_the_effective_lines(self) -> None:
+        returned, loaded, exchanges, text = self.refresh(
+            "CODEX_ACCESS_TOKEN_1=old\n"
+            "CODEX_REFRESH_TOKEN_1=numbered-rt\n"
+            "CODEX_ACCESS_TOKEN=legacy\n"
+            "CODEX_REFRESH_TOKEN=unnumbered-single-use\n"
+        )
+        # The later unnumbered assignment is the one the loader selected.
+        self.assertEqual(exchanges, ["unnumbered-single-use"])
+        self.assertIn("CODEX_ACCESS_TOKEN=fresh", text)
+        self.assertIn("CODEX_REFRESH_TOKEN=rotated", text)
+        self.assertIn("CODEX_ACCESS_TOKEN_1=old", text)
+        self.assertIn("CODEX_REFRESH_TOKEN_1=numbered-rt", text)
+        self.assertEqual(
+            (returned["key"], returned["refresh_token"]),
+            (loaded["key"], loaded["refresh_token"]),
+        )
+
+    def test_mixed_spellings_are_resolved_per_field(self) -> None:
+        returned, loaded, exchanges, text = self.refresh(
+            "CODEX_ACCESS_TOKEN_1=old\n"
+            "CODEX_REFRESH_TOKEN=unnumbered-single-use\n"
+        )
+        self.assertEqual(exchanges, ["unnumbered-single-use"])
+        self.assertIn("CODEX_ACCESS_TOKEN_1=fresh", text)
+        self.assertIn("CODEX_REFRESH_TOKEN=rotated", text)
+        self.assertNotIn("CODEX_ACCESS_TOKEN=fresh", text)
+        self.assertNotIn("CODEX_REFRESH_TOKEN_1=rotated", text)
+        self.assertEqual(
+            (returned["key"], returned["refresh_token"]),
+            (loaded["key"], loaded["refresh_token"]),
+        )
+
+    def test_a_malformed_id_aborts_before_the_exchange(self) -> None:
+        original = (
+            "CODEX_ACCESS_TOKEN_1=old\n"
+            "CODEX_REFRESH_TOKEN_1=single-use\n"
+            "CODEX_ID_1=bad\u2028id\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(path, original)
+            snapshot = codex_accounts.load_saved_accounts(path)
+            exchanges = []
+
+            def exchange(refresh_token):
+                exchanges.append(refresh_token)
+                return "fresh", "rotated"
+
+            with self.assertRaises(codex_accounts.CodexAccountError):
+                codex_accounts.refresh_saved_account(snapshot[0], exchange, path)
+            text = path.read_text(encoding="utf-8")
+        # The target field the renderer would rewrite is validated before the
+        # single-use token is spent.
+        self.assertEqual(exchanges, [])
+        self.assertEqual(text, original)
