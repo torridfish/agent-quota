@@ -89,14 +89,16 @@ _QUOTED_VALUE_RE = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
 _LABEL_CHAIN_RE = rf"(?:{_SECRET_LABEL})(?:[ \t]+(?:{_SECRET_LABEL}))*"
 _CONTEXT_SECRET_RE = re.compile(
     rf"(?i)\b({_LABEL_CHAIN_RE})\b[ \t]+"
-    rf"({_QUOTED_VALUE_RE}|[^=\s,;\"'&#]+(?![\w=:]))"
+    rf"({_QUOTED_VALUE_RE}|[^\s,;\"'&#]+)"
 )
 _ASSIGNMENT_START_RE = re.compile(r"\s+[A-Za-z_][\w.-]*\s*=")
 _CLAUSE_END_RE = re.compile(r"[,;\"'&#\n]")
 
 # Explicit password labels are handled independently of the general heuristic:
-# their value may contain `=` (which the general value pattern excludes so
-# assignments stay intact) and is redacted regardless of its shape.
+# their value is redacted regardless of its shape, including values that
+# contain `=`. The general prose value pattern also allows `=` (Base64 tokens
+# often end in `=` or `==`); a meaningful `name=value` assignment after a
+# value is still recognized and redacted by the assignment pass.
 _PASSWORD_LABEL_RE = re.compile(r"(?i)\b(?:password|passwd)\b[ \t]+")
 _TOKEN_RE = re.compile(rf"{_QUOTED_VALUE_RE}|[^\s,;\"'&#]+")
 _BARE_LABEL_RE = re.compile(rf"(?i)^(?:{_SECRET_LABEL})$")
@@ -140,8 +142,13 @@ def _redact_assigned(match: re.Match[str]) -> str:
 
 
 # Characters examined by the context scanner (deterministic work metric for
-# the scaling regression; not thread-safe, tests only).
-_SCAN_CHARS = 0
+# the scaling regression). Thread-local so concurrent provider fetches, which
+# run in their own threads, never pollute each other's counts.
+_SCAN_STATE = threading.local()
+
+
+def _add_scan_count(count: int) -> None:
+    _SCAN_STATE.chars = getattr(_SCAN_STATE, "chars", 0) + max(0, count)
 
 
 def _strip_quotes(token: str) -> str:
@@ -170,12 +177,11 @@ def _normalized_labels(chain: str) -> list[str]:
 def _redact_password_pass(text: str) -> str:
     """Redact the value of an explicit password/passwd label.
 
-    Runs before the general prose scan: a password value may contain `=`, which
-    the general value pattern excludes so that assignments stay intact. The
-    value is the next whitespace-delimited token (or quoted); a bare credential
-    label between the password label and the value is skipped, and an
-    immediately following `name=` assignment means the previous token was the
-    value, not the label.
+    Runs before the general prose scan so a password is redacted regardless of
+    its shape (including `=` signs). The value is the next whitespace-delimited
+    token (or quoted); a bare credential label between the password label and
+    the value is skipped, and an immediately following `name=` assignment means
+    the previous token was the value, not the label.
     """
     pieces: list[str] = []
     pos = 0
@@ -209,19 +215,20 @@ def _redact_context_pass(text: str) -> str:
     Walks the text left to right, never recursing and never re-matching text
     it has already passed: a kept match (ordinary prose, or a display-name
     date) resumes after its value, and a redacted value resumes after its kept
-    assignment. Only a redacted value pays for the clause scan that finds the
-    following assignment.
+    assignment. The end of a clause is computed once and reused for later
+    matches inside it, and the assignment search starts from the matched
+    value, so every character is examined a constant number of times.
     """
-    global _SCAN_CHARS
     pieces: list[str] = []
     pos = 0
+    clause_cache: tuple[int, int] | None = None
     while True:
         match = _CONTEXT_SECRET_RE.search(text, pos)
         if not match:
-            _SCAN_CHARS += len(text) - pos
+            _add_scan_count(len(text) - pos)
             pieces.append(text[pos:])
             return "".join(pieces)
-        _SCAN_CHARS += match.end() - pos
+        _add_scan_count(match.end() - pos)
         pieces.append(text[pos : match.start()])
         chain = match.group(1)
         value = match.group(2)
@@ -242,11 +249,24 @@ def _redact_context_pass(text: str) -> str:
             # A redacted value only: scan its clause for a recognizable
             # following assignment (`other=1`) to keep, and drop the other
             # unlabelled trailing tokens.
-            end_match = _CLAUSE_END_RE.search(text, match.end())
-            clause_end = end_match.start() if end_match else len(text)
-            _SCAN_CHARS += clause_end - match.end()
-            later = _ASSIGNMENT_START_RE.search(text, match.end(), clause_end)
-            pos = later.start() if later else clause_end
+            scan_from = match.end()
+            if (
+                clause_cache is not None
+                and clause_cache[0] <= scan_from <= clause_cache[1]
+            ):
+                clause_end = clause_cache[1]
+            else:
+                end_match = _CLAUSE_END_RE.search(text, scan_from)
+                clause_end = end_match.start() if end_match else len(text)
+                _add_scan_count(clause_end - scan_from)
+                clause_cache = (scan_from, clause_end)
+            later = _ASSIGNMENT_START_RE.search(text, scan_from, clause_end)
+            if later is not None:
+                _add_scan_count(later.end() - scan_from)
+                pos = later.start()
+            else:
+                _add_scan_count(clause_end - scan_from)
+                pos = clause_end
             continue
         # Ordinary prose: keep the match.
         pieces.append(text[match.start() : match.end()])
@@ -254,14 +274,13 @@ def _redact_context_pass(text: str) -> str:
 
 
 def reset_scan_count() -> None:
-    """Reset the scanner's scanned-character counter (tests)."""
-    global _SCAN_CHARS
-    _SCAN_CHARS = 0
+    """Reset the scanner's scanned-character counter for this thread (tests)."""
+    _SCAN_STATE.chars = 0
 
 
 def scan_char_count() -> int:
-    """Total characters examined by the context scanner since the last reset."""
-    return _SCAN_CHARS
+    """Characters this thread's scanner examined since its last reset."""
+    return getattr(_SCAN_STATE, "chars", 0)
 
 
 def redact_secrets(text: str) -> str:

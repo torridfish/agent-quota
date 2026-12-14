@@ -835,6 +835,30 @@ class ZaiMetadataCredentialTests(unittest.TestCase):
         self.assertIn("sessionKey=[redacted]", status.error)
         self.assert_output_clean([status], "sunset=1234")
 
+    def test_base64_token_in_provider_error_is_scrubbed(self) -> None:
+        from providers import zai
+
+        response = {
+            "success": False,
+            "msg": "invalid token abcd1234EfGh== other=1 sessionKey=abc123",
+        }
+
+        def fetch(browsers):
+            with mock.patch(
+                "urllib.request.urlopen", return_value=self.response(response)
+            ):
+                return zai.get_zai_quota(self.OPAQUE)
+
+        provider = _Provider(
+            name="Z.ai", mode="usage", fetch=fetch,
+            adapt=agent_quota._adapt_zai, plan=agent_quota._plan_zai,
+        )
+        (status,) = agent_quota.fetch_one("zai", provider, None)
+        self.assertNotIn("abcd1234EfGh==", status.error)
+        self.assertIn("other=1", status.error)
+        self.assertIn("sessionKey=[redacted]", status.error)
+        self.assert_output_clean([status], "abcd1234EfGh==")
+
 
 class DeepSeekBalancePrecisionTests(unittest.TestCase):
     """Round 3, finding 3: valid balances keep their precision."""
@@ -964,6 +988,40 @@ class ContextScannerTests(unittest.TestCase):
         text = "token expired " * 2000
         match = common._CONTEXT_SECRET_RE.search(text, 0)
         self.assertLess(len(match.group(0)), 30)
+
+    def test_redacted_clause_scan_is_linear(self) -> None:
+        # Many redacted credentials with assignments inside one clause: the
+        # clause end is computed once and reused, and the assignment search
+        # resumes after each value, so work grows linearly.
+        common.reset_scan_count()
+        common.redact_secrets("token aaaa1111 other=1 " * 250)
+        small = common.scan_char_count()
+        self.assertGreater(small, 0)
+        common.reset_scan_count()
+        common.redact_secrets("token aaaa1111 other=1 " * 500)
+        large = common.scan_char_count()
+        self.assertGreater(large, small)
+        self.assertLess(large, small * 2.5)
+
+    def test_scan_count_is_thread_local(self) -> None:
+        common.reset_scan_count()
+        common.redact_secrets("token expired " * 100)
+        main_count = common.scan_char_count()
+        self.assertGreater(main_count, 0)
+        result: dict[str, int] = {}
+
+        def worker() -> None:
+            common.reset_scan_count()
+            common.redact_secrets("token expired " * 5)
+            result["worker"] = common.scan_char_count()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        self.assertGreater(result["worker"], 0)
+        self.assertNotEqual(result["worker"], main_count)
+        # The worker's reset/scan must not touch this thread's counter.
+        self.assertEqual(common.scan_char_count(), main_count)
 
     def test_adjacent_labels_redact_the_real_value(self) -> None:
         for text in (
@@ -1107,6 +1165,42 @@ class ProseRedactionTests(unittest.TestCase):
             agent_quota.write_state_file(target, payload)
             written = target.read_text(encoding="utf-8")
         self.assertNotIn("sunset=1234", written)
+
+    def test_bare_prose_values_with_equals_are_redacted(self) -> None:
+        # Base64 tokens often end in '=' or '=='; an equals sign inside a
+        # bare prose value is part of the credential, not an assignment.
+        cases = (
+            ("API error: invalid token abc123=", "abc123="),
+            ("API error: token abc=def", "abc=def"),
+            ("API error: invalid token abcd1234EfGh==", "abcd1234EfGh=="),
+        )
+        for text, secret in cases:
+            with self.subTest(secret=secret):
+                redacted = agent_quota.redact_secrets(text)
+                self.assertNotIn(secret, redacted)
+                self.assertIn("[redacted]", redacted)
+        kept = agent_quota.redact_secrets(
+            "API error: invalid token abcd1234EfGh== other=1"
+        )
+        self.assertNotIn("abcd1234EfGh==", kept)
+        self.assertIn("other=1", kept)
+
+    def test_equals_and_base64_tokens_do_not_reach_json_or_state_file(self) -> None:
+        for secret in ("abc123=", "abc=def", "abcd1234EfGh=="):
+            with self.subTest(secret=secret):
+                status = ProviderStatus(
+                    key="zai", name="Z.ai", mode="usage", state="auth_err",
+                    error=f"API error: invalid token {secret} other=1",
+                )
+                payload = agent_quota._status_json([status])
+                text = json.dumps(payload)
+                self.assertNotIn(secret, text)
+                self.assertIn("other=1", payload["statuses"][0]["error"])
+                with tempfile.TemporaryDirectory() as directory:
+                    target = Path(directory) / "state.json"
+                    agent_quota.write_state_file(target, payload)
+                    written = target.read_text(encoding="utf-8")
+                self.assertNotIn(secret, written)
 
     def test_date_prefix_does_not_hide_a_later_password(self) -> None:
         redacted = agent_quota.redact_secrets(
