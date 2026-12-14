@@ -473,6 +473,9 @@ export function migrateStoredLayout({
     const claudeAccountIds = statuses
         .filter(status => status?.key === 'claude' && status.workspace_id)
         .map(status => String(status.workspace_id));
+    const geminiAccountIds = statuses
+        .filter(status => status?.key === 'gemini' && status.workspace_id)
+        .map(status => String(status.workspace_id));
     // Saved Codex accounts (codex.conf) use fingerprint card ids and replace
     // the browser workspace cards while they are active: the bare `codex`
     // entry then moves to the first account card, and without saved accounts
@@ -488,10 +491,11 @@ export function migrateStoredLayout({
     // newer title entry keeps its account when both exist.
     const titleMigrated = migrateAccountTitleLayoutJson(
         codexBare, 'go', goAccounts);
+    const claudeBare = migrateBareAccountLayoutJson(
+        migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds),
+        'claude', claudeAccountIds);
     return {
-        layout: migrateBareAccountLayoutJson(
-            migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds),
-            'claude', claudeAccountIds),
+        layout: migrateBareAccountLayoutJson(claudeBare, 'gemini', geminiAccountIds),
         poolOptions: poolMigration.options,
         hiddenPools: poolMigration.hidden,
         hiddenAccounts: migrateAccountTitleHiddenEntries('go', goAccounts, hiddenAccounts),

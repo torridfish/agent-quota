@@ -378,11 +378,11 @@ class AgentQuotaIndicator extends PanelMenu.Button {
                 .map(option => option.id),
             this._settings.get_strv('codex-workspaces'),
         );
-        // Account cards (OpenCode Go, Claude, saved Codex accounts) that the
+        // Account cards (Go, Claude, Codex and Gemini) that the
         // user hid.  Their layout ids are fixed first, over every account, so
         // hiding one account never changes the id of another (see
         // accountLayoutIdMap).
-        this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude', 'codex']);
+        this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude', 'codex', 'gemini']);
         // The resolved suffix of each account card id (`abc123` in
         // `go:abc123`).  A composed pool card reuses it, so an id with both an
         // account and a pool is `go:abc123@C_C` in the popup and in the page.

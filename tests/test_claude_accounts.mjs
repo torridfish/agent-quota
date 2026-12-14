@@ -233,6 +233,6 @@ test('the popup migrates the bare claude entry and keys Claude cards like Go', (
     assert.match(model, /status\?\.key === 'claude' && status\.workspace_id/);
     assert.match(model, /migrateBareAccountLayoutJson\([\s\S]*?'claude', claudeAccountIds\)/);
     const ids = render.indexOf(
-        "this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude', 'codex'])");
+        "this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude', 'codex', 'gemini'])");
     assert.ok(ids >= 0, 'Claude account ids are fixed over every account');
 });
