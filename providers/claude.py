@@ -823,6 +823,7 @@ def _get_session_usages(accounts: list[dict]) -> list[dict]:
             fetch,
             ttl=0,
             ttl_for=_ttl_for,
+            policy_ttl=CACHE_TTL,
             wait_timeout=wait_budget(),
         )
     return data
@@ -852,7 +853,10 @@ def get_claude_usage(browsers: list[str] | None = None) -> dict | list[dict]:
     if isinstance(data, dict) and (not data.get("identity") or not data.get("source")):
         # Refresh immediately when a pre-identity cache entry is still fresh.
         data = get_cached_or_fetch(
-            cache_name, lambda: _fetch_claude_usage_uncached(browsers), ttl=0
+            cache_name,
+            lambda: _fetch_claude_usage_uncached(browsers),
+            ttl=0,
+            policy_ttl=CACHE_TTL,
         )
     return data
 

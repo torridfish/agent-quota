@@ -6,10 +6,14 @@ import glob
 import json
 import math
 import os
+import re
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from http.client import responses as _HTTP_STATUS_REASONS
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, TypeVar, cast
 
@@ -17,6 +21,332 @@ import browser_cookie3
 
 
 DEFAULT_BROWSERS = ("chrome", "chromium", "brave", "edge", "firefox", "helium")
+
+
+# ===== Credential handling =====
+#
+# Errors can quote an HTTP response body, and some gateways echo the rejected
+# key or token back. Providers therefore never copy response bodies into error
+# messages (see http_error_message), and any text that leaves the backend also
+# passes through redact_secrets as a second line of defense.
+
+# Labels that introduce a credential value.
+_SECRET_LABEL = (
+    r"(?:api|access|secret|private|master)[_-]?key|key|"
+    r"access[_-]?token|refresh[_-]?token|"
+    r"auth(?:orization)?(?:[_-]?(?:token|key))?|"
+    r"token|secret|password|passwd|cookie|set-cookie|"
+    r"session[_-]?key|session(?:[_-]?id)?"
+)
+
+# Date and timestamp values follow "Session 2026-04-14" prose in ordinary
+# errors; they are not credentials.
+_DATE_LIKE_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}"
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+)
+
+# A password label names its value explicitly, so no length/case/digit
+# heuristic may leave it readable ("password secret" is a credential even
+# though both words are plain lowercase letters).
+_ALWAYS_SECRET_LABELS = frozenset({"password", "passwd"})
+
+# Credential-bearing headers are redacted whole: one header can carry several
+# assignments or a scheme and a value, and redacting only the first part would
+# leave the rest behind.
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(proxy-authorization|authorization)\b\s*[:=]\s*[^\n]*"
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)\b(set-cookie|cookie)\b\s*[:=]\s*[^\s][^\n]*"
+)
+
+# A quoted credential value (`"api_key":"alpha beta"`). Quotes are handled
+# before the unquoted assignment pattern so a space, `#` or other delimiter
+# inside the quotes cannot end the match early; escaped characters are
+# covered by `\\.`.
+_QUOTED_SECRET_RE = re.compile(
+    rf"(?i)\b({_SECRET_LABEL})\b[\"']?\s*[=:]\s*"
+    r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')"
+)
+
+# A labelled credential in assignment form (`key=value`, `token: value`,
+# `"api_key":"value"`). Any non-empty value is redacted, regardless of
+# length. A following clause is left alone so a second labelled assignment is
+# not swallowed; it is redacted by its own match.
+_ASSIGNED_SECRET_RE = re.compile(
+    rf"(?i)\b({_SECRET_LABEL})\b[\"']?\s*[=:]\s*[\"']?([^\s,;\"'&#]+)"
+)
+
+# A labelled credential in prose (`invalid token ABC123`). Its value may be
+# quoted. One or more further credential labels may sit between the first one
+# and the real value (`token password summerhouse`); the chain is redacted as
+# one credential. The match deliberately stops at the value: capturing the
+# remainder of the clause made the scanner re-match the whole suffix on every
+# step, which was quadratic on long prose. A following assignment is searched
+# for only when the value is redacted.
+_QUOTED_VALUE_RE = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
+_LABEL_CHAIN_RE = rf"(?:{_SECRET_LABEL})(?:[ \t]+(?:{_SECRET_LABEL}))*"
+_CONTEXT_SECRET_RE = re.compile(
+    rf"(?i)\b({_LABEL_CHAIN_RE})\b[ \t]+"
+    rf"({_QUOTED_VALUE_RE}|[^\s,;\"'&#]+)"
+)
+_ASSIGNMENT_START_RE = re.compile(r"\s+[A-Za-z_][\w.-]*\s*=")
+_CLAUSE_END_RE = re.compile(r"[,;\"'&#\n]")
+
+# Explicit password labels are handled independently of the general heuristic:
+# their value is redacted regardless of its shape, including values that
+# contain `=`. The general prose value pattern also allows `=` (Base64 tokens
+# often end in `=` or `==`); a meaningful `name=value` assignment after a
+# value is still recognized and redacted by the assignment pass.
+_PASSWORD_LABEL_RE = re.compile(r"(?i)\b(?:password|passwd)\b[ \t]+")
+_TOKEN_RE = re.compile(rf"{_QUOTED_VALUE_RE}|[^\s,;\"'&#]+")
+_BARE_LABEL_RE = re.compile(rf"(?i)^(?:{_SECRET_LABEL})$")
+_ASSIGNMENT_TOKEN_RE = re.compile(r"^[A-Za-z_][\w.-]*\s*[:=]")
+
+# Well-known credential shapes, labelled or not.
+_SECRET_SHAPE_RES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+"), "Bearer [redacted]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "[redacted]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"), "[redacted]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "[redacted]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"), "[redacted]"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), "[redacted]"),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+        "[redacted]",
+    ),
+)
+
+
+def _looks_secret(value: str) -> bool:
+    """Heuristic for an unlabelled-but-labelled-context value.
+
+    Digit or symbol, all-caps, or long mixed case: the shapes a key or token
+    takes. A plain word ("expired", "available") stays readable. A date is
+    handled by the scanner, which exempts it only for display-name labels.
+    """
+    if len(value) < 6:
+        return False
+    if any(char.isdigit() or char in "_-./+=~:" for char in value):
+        return True
+    if value.isupper():
+        return True
+    return len(value) >= 10 and any(c.isupper() for c in value) and any(
+        c.islower() for c in value
+    )
+
+
+def _redact_assigned(match: re.Match[str]) -> str:
+    return f"{match.group(1)}=[redacted]"
+
+
+# Characters examined by the context scanner (deterministic work metric for
+# the scaling regression). Thread-local so concurrent provider fetches, which
+# run in their own threads, never pollute each other's counts.
+_SCAN_STATE = threading.local()
+
+
+def _add_scan_count(count: int) -> None:
+    _SCAN_STATE.chars = getattr(_SCAN_STATE, "chars", 0) + max(0, count)
+
+
+def _strip_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+        return token[1:-1]
+    return token
+
+
+def _skip_blanks(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos] in " \t":
+        pos += 1
+    return pos
+
+
+def _redact_quoted(match: re.Match[str]) -> str:
+    return f"{match.group(1)}=[redacted]"
+
+
+def _normalized_labels(chain: str) -> list[str]:
+    """The labels of a context match, normalized for comparison."""
+    return [
+        part.lower().replace("_", "").replace("-", "") for part in chain.split()
+    ]
+
+
+def _redact_password_pass(text: str) -> str:
+    """Redact the value of an explicit password/passwd label.
+
+    Runs before the general prose scan so a password is redacted regardless of
+    its shape (including `=` signs). The value is the next whitespace-delimited
+    token (or quoted); a bare credential label between the password label and
+    the value is skipped, and an immediately following `name=` assignment means
+    the previous token was the value, not the label.
+    """
+    pieces: list[str] = []
+    pos = 0
+    for label in _PASSWORD_LABEL_RE.finditer(text):
+        if label.start() < pos:
+            continue
+        token = _TOKEN_RE.match(text, label.end())
+        if token is None:
+            continue
+        while True:
+            bare = _BARE_LABEL_RE.fullmatch(_strip_quotes(token.group(0)))
+            following = _TOKEN_RE.match(text, _skip_blanks(text, token.end()))
+            if (
+                bare
+                and following is not None
+                and not _ASSIGNMENT_TOKEN_RE.match(_strip_quotes(following.group(0)))
+            ):
+                token = following
+                continue
+            break
+        pieces.append(text[pos : token.start()])
+        pieces.append("[redacted]")
+        pos = token.end()
+    pieces.append(text[pos:])
+    return "".join(pieces)
+
+
+def _redact_context_pass(text: str) -> str:
+    """One linear scan for prose credentials.
+
+    Walks the text left to right, never recursing and never re-matching text
+    it has already passed: a kept match (ordinary prose, or a display-name
+    date) resumes after its value, and a redacted value resumes after its kept
+    assignment. The end of a clause is computed once and reused for later
+    matches inside it, and the assignment search starts from the matched
+    value, so every character is examined a constant number of times.
+    """
+    pieces: list[str] = []
+    pos = 0
+    clause_cache: tuple[int, int] | None = None
+    while True:
+        match = _CONTEXT_SECRET_RE.search(text, pos)
+        if not match:
+            _add_scan_count(len(text) - pos)
+            pieces.append(text[pos:])
+            return "".join(pieces)
+        _add_scan_count(match.end() - pos)
+        pieces.append(text[pos : match.start()])
+        chain = match.group(1)
+        value = match.group(2)
+        labels = _normalized_labels(chain)
+        if (
+            labels == ["session"]
+            and value[0] not in "\"'"
+            and _DATE_LIKE_RE.fullmatch(value)
+        ):
+            # A display name followed by a date is not a credential; keep it.
+            pieces.append(text[match.start() : match.end()])
+            pos = match.end()
+            continue
+        if any(label in _ALWAYS_SECRET_LABELS for label in labels) or _looks_secret(
+            value
+        ):
+            pieces.append(text[match.start() : match.end(1)] + " [redacted]")
+            # A redacted value only: scan its clause for a recognizable
+            # following assignment (`other=1`) to keep, and drop the other
+            # unlabelled trailing tokens.
+            scan_from = match.end()
+            if (
+                clause_cache is not None
+                and clause_cache[0] <= scan_from <= clause_cache[1]
+            ):
+                clause_end = clause_cache[1]
+            else:
+                end_match = _CLAUSE_END_RE.search(text, scan_from)
+                clause_end = end_match.start() if end_match else len(text)
+                _add_scan_count(clause_end - scan_from)
+                clause_cache = (scan_from, clause_end)
+            later = _ASSIGNMENT_START_RE.search(text, scan_from, clause_end)
+            if later is not None:
+                _add_scan_count(later.end() - scan_from)
+                pos = later.start()
+            else:
+                _add_scan_count(clause_end - scan_from)
+                pos = clause_end
+            continue
+        # Ordinary prose: keep the match.
+        pieces.append(text[match.start() : match.end()])
+        pos = match.end()
+
+
+def reset_scan_count() -> None:
+    """Reset the scanner's scanned-character counter for this thread (tests)."""
+    _SCAN_STATE.chars = 0
+
+
+def scan_char_count() -> int:
+    """Characters this thread's scanner examined since its last reset."""
+    return getattr(_SCAN_STATE, "chars", 0)
+
+
+def redact_secrets(text: str) -> str:
+    """Remove credentials from text before storing or exporting it."""
+    if not text:
+        return ""
+    # Headers first (one header can hold several values), then quoted values,
+    # then prose context (it may drop a trailing token), then labelled
+    # assignments, then bare credential shapes.
+    text = _AUTH_HEADER_RE.sub(r"\1=[redacted]", text)
+    text = _COOKIE_HEADER_RE.sub(r"\1=[redacted]", text)
+    text = _QUOTED_SECRET_RE.sub(_redact_quoted, text)
+    text = _redact_password_pass(text)
+    text = _redact_context_pass(text)
+    text = _ASSIGNED_SECRET_RE.sub(_redact_assigned, text)
+    for pattern, replacement in _SECRET_SHAPE_RES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def redact_known_secret(text: str, *secrets: str | None) -> str:
+    """Remove exact credential values a provider knows it sent.
+
+    Pattern matching cannot recognise every key format, so a provider that
+    formats server-provided data into an error or a label removes the token it
+    holds.
+    """
+    for secret in secrets:
+        if secret and len(secret) >= 4:
+            text = text.replace(secret, "[redacted]")
+    return text
+
+
+def redact_known_secret_json(value: object, *secrets: str | None) -> object:
+    """Recursively remove exact credential values from a provider payload.
+
+    Provider metadata (plan names, window type labels) can embed the configured
+    credential in any nested string. Scrubbing the whole payload before it is
+    cached, formatted, or rendered keeps that value out of every later field.
+    """
+    if isinstance(value, str):
+        return redact_known_secret(value, *secrets)
+    if isinstance(value, list):
+        return [redact_known_secret_json(item, *secrets) for item in value]
+    if isinstance(value, dict):
+        return {
+            (
+                redact_known_secret(key, *secrets)
+                if isinstance(key, str)
+                else key
+            ): redact_known_secret_json(item, *secrets)
+            for key, item in value.items()
+        }
+    return value
+
+
+def http_error_message(code: int, service: str = "") -> str:
+    """A controlled HTTP error description: status and standard reason only.
+
+    Response bodies are deliberately not included. A gateway may echo the
+    rejected credential in the body, and that message ends up in terminal
+    output and the state file.
+    """
+    reason = _HTTP_STATUS_REASONS.get(code, "request failed")
+    suffix = f" ({service})" if service else ""
+    return f"HTTP {code} {reason}{suffix}"
 
 
 # Cache configuration
@@ -39,6 +369,62 @@ def _effective_ttl(ttl: int, ttl_for: Callable[[object], int] | None, data: obje
         return min(ttl, ttl_for(data))
     except Exception:
         return ttl
+
+
+@dataclass(frozen=True)
+class CacheEvent:
+    """The cache file a provider operation actually used, and its real policy.
+
+    `ttl` is the effective lifetime the fetch applied (the shorter of the
+    passed TTL and any per-entry TTL), not a global default: Gemini, OpenCode
+    Go, OpenCode Zen and a Go entry that carries errors each cache for
+    different spans. The state payload reports these values so a panel does
+    not mark valid data stale.
+    """
+
+    name: str
+    path: Path
+    mtime: float
+    ttl: int
+
+
+# Fetch threads are one per provider (see agent_quota._submit_provider), so a
+# thread-local list records exactly the cache events of one provider fetch even
+# when several run concurrently. `take_cache_events` clears it after the read.
+_CACHE_EVENTS = threading.local()
+_CACHE_WRITE_WARNED: set[str] = set()
+
+
+def _warn_cache_write_failure(name: str, path: Path, exc: BaseException) -> None:
+    """Report a cache write failure once per cache name, without its payload."""
+    if name in _CACHE_WRITE_WARNED:
+        return
+    _CACHE_WRITE_WARNED.add(name)
+    sys.stderr.write(f"agent-quota: could not write cache {path}: {exc}\n")
+
+
+def _record_cache_event(
+    name: str, cache_file: Path, ttl: int, mtime: float | None = None
+) -> None:
+    if mtime is None:
+        try:
+            mtime = cache_file.stat().st_mtime
+        except OSError:
+            # The data is fresh in this process even if the cache write failed;
+            # the file name still tells a reader which cache it corresponds to.
+            mtime = time.time()
+    events = getattr(_CACHE_EVENTS, "events", None)
+    if events is None:
+        events = _CACHE_EVENTS.events = []
+    events.append(CacheEvent(name=name, path=cache_file, mtime=mtime, ttl=ttl))
+
+
+def take_cache_events() -> list[CacheEvent]:
+    """Return and clear the cache events recorded on the calling thread."""
+    events = list(getattr(_CACHE_EVENTS, "events", []))
+    if events:
+        _CACHE_EVENTS.events = []
+    return events
 
 
 def _tighten_cache_mode(path: Path) -> bool:
@@ -70,6 +456,7 @@ def get_cached_or_fetch(
     fetch_func: Callable[[], T],
     ttl: int = CACHE_TTL,
     ttl_for: Callable[[T], int] | None = None,
+    policy_ttl: int | None = None,
     *,
     wait_timeout: float | None = None,
 ) -> T:
@@ -86,6 +473,10 @@ def get_cached_or_fetch(
         ttl_for: Optional per-entry TTL. Called with the cached value; the
             smaller of it and `ttl` decides freshness. Used for results that
             should expire sooner, such as an error that deserves a retry.
+        policy_ttl: TTL that governs the entry after a forced refresh. Callers
+            pass `ttl=0` to bypass the cache; `policy_ttl` then records what a
+            subsequent normal read would use, so freshness metadata stays
+            accurate. Defaults to `ttl`.
         wait_timeout: Optional bound in seconds on the wait for another
             process's .updating marker.  None keeps the historical wait (up
             to 3 s).  A caller with a short overall budget passes what it can
@@ -121,6 +512,7 @@ def get_cached_or_fetch(
         if loaded:
             effective_ttl = _effective_ttl(ttl, ttl_for, cached)
             if cache_age < effective_ttl:
+                _record_cache_event(cache_name, cache_file, effective_ttl)
                 return cached  # type: ignore[return-value]
 
     # Check if another process is already updating
@@ -157,6 +549,7 @@ def get_cached_or_fetch(
                     # A forced refresh (ttl=0) never accepts the other
                     # process's cache; it waits, then fetches itself.
                     if effective_ttl > 0 and cache_age < effective_ttl + 10:
+                        _record_cache_event(cache_name, cache_file, effective_ttl)
                         return cast(T, waiting_data)
 
     # Need to fetch fresh data
@@ -175,6 +568,9 @@ def get_cached_or_fetch(
         # must be private.  O_CREAT's mode only applies to new files, so an
         # existing cache is tightened before it is truncated; if the mode
         # cannot be pinned, write nothing rather than expose the payload.
+        # A failure is reported once and the freshness event keeps the fetch
+        # time, not the stale mtime of the file left on disk.
+        cache_written = False
         try:
             descriptor = os.open(cache_file, os.O_WRONLY | os.O_CREAT, 0o600)
             # Manual cleanup covers only the window before fdopen takes
@@ -191,10 +587,20 @@ def get_cached_or_fetch(
                 raise
             with os.fdopen(descriptor, 'w') as f:
                 json.dump(data, f)
-        except Exception:
+            cache_written = True
+        except Exception as exc:
             # Failed to save cache, but we have the data
-            pass
+            _warn_cache_write_failure(cache_name, cache_file, exc)
 
+        # Record the policy a later normal read would apply, not the `ttl=0`
+        # passed by a forced refresh.
+        policy = ttl if policy_ttl is None else policy_ttl
+        _record_cache_event(
+            cache_name,
+            cache_file,
+            _effective_ttl(policy, ttl_for, data),
+            mtime=None if cache_written else time.time(),
+        )
         return data
 
     finally:
@@ -415,6 +821,44 @@ def finite_float(value: object) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+
+def finite_number(value: object, field: str) -> float:
+    """A required finite provider number; the error names the field only.
+
+    Provider responses can echo a credential inside a numeric field, so the
+    raw value never appears in the conversion error.
+    """
+    number = finite_float(value)
+    if number is None:
+        raise RuntimeError(f"API error: {field} is not a finite number")
+    return number
+
+
+def decimal_text(value: object) -> str | None:
+    """A provider decimal with its precision preserved, or None.
+
+    Monetary balances must not be rounded through float() (`12345.67` would
+    become `12345.7` with `:g`), and NaN/Infinity must not reach the output.
+    Non-numeric or non-finite input returns None so the caller can render a
+    safe placeholder.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not number.is_finite():
+        return None
+    if number == 0:
+        return "0"
+    # A provider can send `1e999999999`: format(number, "f") would try to
+    # materialise a billion digits. Bound both the exponent and the digit
+    # count so a hostile response cannot exhaust memory.
+    if abs(number.adjusted()) > 1000 or len(number.as_tuple().digits) > 1000:
+        return None
+    return format(number, "f")
 
 
 def parse_window_percent(raw: Mapping[str, object] | None, key: str = "utilization") -> WindowUsage:

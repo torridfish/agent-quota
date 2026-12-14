@@ -779,8 +779,8 @@ class CodexAccountCacheTests(unittest.TestCase):
         fetches = []
         cached = []
 
-        def fake_cache(name, fetch, ttl=None, ttl_for=None):
-            log.append((name, ttl))
+        def fake_cache(name, fetch, ttl=None, ttl_for=None, policy_ttl=None):
+            log.append((name, ttl, policy_ttl))
             if ttl == 0:
                 cached.clear()
             if not cached:
@@ -818,6 +818,11 @@ class CodexAccountCacheTests(unittest.TestCase):
             codex.get_codex_account_usages([dict(accounts[0], account_id="acc-2")])
         self.assertEqual(len(fetches), 4)
         self.assertEqual([entry[0] for entry in log], ["codex:conf"] * 8)
+        # Every forced refresh (ttl=0) records the accounts policy TTL so the
+        # state file does not mark freshly refreshed account cards stale.
+        forced = [entry[2] for entry in log if entry[1] == 0]
+        self.assertTrue(forced)
+        self.assertEqual(forced, [codex.ACCOUNTS_CACHE_TTL] * len(forced))
 
 
 class CodexAccountStatusTests(unittest.TestCase):

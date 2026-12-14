@@ -69,9 +69,11 @@ agent-quota --view usage          # usage-based limits only
 agent-quota --view payg           # pay-as-you-go balances only
 agent-quota --no-user             # hide the User column
 agent-quota --json                # machine-readable JSON for integrations
+agent-quota --write-state ~/.cache/agent-quota/state.json --interval 60
+                                  # keep a state file fresh for panel widgets
 ```
 
-`--json` keeps the same severity decisions as the tables: every metric carries `state` (`ok`/`warning`/`critical`) and `remaining` (percent still available, with pay-as-you-go metrics already inverted), and the payload repeats the active `display` thresholds, so an integration never has to re-derive the rules.
+`--json` keeps the same severity decisions as the tables: every metric carries `state` (`ok`/`warning`/`critical`) and `remaining` (percent still available, with pay-as-you-go metrics already inverted), and the payload repeats the active `display` thresholds, so an integration never has to re-derive the rules. The payload also carries the account identities the popup matches cards by (`workspace_id`, `account_id`, `key_fingerprint`) and per-provider cache freshness timestamps; `docs/state-file.md` documents every field.
 
 Click the gauge in the right side of the GNOME top bar to open the **GNOME popup**. The colour of the top-bar icon itself is a configurable summary of your gauges (see "Top bar icon" below); a small `!` badge always means one or more provider fetches failed. Long provider errors are capped so the popup stays usable.
 
@@ -82,8 +84,12 @@ Open **Settings** at the bottom of the popup, or run `gnome-extensions prefs age
 ### CLI
 
 - Terminal tables for usage windows and pay-as-you-go balances, with colour thresholds, reset countdowns, and optional plan/user metadata.
-- Watch mode, provider subsets, usage/payg views, JSON output, and per-provider cookie-browser selection.
+- Watch mode, provider subsets, usage/payg views, JSON output, atomic state-file writing for panel widgets, and per-provider cookie-browser selection.
 - Stable cache files under `~/.cache/agent-quota/`, safe for concurrent one-shot and watch runs.
+
+### Other desktop environments
+
+The backend is desktop-independent; the GNOME extension is one frontend among several. `agent-quota --write-state PATH --interval SECS` atomically rewrites a JSON state file that panel widgets for KDE Plasma, XFCE, MATE, waybar, polybar, and other desktops read directly, without spawning the Python backend on every refresh. `docs/state-file.md` documents the file format and exit codes, and `examples/waybar/` ships a working waybar custom-module script.
 
 ### GNOME popup
 
@@ -321,7 +327,7 @@ If the widget layout ever throws while rendering, the popup shows a plain "Canno
 
 ## Caching
 
-Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai, Codex accounts, OpenCode Go, OpenCode Zen and Gemini. Concurrent runs coordinate through `.updating` marker files.
+Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai, Codex accounts, OpenCode Go, OpenCode Zen and Gemini. Concurrent runs coordinate through `.updating` marker files. If a cache write fails, the CLI warns once on stderr and the reported freshness still uses the fetch time.
 
 ## Privacy
 
@@ -329,7 +335,7 @@ Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache 
 - API keys live only in `~/.config/agent-quota/*.conf` with restrictive permissions.
 - The GNOME settings page is served only on `127.0.0.1`, requires a per-launch token, and never exposes saved secret values.
 - `agent-quota` reads a small set of known credential, cache, and config locations. It does not crawl the filesystem or scan shell history.
-- `--json` exposes quota data only; it does not include credentials.
+- `--json` and `--write-state` expose quota data only; neither includes credentials. Providers report HTTP status and reason without copying response bodies, a provider removes its own credential from response metadata (values and keys) before formatting or caching, and every string in a payload (errors, identities, metric text, dictionary keys) receives a final redaction pass before output.
 
 ## Development
 

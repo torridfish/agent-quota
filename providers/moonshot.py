@@ -8,7 +8,13 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from common import get_cached_or_fetch
+from common import (
+    finite_number,
+    get_cached_or_fetch,
+    http_error_message,
+    redact_known_secret,
+    redact_secrets,
+)
 from toml_edit import read_secret_lines
 
 
@@ -69,17 +75,16 @@ def _api_get(url: str, token: str) -> dict:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        body = e.read().decode()
-        raise RuntimeError(f"HTTP {e.code}: {body}") from e
+        # Response bodies can echo credentials; keep status and reason only.
+        raise RuntimeError(http_error_message(e.code, "Moonshot")) from e
     except urllib.error.URLError as e:
         raise RuntimeError(f"Network error: {e.reason}") from e
 
 
 def _as_float(value, field: str) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        raise RuntimeError(f"API error: non-numeric {field} ({value!r})") from None
+    # The raw value never enters the message: a malformed success response can
+    # carry a credential in a numeric field.
+    return finite_number(value, field)
 
 
 def _fetch_moonshot_balance_uncached(token: str, base_url: str | None) -> dict:
@@ -90,7 +95,11 @@ def _fetch_moonshot_balance_uncached(token: str, base_url: str | None) -> dict:
     code = payload.get("code")
     if payload.get("status") is False or (code is not None and code != 0):
         detail = payload.get("scode") or payload.get("error") or payload
-        raise RuntimeError(f"API error: code {code} ({detail})")
+        raise RuntimeError(
+            redact_known_secret(
+                redact_secrets(f"API error: code {code} ({detail})"), token
+            )
+        )
 
     data = payload.get("data")
     if not isinstance(data, dict):

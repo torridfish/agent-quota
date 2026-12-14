@@ -11,7 +11,13 @@ from pathlib import Path
 
 from curl_cffi import requests
 
-from common import format_eta, get_cached_or_fetch, load_cookies
+from common import (
+    CACHE_TTL,
+    format_eta,
+    get_cached_or_fetch,
+    http_error_message,
+    load_cookies,
+)
 from toml_edit import read_secret_lines
 
 
@@ -55,8 +61,9 @@ def load_copilot_config(config_path: Path | None = None) -> dict:
 
 class CopilotHTTPError(RuntimeError):
     """Raised for HTTP errors from the GitHub API, carrying the numeric status code."""
-    def __init__(self, code: int, body: str) -> None:
-        super().__init__(f"HTTP {code}: {body}")
+    def __init__(self, code: int, service: str = "GitHub") -> None:
+        # The response body is not included: it can echo the token.
+        super().__init__(http_error_message(code, service))
         self.code = code
 
 
@@ -75,8 +82,7 @@ def _github_get(url: str, token: str) -> dict | list:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        body = e.read().decode()
-        raise CopilotHTTPError(e.code, body) from e
+        raise CopilotHTTPError(e.code) from e
     except urllib.error.URLError as e:
         raise RuntimeError(f"Network error: {e.reason}") from e
 
@@ -220,7 +226,10 @@ def get_copilot_usage(token: str | None, browsers: list[str] | None = None) -> d
         data = fetch_browser()
         if isinstance(data, dict) and not _extract_copilot_identity(data):
             data = get_cached_or_fetch(
-                browser_cache, lambda: _fetch_copilot_usage_from_browser(browsers), ttl=0
+                browser_cache,
+                lambda: _fetch_copilot_usage_from_browser(browsers),
+                ttl=0,
+                policy_ttl=CACHE_TTL,
             )
         return data
 
@@ -238,6 +247,7 @@ def get_copilot_usage(token: str | None, browsers: list[str] | None = None) -> d
             if token
             else (lambda: _fetch_copilot_usage_from_browser(browsers)),
             ttl=0,
+            policy_ttl=CACHE_TTL,
         )
     return data
 

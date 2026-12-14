@@ -7,7 +7,14 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 
-from common import format_eta, get_cached_or_fetch
+from common import (
+    format_eta,
+    get_cached_or_fetch,
+    http_error_message,
+    redact_known_secret,
+    redact_known_secret_json,
+    redact_secrets,
+)
 from toml_edit import read_secret_lines
 from providers.metrics import TOKEN_LIMIT_TYPES
 
@@ -62,18 +69,24 @@ def _api_get(url: str, token: str) -> dict:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        body = e.read().decode()
-        raise RuntimeError(f"HTTP {e.code}: {body}") from e
+        # Response bodies can echo credentials; keep status and reason only.
+        raise RuntimeError(http_error_message(e.code, "Z.ai")) from e
     except urllib.error.URLError as e:
         raise RuntimeError(f"Network error: {e.reason}") from e
 
 
 def _fetch_zai_quota_uncached(token: str) -> dict:
     data = _api_get(QUOTA_URL, token)
+    # Remove the configured credential from every response string before the
+    # payload is cached or any field is formatted into a plan or label.
+    scrubbed = redact_known_secret_json(data, token)
+    data = scrubbed if isinstance(scrubbed, dict) else {}
 
     if not data.get("success"):
         msg = data.get("msg", "Unknown error")
-        raise RuntimeError(f"API error: {msg}")
+        raise RuntimeError(
+            redact_known_secret(redact_secrets(f"API error: {msg}"), token)
+        )
 
     payload = data.get("data")
     limits = payload.get("limits") if isinstance(payload, dict) else None
@@ -110,7 +123,7 @@ def _fetch_zai_quota_uncached(token: str) -> dict:
 
 
 def get_zai_quota(token: str) -> dict:
-    return get_cached_or_fetch(
+    data = get_cached_or_fetch(
         # v2 preserves all Coding Plan windows instead of collapsing every
         # token-limit window into one item.  Use a new cache key so stale normalized
         # v1 payloads cannot keep the quota table stale after upgrading.
@@ -118,6 +131,10 @@ def get_zai_quota(token: str) -> dict:
         lambda: _fetch_zai_quota_uncached(token),
         ttl=120,
     )
+    # Caches written before the scrub, or by an older version, still hold the
+    # credential: remove it again on every read.
+    scrubbed = redact_known_secret_json(data, token)
+    return scrubbed if isinstance(scrubbed, dict) else {}
 
 
 # ==================== Helpers ====================

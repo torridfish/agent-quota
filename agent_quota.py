@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
+import signal
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -24,7 +28,7 @@ from rich.text import Text
 
 import common
 import toml_edit
-from common import format_eta, parse_window_direct, parse_window_percent
+from common import format_eta, parse_window_direct, parse_window_percent, redact_secrets
 from providers.metrics import (
     TOKEN_LIMIT_TYPES,
     Metric,
@@ -254,6 +258,16 @@ class ProviderStatus:
     metrics: list[Metric] = field(default_factory=list)
     error: str = ""
     workspace_id: str = ""
+    # The provider's normalized identity block (plan, user, workspace_id,
+    # key_fingerprint, ...), kept verbatim so external panels can match cards
+    # by the same ids the GNOME popup uses. Empty when the provider reports
+    # no identity, including a fetch that failed outright. Only whitelisted
+    # fields are exported (see _exported_identity).
+    identity: dict = field(default_factory=dict)
+    # The cache file this card's data came from, with its real TTL, recorded
+    # by common.get_cached_or_fetch on the fetch thread. None when the fetch
+    # failed before reading or writing any cache.
+    cache: common.CacheEvent | None = None
     # True for one card of a saved multi-account provider (Codex accounts in
     # codex.conf, OpenCode Go keys in go.conf); a workspace card of the
     # browser sign-in has workspace_id set but account False.
@@ -352,11 +366,18 @@ def _remaining_value(limit: dict, pct: float) -> str:
     total = limit.get("usage")
     remaining = limit.get("remaining")
     if remaining is None and current is not None and total is not None:
-        remaining = max(0.0, float(total) - float(current))
+        remaining = max(
+            0.0,
+            common.finite_number(total, "usage")
+            - common.finite_number(current, "currentValue"),
+        )
     if remaining is not None and total is not None:
-        return f"{float(remaining):g} / {float(total):g}"
+        return (
+            f"{common.finite_number(remaining, 'remaining'):g} / "
+            f"{common.finite_number(total, 'usage'):g}"
+        )
     if remaining is not None:
-        return f"{float(remaining):g} left"
+        return f"{common.finite_number(remaining, 'remaining'):g} left"
     return f"{pct:.0f}%"
 
 
@@ -394,7 +415,9 @@ def _adapt_zai(raw: dict) -> list[Metric]:
     # must not blank the provider.
     labels_seen: dict[str, int] = {}
     for limit in sorted((item for item in limits if isinstance(item, dict)), key=order):
-        used_pct = float(limit.get("percentage", 0))
+        used_pct = common.finite_number(
+            limit.get("percentage", 0), "percentage"
+        )
         pct = max(0.0, min(100.0, 100.0 - used_pct))
         limit_type = limit.get("type")
         unit = limit.get("unit")
@@ -651,10 +674,13 @@ def _adapt_deepseek(raw: dict) -> list[Metric]:
     balances = raw.get("balances") or []
     metrics: list[Metric] = []
     for item in balances:
-        currency = str(item.get("currency") or "?")
-        total = str(item.get("total_balance") or "0")
-        granted = str(item.get("granted_balance") or "0")
-        topped_up = str(item.get("topped_up_balance") or "0")
+        currency = _currency_text(item.get("currency"))
+        # Balances are decimals. Anything else (a malformed response, or a
+        # credential echoed into the field) renders as 0, so it never reaches
+        # the table or the state file.
+        total = _balance_text(item.get("total_balance"))
+        granted = _balance_text(item.get("granted_balance"))
+        topped_up = _balance_text(item.get("topped_up_balance"))
         metrics.append(
             Metric(
                 currency,
@@ -664,6 +690,20 @@ def _adapt_deepseek(raw: dict) -> list[Metric]:
             )
         )
     return metrics
+
+
+def _currency_text(value: object) -> str:
+    """A currency code, or "?" for anything that is not a short code."""
+    text = value.strip() if isinstance(value, str) else ""
+    if text.isalpha() and text.isupper() and 2 <= len(text) <= 5:
+        return text
+    return "?"
+
+
+def _balance_text(value: object) -> str:
+    """A balance field as a decimal string, or "0" when it is not finite."""
+    text = common.decimal_text(value)
+    return "0" if text is None else text
 
 
 # ===== Fetchers (lazy import so a missing optional dep doesn't kill the whole tool) =====
@@ -1795,31 +1835,65 @@ def _classify(exc: Exception) -> str:
 # ===== Fetch orchestration =====
 
 
+def _select_cache_event(
+    key: str, events: list[common.CacheEvent]
+) -> common.CacheEvent | None:
+    """Pick the cache file that fed this provider card.
+
+    A provider fetch can touch several caches: Copilot reads `copilot_user`
+    (username metadata, one-hour lifetime) before its usage cache. Events from
+    the same provider are filtered by name; the last one is the data the card
+    renders. Auxiliary `*_user` caches are excluded.
+    """
+    candidates = [
+        event
+        for event in events
+        if not event.name.endswith("_user")
+        and (
+            event.name == key
+            or event.name.startswith(key + ":")
+            or event.name.startswith(key + "_")
+            or event.name.startswith(key + "-")
+        )
+    ]
+    return candidates[-1] if candidates else None
+
+
 def fetch_one(
     key: str, prov: _Provider, browsers: list[str] | None
 ) -> list[ProviderStatus]:
+    # Drop events from any earlier synchronous fetch on this thread, so this
+    # card can only report a cache its own fetch touched.
+    common.take_cache_events()
     status = ProviderStatus(key=key, name=prov.name, mode=prov.mode)
     try:
         raw = prov.fetch(browsers)
     except Exception as exc:
+        # Nothing usable came back, so any cache event from this thread is not
+        # the card's data source.
+        common.take_cache_events()
         status.state = _classify(exc)
-        status.error = str(exc).splitlines()[0][:120]
+        status.error = redact_secrets(str(exc).splitlines()[0])[:120]
         return [status]
 
+    cache_event = _select_cache_event(key, common.take_cache_events())
     raw_items = raw if isinstance(raw, list) else [raw]
     statuses: list[ProviderStatus] = []
     for raw_item in raw_items:
         item_status = ProviderStatus(key=key, name=prov.name, mode=prov.mode)
+        item_status.cache = cache_event
         raw_error = raw_item.get("_error") if isinstance(raw_item, dict) else None
         if isinstance(raw_error, dict):
             # One account failed while the others answered: keep its card and
             # show the reason instead of dropping it from the list.
             message = str(raw_error.get("message") or "fetch failed")
             item_status.state = _classify(RuntimeError(message))
-            item_status.error = message.splitlines()[0][:120]
+            item_status.error = redact_secrets(message.splitlines()[0])[:120]
             identity = raw_item.get("identity") or {}
             item_status.workspace_id = str(identity.get("workspace_id") or "")
-            item_status.account = bool(identity.get("account"))
+            if isinstance(identity, dict):
+                item_status.identity = dict(identity)
+                item_status.account = bool(identity.get("account"))
             item_status.source = str(
                 raw_item.get("source") or identity.get("source") or ""
             )
@@ -1834,7 +1908,9 @@ def fetch_one(
             if isinstance(raw_item, dict):
                 identity = raw_item.get("identity") or {}
                 item_status.workspace_id = str(identity.get("workspace_id") or "")
-                item_status.account = bool(identity.get("account"))
+                if isinstance(identity, dict):
+                    item_status.identity = dict(identity)
+                    item_status.account = bool(identity.get("account"))
                 item_status.source = str(
                     raw_item.get("source")
                     or identity.get("source")
@@ -1853,7 +1929,7 @@ def fetch_one(
                 item_status.user = prov.user(raw_item)
         except Exception as exc:
             item_status.state = "net_err"
-            item_status.error = f"adapter: {exc}"
+            item_status.error = redact_secrets(f"adapter: {exc}")[:120]
         statuses.append(item_status)
 
     return statuses
@@ -2356,52 +2432,342 @@ def render_tables(statuses: list[ProviderStatus], *, show_user: bool = True):
     return Group(*tables)
 
 
+# Version of the machine-readable payload contract (see docs/state-file.md).
+# Bump when a field changes meaning so external panels can detect the break.
+STATE_SCHEMA_VERSION = 1
+
+
+# Fields an identity block may export. Provider identity dicts are built by
+# each adapter; copying them wholesale would make the payload's safety depend
+# on every provider never adding a secret, so the contract names its fields.
+_EXPORTED_IDENTITY_FIELDS = (
+    "plan",
+    "team_name",
+    "organization_id",
+    "organization_billing_type",
+    "organization_rate_tier",
+    "user_name",
+    "account_name",
+    "account_id",
+    "source",
+    "workspace_id",
+    "key_fingerprint",
+    "account_title",
+    "account",
+)
+
+
+def _exported_identity(identity: Mapping[str, object]) -> dict[str, object]:
+    """Whitelisted, redacted identity fields safe for the state file.
+
+    `account` is a boolean flag (a saved multi-account card) and is kept as a
+    boolean; every other exported field is a redacted string.
+    """
+    exported: dict[str, object] = {}
+    for field in _EXPORTED_IDENTITY_FIELDS:
+        value = identity.get(field)
+        if field == "account":
+            if isinstance(value, bool):
+                exported[field] = value
+        elif isinstance(value, str):
+            exported[field] = redact_secrets(value)
+    return exported
+
+
+def _freshness_json(
+    event: common.CacheEvent | None, now: float | None = None
+) -> dict | None:
+    """Freshness of the cache file that fed a card, as a JSON-safe record.
+
+    `ttl_seconds` is the TTL the fetch actually applied (Gemini, OpenCode Go,
+    OpenCode Zen: 120; a Go entry with errors: 15), so a panel never marks
+    valid data stale. `None` means the fetch used no cache file at all.
+    """
+    if event is None:
+        return None
+    current = time.time() if now is None else now
+    age = max(0.0, current - event.mtime)
+    return {
+        "file": event.path.name,
+        "updated_at": datetime.fromtimestamp(event.mtime, timezone.utc).isoformat(),
+        "age_seconds": round(age, 3),
+        "ttl_seconds": event.ttl,
+        "stale": age >= event.ttl,
+    }
+
+
 def _status_json(statuses: list[ProviderStatus]) -> dict:
     """Return a stable, dependency-free representation for desktop clients.
 
     Every metric carries its severity (`state`) and its normalized remaining
     percent, and the payload repeats the resolved thresholds in `display`, so
     a client never has to re-derive the polarity or the rules.
+
+    `generated_at` (and its historical alias `updated_at`) is when this payload
+    was built, not when the data was fetched; per-card `freshness` carries the
+    underlying cache timestamps.
     """
     warning, critical = display_thresholds()
     thresholds = (warning, critical)
-    return {
-        "updated_at": datetime.now(timezone.utc).isoformat(),
+    generated_at = datetime.now(timezone.utc).isoformat()
+    payload = {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "generated_at": generated_at,
+        "updated_at": generated_at,  # historical alias for generated_at
         "display": {
             "warning_threshold": warning,
             "critical_threshold": critical,
         },
         "statuses": [
-            {
-                "key": status.key,
-                "name": status.name,
-                "mode": status.mode,
-                "plan": status.plan,
-                "user": status.user,
-                "source": status.source,
-                "workspace_id": status.workspace_id,
-                "account": getattr(status, "account", False),
-                "state": status.state,
-                "error": status.error,
-                "metrics": [
-                    {
-                        "label": metric.label,
-                        "value": metric.value,
-                        "pct": metric.pct,
-                        "state": metric_state(metric.pct, metric.is_remaining, thresholds),
-                        "remaining": remaining_percent(metric.pct, metric.is_remaining),
-                        "reset": metric.reset,
-                        "is_remaining": metric.is_remaining,
-                        "muted": metric.muted,
-                        "insufficient": metric.insufficient,
-                        "pool": metric.pool,
-                    }
-                    for metric in status.metrics
-                ],
-            }
-            for status in statuses
+            _status_card(status, thresholds) for status in statuses
         ],
     }
+    # Final pass over every string in the payload, including metric text a
+    # provider formatted from response data. Card fields are redacted above as
+    # well; this makes the guarantee independent of future field additions.
+    return _redact_json(payload)  # type: ignore[return-value]
+
+
+def _text(value: object) -> str:
+    """A provider-supplied text field coerced to str, then redacted."""
+    return redact_secrets(value if isinstance(value, str) else str(value))
+
+
+def _metric_pct(value: object) -> float | None:
+    """A provider-supplied percentage as a finite float, or None."""
+    if value is None:
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # float() accepts "NaN", "Infinity" and "1e999"; none is a JSON number.
+    return number if math.isfinite(number) else None
+
+
+def _redact_json(value: object) -> object:
+    """Redact every string in a JSON-shaped value, recursively."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, list):
+        return [_redact_json(item) for item in value]
+    if isinstance(value, dict):
+        return {_text(key): _redact_json(item) for key, item in value.items()}
+    return value
+
+
+def _status_card(status: ProviderStatus, thresholds: tuple[int, int]) -> dict:
+    """One provider card. Every text field passes through redact_secrets."""
+    identity = _exported_identity(getattr(status, "identity", None) or {})
+    metrics = []
+    for metric in status.metrics:
+        # A malformed (or hostile) percentage is treated as "no percentage"
+        # instead of letting float() raise or escape into the payload.
+        pct = _metric_pct(metric.pct)
+        metrics.append(
+            {
+                "label": _text(metric.label),
+                "value": _text(metric.value),
+                "pct": pct,
+                "state": metric_state(pct, metric.is_remaining, thresholds),
+                "remaining": remaining_percent(pct, metric.is_remaining),
+                "reset": _text(metric.reset),
+                "is_remaining": metric.is_remaining,
+                "muted": metric.muted,
+                "insufficient": metric.insufficient,
+                "pool": _text(metric.pool),
+            }
+        )
+    return {
+        "key": _text(status.key),
+        "name": _text(status.name),
+        "mode": _text(status.mode),
+        "plan": _text(status.plan),
+        "user": _text(status.user),
+        "source": _text(status.source),
+        "workspace_id": _text(status.workspace_id),
+        "identity": identity,
+        "account_id": identity.get("account_id", ""),
+        "key_fingerprint": identity.get("key_fingerprint", ""),
+        "account": bool(getattr(status, "account", False)),
+        "state": _text(status.state),
+        "error": _text(status.error),
+        "freshness": _freshness_json(getattr(status, "cache", None)),
+        "metrics": metrics,
+    }
+
+
+# ===== State file (DE-neutral panel integration) =====
+
+
+class StateWriteError(Exception):
+    """The state file could not be written; `str` names the path and the reason."""
+
+
+def _state_target(path: str | os.PathLike) -> Path:
+    """The state path as a writable file target, or a controlled error.
+
+    `.` and `/` have an empty name and would otherwise raise a bare ValueError
+    from `Path.with_name` before the CLI's error handling runs.
+    """
+    target = Path(path).expanduser()
+    if not target.name:
+        raise StateWriteError(
+            f"{target}: not a state file path (is it a directory?)"
+        )
+    return target
+
+
+def write_state_file(path: str | os.PathLike, payload: dict) -> None:
+    """Atomically write `payload` as JSON to `path`.
+
+    The payload is written to a temp file in the target directory and renamed
+    over the target. A reader therefore always sees either the previous file or
+    the new one in full, never a partial write, even while `--interval` mode
+    rewrites the file every few seconds. The file is created with 0600 because
+    the payload carries account identities (plan, user email, fingerprints).
+    Raises StateWriteError when the target is unwritable; the temp file is
+    removed and the previous file, if any, stays intact.
+    """
+    target = _state_target(path)
+    directory = target.parent if str(target.parent) else Path(".")
+    temp_name: str | None = None
+    try:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # mkstemp below re-raises a clearer error for the same problem
+        fd, temp_name = tempfile.mkstemp(
+            dir=directory, prefix=f".{target.name}.", suffix=".tmp"
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, target)
+        temp_name = None
+        # Persist the rename itself, so a crash right after a write cannot
+        # resurrect the previous file on reboot. Best effort: some filesystems
+        # refuse to fsync a directory fd.
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except OSError as exc:
+        raise StateWriteError(f"{target}: {exc.strerror or exc}") from exc
+    finally:
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+
+
+@contextmanager
+def state_writer_lock(path: str | os.PathLike) -> Iterator[None]:
+    """Hold an exclusive advisory lock next to the state file.
+
+    Two writers would otherwise race and an older snapshot could replace a
+    newer one. The lock file (`<state>.lock`) stays on disk after release:
+    unlinking it would let a third process lock a new inode while another
+    still holds the old one. Refuses immediately with StateWriteError when
+    another writer holds the lock.
+    """
+    target = _state_target(path)
+    lock_path = target.with_name(target.name + ".lock")
+    directory = target.parent if str(target.parent) else Path(".")
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass  # os.open below reports the same problem with the lock path
+    try:
+        # POSIX-only module: import it where the lock is used, so CLI commands
+        # that never write a state file keep working on non-POSIX platforms.
+        import fcntl
+    except ImportError as exc:
+        raise StateWriteError(
+            "state file locking is not supported on this platform"
+        ) from exc
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise StateWriteError(f"{lock_path}: {exc.strerror or exc}") from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise StateWriteError(
+                f"{target}: another agent-quota writer holds {lock_path}"
+            ) from exc
+        yield
+    finally:
+        os.close(fd)  # releases the flock
+
+
+def run_state_loop(
+    path: str | os.PathLike,
+    providers: dict[str, _Provider],
+    browsers: list[str] | None,
+    provider_browsers: dict[str, list[str]] | None,
+    interval: int,
+    stop: Callable[[], bool] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> int:
+    """Fetch and rewrite the state file on a fixed cadence until stopped.
+
+    Rounds are scheduled against a monotonic deadline, so a slow fetch does not
+    push every later round back (`interval` is the start-to-start spacing, not
+    a sleep after work). A round that overruns one or more deadlines skips the
+    missed slots instead of bursting to catch up. `stop`, `clock` and `sleeper`
+    are injection points for tests; without them the loop runs until SIGINT or
+    SIGTERM (Ctrl+C, `systemctl stop`, ...) and sleeps with `time.sleep`.
+
+    A single writer holds `state_writer_lock` for the whole loop; a second
+    instance raises StateWriteError before touching the file. A failed write is
+    reported once on stderr and retried on the next round, so a full disk or a
+    moved mount does not end the daemon.
+    """
+    try:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    except ValueError:  # not the main thread (tests); the caller owns signals
+        pass
+    interval = max(1, interval)
+    with state_writer_lock(path):
+        warned = False
+        next_at = clock()
+        try:
+            while stop is None or not stop():
+                # The settings page can retune the shared [display] thresholds
+                # between rounds; re-read them so a long loop follows.
+                reset_display_thresholds()
+                statuses = fetch_all(providers, browsers, provider_browsers)
+                try:
+                    write_state_file(path, _status_json(statuses))
+                    warned = False
+                except StateWriteError as exc:
+                    if not warned:
+                        sys.stderr.write(
+                            f"agent-quota: cannot write state file: {exc}\n"
+                        )
+                        warned = True
+                next_at += interval
+                now = clock()
+                if next_at < now:
+                    missed = int((now - next_at) // interval) + 1
+                    next_at += missed * interval
+                if stop is not None and stop():
+                    break
+                sleeper(max(0.0, next_at - clock()))
+        except KeyboardInterrupt:
+            pass
+    return 0
 
 
 # ===== Main =====
@@ -2456,6 +2822,19 @@ def main() -> int:
         action="store_true",
         help="Emit machine-readable JSON instead of terminal tables (for desktop integrations).",
     )
+    parser.add_argument(
+        "--write-state",
+        metavar="PATH",
+        help="Write the same JSON payload to PATH (atomically) instead of terminal tables. "
+        "Combine with --interval to keep rewriting it for panel widgets.",
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        metavar="SECS",
+        help="With --write-state: refetch and rewrite the file every SECS seconds "
+        "(minimum 1) until interrupted.",
+    )
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("setup", help="Pick which providers to enable (writes config.toml).")
 
@@ -2463,6 +2842,16 @@ def main() -> int:
 
     if args.json and args.watch is not None:
         parser.error("--json cannot be combined with --watch")
+    if args.write_state is not None and args.json:
+        parser.error("--write-state cannot be combined with --json")
+    if args.write_state is not None and args.watch is not None:
+        parser.error("--write-state cannot be combined with --watch")
+    if args.write_state is not None and args.command:
+        parser.error("--write-state cannot be combined with a subcommand")
+    if args.interval is not None and args.write_state is None:
+        parser.error("--interval requires --write-state")
+    if args.interval is not None and args.interval < 1:
+        parser.error("--interval must be at least 1 second")
 
     if args.command == "setup":
         return run_setup()
@@ -2493,13 +2882,43 @@ def main() -> int:
     console = Console()
     browsers = args.browser
 
-    if args.watch is None:
+    if args.watch is None and args.write_state is None:
         statuses = fetch_all(providers, browsers, provider_browsers)
         if args.json:
-            print(json.dumps(_status_json(statuses), ensure_ascii=False))
+            print(
+                json.dumps(
+                    _status_json(statuses), ensure_ascii=False, allow_nan=False
+                )
+            )
             return 0 if all(s.state == "ok" for s in statuses) else 1
         console.print(render_tables(statuses, show_user=show_user))
         return 0 if all(s.state == "ok" for s in statuses) else 1
+
+    if args.write_state is not None:
+        # Provider problems stay inside the payload (state/error fields); the
+        # exit code only answers whether the state file itself was written, so
+        # a panel treats "auth expired" as data, not as a dead daemon.
+        if args.interval is None:
+            try:
+                # Lock before fetching, so two one-shot runs do not both spend
+                # a fetch round and then race on the rename.
+                with state_writer_lock(args.write_state):
+                    statuses = fetch_all(providers, browsers, provider_browsers)
+                    write_state_file(args.write_state, _status_json(statuses))
+            except StateWriteError as exc:
+                sys.stderr.write(f"agent-quota: cannot write state file: {exc}\n")
+                return 2
+            return 0
+        # The loop holds the lock and reports/retries failed writes on its own;
+        # only SIGINT and SIGTERM end it, and both exit 0. A competing writer
+        # refuses to start with exit 2.
+        try:
+            return run_state_loop(
+                args.write_state, providers, browsers, provider_browsers, args.interval
+            )
+        except StateWriteError as exc:
+            sys.stderr.write(f"agent-quota: cannot write state file: {exc}\n")
+            return 2
 
     interval = max(1, args.watch)
     try:

@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from common import get_cached_or_fetch
+from common import get_cached_or_fetch, http_error_message
 from toml_edit import read_secret_lines
 
 
@@ -48,8 +48,8 @@ def _api_get(url: str, token: str) -> dict:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        body = e.read().decode()
-        raise RuntimeError(f"HTTP {e.code}: {body}") from e
+        # Response bodies can echo credentials; keep status and reason only.
+        raise RuntimeError(http_error_message(e.code, "DeepSeek")) from e
     except urllib.error.URLError as e:
         raise RuntimeError(f"Network error: {e.reason}") from e
 

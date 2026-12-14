@@ -390,8 +390,11 @@ class ClaudeFetchTests(unittest.TestCase):
         ) as fetch:
             self.assertEqual(claude.get_claude_usage(), fresh)
         self.assertEqual(
-            [call.kwargs["ttl"] for call in fetch.call_args_list],
-            [claude.CACHE_TTL, 0],
+            [
+                (call.kwargs["ttl"], call.kwargs.get("policy_ttl"))
+                for call in fetch.call_args_list
+            ],
+            [(claude.CACHE_TTL, None), (0, claude.CACHE_TTL)],
         )
 
     def test_replaced_key_invalidates_the_cache(self) -> None:
@@ -412,8 +415,11 @@ class ClaudeFetchTests(unittest.TestCase):
         ) as fetch:
             claude.get_claude_usage()
         self.assertEqual(
-            [call.kwargs["ttl"] for call in fetch.call_args_list],
-            [claude.CACHE_TTL, 0],
+            [
+                (call.kwargs["ttl"], call.kwargs.get("policy_ttl"))
+                for call in fetch.call_args_list
+            ],
+            [(claude.CACHE_TTL, None), (0, claude.CACHE_TTL)],
         )
 
 

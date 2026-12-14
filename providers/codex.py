@@ -21,6 +21,7 @@ from codex_accounts import (
     refresh_saved_account,
 )
 from common import (
+    CACHE_TTL,
     finite_float,
     format_eta,
     get_cached_or_fetch,
@@ -664,7 +665,11 @@ def get_codex_account_usages(accounts: list[dict]) -> list[dict]:
     if not _account_cache_matches(data, expected):
         # Accounts, titles or tokens changed since the cache was written.
         data = get_cached_or_fetch(
-            ACCOUNTS_CACHE_NAME, fetch, ttl=0, ttl_for=_account_ttl_for
+            ACCOUNTS_CACHE_NAME,
+            fetch,
+            ttl=0,
+            ttl_for=_account_ttl_for,
+            policy_ttl=ACCOUNTS_CACHE_TTL,
         )
     return data
 
@@ -989,7 +994,10 @@ def _get_codex_browser_usages(browsers: list[str] | None = None) -> list[dict]:
         # only workspace/source absence marks an old cache shape. A missing
         # identity plan is a legitimate state and must not refetch every run.
         data = get_cached_or_fetch(
-            cache_name, lambda: _fetch_codex_usages_uncached(browsers), ttl=0
+            cache_name,
+            lambda: _fetch_codex_usages_uncached(browsers),
+            ttl=0,
+            policy_ttl=CACHE_TTL,
         )
     return data
 
