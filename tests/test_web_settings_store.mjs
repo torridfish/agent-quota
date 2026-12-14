@@ -19,7 +19,7 @@ const {previewSetting, previewedSettings, clearPreview, hasPreview} = store;
 // The editor module runs its module-level bookkeeping on import and only
 // touches the DOM inside its render functions, so its pure helpers load here.
 const {createEditHistory} = await import('../gnome-shell-extension/web-settings/edit-history.js');
-const {snapshot, cardWidthControls, cardDisplayTitle, cardTitleEdit, committedCardTitle, layoutExportJson, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
+const {snapshot, cardWidthControls, cardDisplayTitle, cardTitleEdit, cardTitleKeyAction, committedCardTitle, layoutExportJson, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -1975,6 +1975,35 @@ test('Escape restores the latest committed label and cancels without a save', ()
     const edit = cardTitleEdit(saved, 'claude', 'Unfinished');
     assert.equal(edit.changed, true);
     assert.equal(committedCardTitle(edit.layout, 'claude'), 'Unfinished');
+});
+
+test('IME composition keys commit nothing, and the completed text blur writes once', () => {
+    // An IME uses Enter and Escape to confirm or cancel its own composition;
+    // the field must not react to them, whatever key they carry.
+    assert.equal(cardTitleKeyAction({key: 'Enter', isComposing: true}), null);
+    assert.equal(cardTitleKeyAction({key: 'Escape', isComposing: true, keyCode: 0}), null);
+    assert.equal(cardTitleKeyAction({key: 'Enter', isComposing: false, keyCode: 229}), null);
+    assert.equal(cardTitleKeyAction({key: 'Enter', isComposing: false}), 'commit');
+    assert.equal(cardTitleKeyAction({key: 'Escape', isComposing: false}), 'cancel');
+    assert.equal(cardTitleKeyAction({key: 'a', isComposing: false}), null);
+
+    // Reproduction of the reported sequence: 你 is saved, the user composes
+    // 'ni', presses Enter (ignored) and Escape (ignored), then completes the
+    // composition.  The ordinary blur then sees the text is unchanged from the
+    // saved label and writes nothing.
+    const base = {
+        version: 1, columns: 3,
+        providers: [{id: 'claude', gaugeColumns: 1, order: ['5h']}],
+    };
+    const saved = layoutModel.setProviderTitle(base, 'claude', '\u4f60');
+    const blur = cardTitleEdit(saved, 'claude', '\u4f60');
+    assert.equal(blur.changed, false);
+    assert.equal(blur.layout, null, 'a completed composition equal to the saved label saves nothing');
+
+    // A completed composition that does change the text commits once on blur.
+    const changed = cardTitleEdit(saved, 'claude', '\u4f60\u4f60');
+    assert.equal(changed.changed, true);
+    assert.equal(committedCardTitle(changed.layout, 'claude'), '\u4f60\u4f60');
 });
 
 test('planLayoutImport applies positions only and never selects providers', () => {

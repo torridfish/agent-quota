@@ -107,6 +107,22 @@ export function cardTitleEdit(layout, providerId, value) {
 }
 
 /**
+ * The action a label field keydown should take.  Enter and Escape belong to an
+ * active IME composition (they confirm or cancel it), so the editor must leave
+ * them alone until composition ends.  keyCode 229 is the legacy IME signal for
+ * browsers that do not set isComposing on the keydown.
+ */
+export function cardTitleKeyAction(event) {
+    if (!event || event.isComposing || event.keyCode === 229)
+        return null;
+    if (event.key === 'Enter')
+        return 'commit';
+    if (event.key === 'Escape')
+        return 'cancel';
+    return null;
+}
+
+/**
  * `layout` with the labels currently typed in the editor applied.  Export reads
  * this, so a label typed but not yet blurred is still in the downloaded file;
  * an empty field removes the override, like the committed value would.
@@ -1109,10 +1125,11 @@ export function renderLayout(container) {
             input.value = setCardTitle(gridProvider.id, input.value);
         });
         input.addEventListener('keydown', event => {
-            if (event.key === 'Enter') {
+            const action = cardTitleKeyAction(event);
+            if (action === 'commit') {
                 event.preventDefault();
                 input.blur();
-            } else if (event.key === 'Escape') {
+            } else if (action === 'cancel') {
                 // The committed title may have changed since this field was
                 // rendered (Enter commits without a re-render).
                 input.value = committedCardTitle(layout, gridProvider.id);
