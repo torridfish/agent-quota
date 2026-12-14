@@ -34,6 +34,7 @@ spec.loader.exec_module(server)
 # which is also what makes it importable from a checkout.
 toml_edit = importlib.import_module("toml_edit")
 go_accounts = importlib.import_module("go_accounts")
+codex_accounts = importlib.import_module("codex_accounts")
 
 _HOME = tempfile.TemporaryDirectory()
 # The lock directory comes from the home directory (XDG_CACHE_HOME is ignored),
@@ -412,6 +413,133 @@ class GoAccountStoreTests(unittest.TestCase):
             self.assertEqual(store.go_accounts(), [])
             with self.assertRaisesRegex(ValueError, "not a known provider"):
                 store.set_go_accounts([])
+
+
+class CodexAccountStoreTests(unittest.TestCase):
+    def store(self, directory: Path, providers=None) -> "server.SecretStore":
+        return server.SecretStore(
+            providers or [{"id": "codex", "title": "Codex"}], directory
+        )
+
+    def test_add_rename_remove_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = self.store(directory)
+            self.assertEqual(store.codex_accounts(), [])
+            first = codex_accounts.key_fingerprint("r1")
+            second = codex_accounts.key_fingerprint("tok2")
+            self.assertEqual(
+                store.set_codex_accounts(
+                    [{"key": "tok1", "refresh_token": "r1", "title": "Personal"}], []
+                ),
+                [{"index": 1, "title": "Personal", "workspaceId": first}],
+            )
+            self.assertEqual(
+                store.set_codex_accounts([{"index": 1, "title": "Work"}, {"key": "tok2"}],
+                    [{"index": 1, "title": "Personal"}]),
+                [
+                    {"index": 1, "title": "Work", "workspaceId": first},
+                    {"index": 2, "title": "Codex", "workspaceId": second},
+                ],
+            )
+            self.assertEqual(
+                store.codex_accounts(),
+                [
+                    {"index": 1, "title": "Work", "workspaceId": first},
+                    {"index": 2, "title": "Codex", "workspaceId": second},
+                ],
+            )
+            text = (directory / "codex.conf").read_text(encoding="utf-8")
+            self.assertIn("CODEX_ACCESS_TOKEN_1=tok1", text)
+            self.assertIn("CODEX_REFRESH_TOKEN_1=r1", text)
+            self.assertIn("CODEX_ACCESS_TOKEN_2=tok2", text)
+            for account in store.codex_accounts():
+                self.assertNotIn("key", account)
+                self.assertNotIn("tok1", str(account))
+            # A rename keeps the workspace id (the refresh-token fingerprint).
+            self.assertEqual(
+                store.set_codex_accounts(
+                    [{"index": 1, "title": "Home"}, {"index": 2, "title": "Codex"}],
+                    [{"index": 1, "title": "Work"}, {"index": 2, "title": "Codex"}],
+                ),
+                [
+                    {"index": 1, "title": "Home", "workspaceId": first},
+                    {"index": 2, "title": "Codex", "workspaceId": second},
+                ],
+            )
+            self.assertEqual(
+                store.set_codex_accounts([],
+                    [{"index": 1, "title": "Home"}, {"index": 2, "title": "Codex"}]),
+                [],
+            )
+            text = (directory / "codex.conf").read_text(encoding="utf-8")
+            self.assertNotIn("CODEX_ACCESS_TOKEN_1", text)
+            self.assertNotIn("tok1", text)
+            self.assertNotIn("r1", text)
+
+    def test_expected_is_required_and_stale_lists_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "expected must be"):
+                store.set_codex_accounts([{"key": "tok1", "title": "A"}])
+            store.set_codex_accounts([{"key": "tok1", "title": "A"}], [])
+            with self.assertRaisesRegex(ValueError, "expected must be"):
+                store.set_codex_accounts([{"index": 1, "title": "B"}])
+            with self.assertRaisesRegex(ValueError, "changed since the page loaded"):
+                store.set_codex_accounts(
+                    [{"index": 1, "title": "C"}], [{"index": 1, "title": "Other"}]
+                )
+
+    def test_new_account_needs_a_token_and_titles_are_limited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "access token must be a string"):
+                store.set_codex_accounts([{"title": "Work"}], [])
+            with self.assertRaisesRegex(ValueError, "needs an access token"):
+                store.set_codex_accounts([{"key": "  "}], [])
+            with self.assertRaisesRegex(ValueError, r"new account: .*longer than"):
+                store.set_codex_accounts([{"key": "t", "title": "x" * 41}], [])
+            with self.assertRaisesRegex(ValueError, r"new account: .*printable"):
+                store.set_codex_accounts([{"key": "t", "title": "a\nb"}], [])
+
+    def test_a_rejected_title_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = self.store(directory)
+            store.set_codex_accounts([{"key": "tok1", "title": "ok"}], [])
+            before = (directory / "codex.conf").read_text(encoding="utf-8")
+            with self.assertRaises(ValueError):
+                store.set_codex_accounts(
+                    [{"index": 1, "title": "ok"}, {"key": "tok2", "title": "a\u2028b"}],
+                    [{"index": 1, "title": "ok"}],
+                )
+            self.assertEqual((directory / "codex.conf").read_text(encoding="utf-8"), before)
+
+    def test_the_provider_reads_what_the_page_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp))
+            store.set_codex_accounts([{"key": "tok1", "title": "Work"}], [])
+            accounts = codex_accounts.load_saved_accounts(Path(tmp) / "codex.conf")
+        self.assertEqual(accounts[0]["key"], "tok1")
+        self.assertEqual(accounts[0]["title"], "Work")
+
+    def test_provider_without_codex_has_no_accounts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.store(Path(tmp), providers=[{"id": "zai"}])
+            self.assertEqual(store.codex_accounts(), [])
+            with self.assertRaisesRegex(ValueError, "not a known provider"):
+                store.set_codex_accounts([])
+
+    def test_unreadable_file_is_not_overwritten(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            path.write_bytes(b"# \xff\nCODEX_ACCESS_TOKEN_1=tok\n")
+            store = self.store(Path(tmp))
+            with self.assertRaises(server.CredentialFileError):
+                store.codex_accounts()
+            with self.assertRaises(server.CredentialFileError):
+                store.set_codex_accounts([], [])
+            self.assertEqual(path.read_bytes(), b"# \xff\nCODEX_ACCESS_TOKEN_1=tok\n")
 
 
 class GeminiLabelStoreTests(unittest.TestCase):
@@ -3391,7 +3519,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 11)
+        self.assertEqual(server.SERVER_VERSION, 12)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)

@@ -73,6 +73,11 @@ from go_accounts import (  # noqa: E402
     load_saved_accounts,
     update_go_accounts,
 )
+from codex_accounts import (  # noqa: E402
+    layout_accounts as codex_layout_accounts,
+    load_saved_accounts as load_codex_saved_accounts,
+    update_codex_accounts,
+)
 
 GIO_IMPORT_ERROR: Exception | None = None
 try:
@@ -95,8 +100,9 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # shared /reset-display.js preview asset, the goAccounts state plus
 # /api/go-accounts endpoint, and the goAccounts workspaceId plus the
 # hidden-accounts setting, the geminiLabels state plus /api/gemini-labels,
-# and the per-card custom title in popup-layout.
-SERVER_VERSION = 11
+# the per-card custom title in popup-layout, and the codexAccounts state plus
+# /api/codex-accounts endpoint.
+SERVER_VERSION = 12
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -520,6 +526,48 @@ class SecretStore:
             ensure_private_dir(self.directory)
             try:
                 return update_go_accounts(entries, expected, self._go_path())
+            except SecretFileUnreadable as error:
+                raise CredentialFileError(str(error)) from error
+
+
+    def _codex_path(self) -> Path:
+        return self._file("codex")
+
+    def codex_accounts(self) -> list[dict]:
+        """Saved Codex accounts, titles and layout workspace ids resolved,
+        tokens never included."""
+        if "codex" not in self.by_id:
+            return []
+        try:
+            accounts = load_codex_saved_accounts(self._codex_path())
+        except (OSError, UnicodeDecodeError) as error:
+            raise CredentialFileError(
+                f"{self._codex_path()} could not be read: {error}"
+            ) from error
+        return codex_layout_accounts(accounts)
+
+    def set_codex_accounts(self, entries: object, expected: object = None) -> list[dict]:
+        """Replace the saved Codex account list.
+
+        Each entry keeps an existing account by ``index`` (with a new title),
+        or adds one with a new access ``key`` (plus its optional
+        ``refresh_token`` and ``account_id``).  Accounts not listed are
+        removed, and their lines are deleted from codex.conf.  An empty list
+        reverts the provider to the browser-cookie sign-in.  Tokens are never
+        returned.
+
+        ``expected`` is the account list the page rendered (index and title).
+        When it no longer matches the file, the request is refused instead of
+        applying an index-based edit to a different account.  The merge runs
+        inside the credential-file lock, so a concurrent CLI write cannot be
+        overwritten by a stale read.
+        """
+        if "codex" not in self.by_id:
+            raise ValueError("codex is not a known provider")
+        with WRITE_LOCK:
+            ensure_private_dir(self.directory)
+            try:
+                return update_codex_accounts(entries, expected, self._codex_path())
             except SecretFileUnreadable as error:
                 raise CredentialFileError(str(error)) from error
 
@@ -1377,15 +1425,23 @@ class App:
             data, problem = self._read_config()
             config_error = self._classify_config_error(data is not None or problem is not None, problem)
         try:
-            # /api/go-accounts writes under WRITE_LOCK; taking it here keeps this
-            # snapshot from returning the list just before such a write lands.
-            # (The page also drops reads older than its own save, see store.js.)
+            # /api/go-accounts and /api/codex-accounts write under WRITE_LOCK;
+            # taking it here keeps this snapshot from returning the list just
+            # before such a write lands.  (The page also drops reads older
+            # than its own save, see store.js.)
             with WRITE_LOCK:
                 go_accounts = self.secrets.go_accounts()
             go_accounts_error = None
         except CredentialFileError as error:
             go_accounts = []
             go_accounts_error = str(error)
+        try:
+            with WRITE_LOCK:
+                codex_accounts = self.secrets.codex_accounts()
+            codex_accounts_error = None
+        except CredentialFileError as error:
+            codex_accounts = []
+            codex_accounts_error = str(error)
         return {
             "version": SERVER_VERSION,
             "settings": values,
@@ -1399,6 +1455,8 @@ class App:
             },
             "goAccounts": go_accounts,
             "goAccountsError": go_accounts_error,
+            "codexAccounts": codex_accounts,
+            "codexAccountsError": codex_accounts_error,
             "geminiLabels": self.secrets.gemini_labels(),
             "metricOptions": metric_options(values.get("metric-options", [])),
             "topbarMetricOptions": topbar_metric_options(values.get("topbar-metric-options", [])),
@@ -1765,6 +1823,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if route == "/api/go-accounts":
                 accounts = self.app.secrets.set_go_accounts(
+                    payload.get("accounts"), payload.get("expected")
+                )
+                self._json(HTTPStatus.OK, {"accounts": accounts})
+                return
+            if route == "/api/codex-accounts":
+                accounts = self.app.secrets.set_codex_accounts(
                     payload.get("accounts"), payload.get("expected")
                 )
                 self._json(HTTPStatus.OK, {"accounts": accounts})
