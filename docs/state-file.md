@@ -155,13 +155,16 @@ Field notes:
   `error` carries a short reason. Provider errors never remove the card.
   Providers do not copy HTTP response bodies into errors: an HTTP failure is
   reported as its status and standard reason (`HTTP 401 Unauthorized
-  (OpenRouter)`), and a provider that formats server-supplied data into a
-  message removes the credential it holds. Error text then passes through
-  `redact_secrets` as a second line of defense: bearer tokens, quoted JSON
-  values, query parameters (`?key=`, `?token=`), whole Cookie headers with
-  several assignments, short labelled values, and well-known credential
-  shapes (`sk-...`, GitHub tokens, Google API keys, JWTs) become
-  `[redacted]`, so a rejected credential cannot reach the file.
+  (OpenRouter)`), and numeric conversion errors name the field only
+  (`API error: total_credits is not a finite number`), never the raw value.
+  A provider that formats server-supplied data into a message removes the
+  credential it holds. Error text then passes through `redact_secrets` as a
+  second line of defense: bearer tokens, quoted values (including embedded
+  spaces, `#`, and escaped characters), query parameters (`?key=`,
+  `?token=`), whole Authorization and Cookie headers with several
+  assignments, short labelled values, and well-known credential shapes
+  (`sk-...`, GitHub tokens, Google API keys, JWTs) become `[redacted]`, so a
+  rejected credential cannot reach the file.
 - `freshness`: the cache file the fetch actually used, reported as `file`,
   `updated_at` (ISO 8601 mtime) and `age_seconds`, with `stale` true once
   `age_seconds` reaches `ttl_seconds`. `ttl_seconds` is the effective TTL that
@@ -182,8 +185,11 @@ Field notes:
   such a metric carries the amount in `value`.
 - `metrics[].label`, `value`, and `reset`: metric text is provider-supplied
   too, so it is redacted like every other string. Numeric fields are
-  validated: a balance that is not a number renders as `0`, and a malformed
-  percentage becomes `null` instead of escaping into the payload.
+  validated with finite checks: a balance that is not a finite number renders
+  as `0`, valid balances keep their decimal precision (`12345.67` is not
+  rounded), and a malformed or non-finite percentage becomes JSON `null`
+  instead of escaping into the payload. The writer uses `allow_nan=False`, so
+  a non-standard JSON number fails the write rather than reaching the file.
 - `metrics[].reset`: a short human countdown (`4h19′`) as the CLI renders it.
 - No credentials: cookies, API keys, and tokens never appear in the payload.
   Every string in the payload, including metric text and nested identity
