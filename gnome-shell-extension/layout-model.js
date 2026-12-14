@@ -916,23 +916,33 @@ export function expandFailedWorkspaceStatuses(statuses, key, remembered = [], se
  *
  * Pure: returns a new array and never mutates its input.
  */
-export function expandPoolStatuses(statuses, splitKeys = [], poolOptions = []) {
+export function expandPoolStatuses(
+    statuses, splitKeys = [], poolOptions = [], allPoolOptions = poolOptions,
+) {
     const list = statuses ?? [];
     const split = splitKeys instanceof Set ? splitKeys : new Set((splitKeys ?? []).map(String));
     if (!split.size)
         return list;
-    const optionsByKey = new Map();
-    for (const option of poolOptions ?? []) {
-        if (!option || typeof option.key !== 'string' || typeof option.pool !== 'string'
-            || !option.key || !option.pool || !split.has(option.key))
-            continue;
-        let options = optionsByKey.get(option.key);
-        if (!options) {
-            options = [];
-            optionsByKey.set(option.key, options);
+    const collect = source => {
+        const byKey = new Map();
+        for (const option of source ?? []) {
+            if (!option || typeof option.key !== 'string' || typeof option.pool !== 'string'
+                || !option.key || !option.pool || !split.has(option.key))
+                continue;
+            let options = byKey.get(option.key);
+            if (!options) {
+                options = [];
+                byKey.set(option.key, options);
+            }
+            options.push(option);
         }
-        options.push(option);
-    }
+        return byKey;
+    };
+    const optionsByKey = collect(poolOptions);
+    // The complete membership list, hidden pools included, tells an account
+    // whose pools are all hidden apart from an account that has no pool
+    // identity at all.
+    const knownByKey = collect(allPoolOptions);
     const result = [];
     for (const status of list) {
         const key = String(status?.key ?? '');
@@ -941,12 +951,19 @@ export function expandPoolStatuses(statuses, splitKeys = [], poolOptions = []) {
             continue;
         }
         const options = optionsByKey.get(key) ?? [];
+        const workspace = status?.workspace_id ?? '';
         // Pools this status may show.  An account-scoped pool list keeps a
         // card to the account that reports it; with no scoping every pool
         // applies (and the union keeps a status without a workspace id
         // usable).
-        const allowed = poolNamesFor(options, status?.workspace_id ?? '');
+        const allowed = poolNamesFor(options, workspace);
         if (!allowed.length) {
+            // The account has known pools and every one of them is hidden:
+            // it renders no card, and its metrics must not come back through
+            // the merged fallback.  An account with no known pool identity
+            // (an older backend) keeps that fallback.
+            if (poolNamesFor(knownByKey.get(key) ?? options, workspace).length)
+                continue;
             result.push(status);
             continue;
         }
@@ -983,22 +1000,28 @@ export function expandPoolStatuses(statuses, splitKeys = [], poolOptions = []) {
 }
 
 /**
- * Provider keys that are pool-split in the saved layout.
+ * Provider keys that are pool-split in the saved layout.  The one detection
+ * rule: the popup and the layout page call it with the same remembered pool
+ * list and the same account mapping, so they always agree.
  *
- * `layoutRaw` is the saved `popup-layout` JSON.  A provider `key` is split
- * when the layout holds an entry with one of the ids poolCardIds generates
- * for its remembered pools - the plain `key:<pool suffix>` form, or the
- * `key:<account>@<pool>` form when `accountSuffixesByKey[key]` lists the
- * provider's resolved account suffixes.  Matching generated ids (never
- * parsing the saved suffix) keeps detection consistent with rendering even
- * when a pool name contains `@` or the composed parts were truncated.
+ * `layoutRaw` is the saved `popup-layout` JSON.  Ids are resolved over the
+ * provider's full identity namespace (every remembered pool x every account,
+ * see poolCardIds), then the saved entries are matched against the VALID
+ * combinations: the (account, pool) pairs the remembered membership actually
+ * reports.  `accountsByKey[key]` is either an array of resolved account
+ * suffixes (no membership information: every generated combination counts) or
+ * an object mapping each account's raw workspace id to its suffix, which is
+ * membership-aware.  Matching generated ids (never parsing the saved suffix)
+ * keeps detection consistent with rendering even when a pool name contains
+ * `@` or the composed parts were truncated.
  *
- * `poolOptions` is the parsed `pool-options` list.  The caller decides which
- * pools are visible (the editor and the popup exclude hidden pools before
- * calling), so a provider whose pool entries were all hidden does not count
- * as split and keeps its merged card.
+ * `poolOptions` is the parsed `pool-options` list, complete: hidden pools are
+ * included so their entries still validate.  Both callers then drop a split
+ * provider with no visible pool (the editor and the popup compute the same
+ * visible set), so a provider whose pool entries were all hidden does not
+ * count as split and keeps its merged card.
  */
-export function poolSplitKeys(layoutRaw, poolOptions = [], accountSuffixesByKey = {}) {
+export function poolSplitKeys(layoutRaw, poolOptions = [], accountsByKey = {}) {
     const parsed = parseLayoutObject(layoutRaw);
     const entries = Array.isArray(parsed?.providers) ? parsed.providers : [];
     if (!entries.length)
@@ -1006,30 +1029,45 @@ export function poolSplitKeys(layoutRaw, poolOptions = [], accountSuffixesByKey 
     const ids = new Set(entries
         .map(entry => (typeof entry?.id === 'string' ? entry.id : ''))
         .filter(Boolean));
-    const poolsByKey = new Map();
+    const optionsByKey = new Map();
     for (const option of poolOptions ?? []) {
         if (!option || typeof option.key !== 'string' || typeof option.pool !== 'string'
             || !option.key || !option.pool)
             continue;
-        let pools = poolsByKey.get(option.key);
-        if (!pools) {
-            pools = [];
-            poolsByKey.set(option.key, pools);
+        let options = optionsByKey.get(option.key);
+        if (!options) {
+            options = [];
+            optionsByKey.set(option.key, options);
         }
-        if (!pools.includes(option.pool))
-            pools.push(option.pool);
+        options.push(option);
     }
     const split = new Set();
-    for (const [key, pools] of poolsByKey) {
-        const accounts = Array.isArray(accountSuffixesByKey?.[key])
-            ? accountSuffixesByKey[key] : null;
-        const cards = poolCardIds(key, pools, accounts && accounts.length ? accounts : null);
-        for (const id of cards.values()) {
-            if (ids.has(id)) {
-                split.add(key);
-                break;
+    for (const [key, options] of optionsByKey) {
+        const pools = poolNamesAcross(options);
+        if (!pools.length)
+            continue;
+        const accounts = accountsByKey?.[key];
+        const membership = accounts && !Array.isArray(accounts) && typeof accounts === 'object'
+            ? accounts : null;
+        const suffixes = membership
+            ? [...new Set(Object.values(membership).map(String).filter(Boolean))]
+            : Array.isArray(accounts)
+                ? [...new Set(accounts.map(String).filter(Boolean))]
+                : [];
+        const cards = poolCardIds(key, pools, suffixes.length ? suffixes : null);
+        let valid;
+        if (!membership) {
+            // No membership information: every generated combination counts.
+            valid = [...cards.values()];
+        } else {
+            valid = [];
+            for (const [workspace, suffix] of Object.entries(membership)) {
+                for (const pool of poolNamesFor(options, workspace))
+                    valid.push(cards.get(poolCardKey(String(suffix), pool)));
             }
         }
+        if (valid.some(id => id && ids.has(id)))
+            split.add(key);
     }
     return split;
 }

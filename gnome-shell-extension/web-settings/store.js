@@ -376,43 +376,23 @@ export function poolCards(providerId, data = state.data) {
  */
 export function poolSplitProviders(data = state.data) {
     const options = poolOptionsList(data);
-    // Identity comes from EVERY remembered pool, hidden or not, so hiding one
-    // pool never renumbers another (the popup asks the same question the same
-    // way).  Visibility only decides which providers still render cards.
+    // Identity comes from EVERY remembered pool, hidden or not, and the
+    // shared detection validates saved entries against the current
+    // account-and-pool membership, so the popup and the page always agree.
+    // Visibility only decides which providers still render cards.
     const split = poolSplitKeys(
         data?.settings?.['popup-layout'] ?? '',
         options,
-        poolAccountSuffixes(data),
+        poolAccounts(data),
     );
     const hidden = new Set(hiddenPools(data).map(entry => `${entry.key}\n${entry.pool}`));
-    const savedIds = savedLayoutIds(data);
     for (const key of [...split]) {
         const visible = options.some(option =>
             option.key === key && !hidden.has(`${key}\n${option.pool}`));
-        // An account-scoped list may leave a saved id of a (account, pool)
-        // pair no account reports any more; that alone must not keep the
-        // provider split in the editor.  poolCards is membership-aware.
-        const member = poolCards(key, data).some(card => savedIds.has(card.id));
-        if (!visible || !member)
+        if (!visible)
             split.delete(key);
     }
     return split;
-}
-
-// The card ids the saved `popup-layout` holds, or an empty set.
-function savedLayoutIds(data = state.data) {
-    try {
-        const parsed = typeof data?.settings?.['popup-layout'] === 'string'
-            && data.settings['popup-layout']
-            ? JSON.parse(data.settings['popup-layout'])
-            : null;
-        const entries = Array.isArray(parsed?.providers) ? parsed.providers : [];
-        return new Set(entries
-            .map(entry => (typeof entry?.id === 'string' ? entry.id : ''))
-            .filter(Boolean));
-    } catch (_error) {
-        return new Set();
-    }
 }
 
 /**
@@ -445,15 +425,24 @@ export function shownPoolCards(providerId, data = state.data) {
         pools.has(card.pool) && poolCardAccountShown(card, data));
 }
 
-/** `{providerId: [resolved account suffixes]}` for the account providers. */
-function poolAccountSuffixes(data = state.data) {
+/**
+ * `{providerId: {workspaceId: accountSuffix}}` for the account providers: the
+ * membership-aware account mapping split detection needs, so a saved card is
+ * only valid while that account actually reports its pool.
+ */
+function poolAccounts(data = state.data) {
     const result = {};
     for (const providerId of ACCOUNT_PROVIDER_IDS) {
         const ids = accountOptions(providerId, data).map(option => option.id);
         if (!ids.length)
             continue;
-        result[providerId] = accountLayoutIds(providerId, ids)
+        const suffixes = accountLayoutIds(providerId, ids)
             .map(id => id.slice(providerId.length + 1));
+        const accounts = {};
+        ids.forEach((workspace, index) => {
+            accounts[workspace] = suffixes[index];
+        });
+        result[providerId] = accounts;
     }
     return result;
 }

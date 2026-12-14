@@ -382,13 +382,17 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // `go:abc123`).  A composed pool card reuses it, so an id with both an
         // account and a pool is `go:abc123@C_C` in the popup and in the page.
         this._accountSuffixes = new Map();
-        this._accountSuffixesByKey = {};
+        // Membership-aware account mapping for split detection: each raw
+        // workspace id to the account suffix it resolved to, per provider.
+        this._poolAccountsByKey = {};
         for (const [statusKey, id] of this._accountLayoutIds) {
             const separator = id.indexOf(':');
             const suffix = id.slice(separator + 1);
-            const key = statusKey.slice(0, statusKey.indexOf('\n'));
+            const split = statusKey.indexOf('\n');
+            const key = statusKey.slice(0, split);
+            const workspace = statusKey.slice(split + 1);
             this._accountSuffixes.set(statusKey, suffix);
-            (this._accountSuffixesByKey[key] ??= []).push(suffix);
+            (this._poolAccountsByKey[key] ??= {})[workspace] = suffix;
         }
         // Quota pools the backend reports, remembered for the layout editor's
         // pool split (and for a failed split provider's placeholder cards).
@@ -405,7 +409,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         this._poolSplit = poolSplitKeys(
             this._settings.get_string('popup-layout'),
             this._poolOptions,
-            this._accountSuffixesByKey,
+            this._poolAccountsByKey,
         );
         // The split providers that still have a visible pool: only their
         // cards render, so only their hidden pools may filter the gauges the
@@ -597,6 +601,7 @@ class AgentQuotaIndicator extends PanelMenu.Button {
             statuses,
             splitForRender,
             visiblePools,
+            this._poolOptions ?? visiblePools,
         );
         // Codex reports one status per workspace, all with key 'codex'; the
         // layout needs a unique id per card.  Hidden-metric keys and the

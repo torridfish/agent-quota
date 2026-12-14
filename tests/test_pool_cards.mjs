@@ -1020,3 +1020,115 @@ test('accounts with different pool lists keep their own pools (finding 3)', () =
     const popup = withPoolLayoutIds(expanded, assignLayoutIds(expanded), options, suffixMap);
     assert.deepEqual(popup.sort(), cards.map(card => card.id).sort());
 });
+
+// ---- Review round 5: hidden-only account pools and membership changes ----
+
+// `{workspaceId: resolved account suffix}` for provider `key`.
+function accountSuffixByName(key, workspaceIds) {
+    const ids = accountLayoutIds(key, workspaceIds);
+    const map = {};
+    workspaceIds.forEach((workspace, index) => {
+        map[workspace] = ids[index].slice(key.length + 1);
+    });
+    return map;
+}
+
+test("hiding an account's only pool does not expose its metrics (finding 1)", () => {
+    const workspaceA = 'aaa111';
+    const workspaceB = 'bbb222';
+    const allOptions = [
+        {key: 'go', pool: 'A', workspace: workspaceA},
+        {key: 'go', pool: 'B', workspace: workspaceB},
+    ];
+    const visible = [allOptions[1]];
+    const statusA = {key: 'go', workspace_id: workspaceA, state: 'ok',
+        metrics: [{label: 'A 5h', pool: 'A'}]};
+    const statusB = {key: 'go', workspace_id: workspaceB, state: 'ok',
+        metrics: [{label: 'B 5h', pool: 'B'}]};
+    // Account A's only pool is hidden: it renders no card, and its metric must
+    // not come back through the merged fallback.
+    const expanded = expandPoolStatuses([statusA, statusB], ['go'], visible, allOptions);
+    assert.deepEqual(expanded.map(entry => [entry.workspace_id, entry.pool]), [
+        [workspaceB, 'B'],
+    ]);
+    const suffixes = accountSuffixByName('go', [workspaceA, workspaceB]);
+    const suffixMap = new Map([
+        [`go\n${workspaceA}`, suffixes[workspaceA]],
+        [`go\n${workspaceB}`, suffixes[workspaceB]],
+    ]);
+    const popup = withPoolLayoutIds(expanded, assignLayoutIds(expanded), allOptions, suffixMap);
+    assert.deepEqual(popup, [`go:${suffixes[workspaceB]}@B`]);
+    // An account the remembered membership says nothing about keeps the
+    // legacy merged fallback (an older backend).
+    const unknown = {key: 'go', workspace_id: 'ccc333', state: 'ok',
+        metrics: [{label: 'X 5h', pool: 'X'}]};
+    assert.deepEqual(expandPoolStatuses([unknown], ['go'], visible, allOptions), [unknown]);
+    // The editor shows the same single card.
+    const data = goData({
+        'pool-options': allOptions.map(option => JSON.stringify(option)),
+        'hidden-pools': [hiddenPoolEntry('go', 'A')],
+        'popup-layout': JSON.stringify({columns: 3, providers: [
+            {id: 'claude', order: ['5h']},
+            {id: popup[0], order: ['B 5h']},
+        ]}),
+    });
+    data.goAccounts = [
+        {title: 'A', workspaceId: workspaceA},
+        {title: 'B', workspaceId: workspaceB},
+    ];
+    const cards = shownPoolCards('go', data);
+    assert.deepEqual(cards.map(card => [card.workspaceId, card.pool]), [[workspaceB, 'B']]);
+    assert.deepEqual(cards.map(card => card.id), popup);
+});
+
+test('split detection follows membership changes in both consumers (finding 2)', () => {
+    const workspaceA = 'aaa111';
+    const workspaceB = 'bbb222';
+    const suffixes = accountSuffixByName('go', [workspaceA, workspaceB]);
+    const accountsByKey = {go: suffixes};
+    const layout = JSON.stringify({columns: 3, providers: [
+        {id: 'claude', order: ['5h']},
+        {id: `go:${suffixes[workspaceA]}@A`, order: []},
+        {id: `go:${suffixes[workspaceB]}@B`, order: []},
+    ]});
+    const initial = [
+        {key: 'go', pool: 'A', workspace: workspaceA},
+        {key: 'go', pool: 'B', workspace: workspaceB},
+    ];
+    // Both consumers agree while each account reports the saved pool.
+    assert.deepEqual([...poolSplitKeys(layout, initial, accountsByKey)], ['go']);
+    const initialData = goData({'pool-options': initial.map(option => JSON.stringify(option)),
+        'popup-layout': layout});
+    initialData.goAccounts = [
+        {title: 'A', workspaceId: workspaceA},
+        {title: 'B', workspaceId: workspaceB},
+    ];
+    assert.deepEqual([...poolSplitProviders(initialData)], ['go']);
+    // The memberships swap between fetches: neither saved combination is
+    // valid any more, and both consumers must fall back to the merged cards.
+    const swapped = [
+        {key: 'go', pool: 'B', workspace: workspaceA},
+        {key: 'go', pool: 'A', workspace: workspaceB},
+    ];
+    assert.deepEqual([...poolSplitKeys(layout, swapped, accountsByKey)], []);
+    const swappedData = goData({'pool-options': swapped.map(option => JSON.stringify(option)),
+        'popup-layout': layout});
+    swappedData.goAccounts = [
+        {title: 'A', workspaceId: workspaceA},
+        {title: 'B', workspaceId: workspaceB},
+    ];
+    assert.deepEqual([...poolSplitProviders(swappedData)], []);
+    // A layout holding a card of the new membership is split again.
+    const moved = JSON.stringify({columns: 3, providers: [
+        {id: 'claude', order: ['5h']},
+        {id: `go:${suffixes[workspaceA]}@B`, order: []},
+    ]});
+    assert.deepEqual([...poolSplitKeys(moved, swapped, accountsByKey)], ['go']);
+    const movedData = goData({'pool-options': swapped.map(option => JSON.stringify(option)),
+        'popup-layout': moved});
+    movedData.goAccounts = [
+        {title: 'A', workspaceId: workspaceA},
+        {title: 'B', workspaceId: workspaceB},
+    ];
+    assert.deepEqual([...poolSplitProviders(movedData)], ['go']);
+});
