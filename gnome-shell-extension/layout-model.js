@@ -99,6 +99,255 @@ export function accountLayoutIds(key, workspaceIds) {
     return assignLayoutIds((workspaceIds ?? []).map(id => ({key, workspace_id: String(id)})));
 }
 
+/**
+ * Workspace ids the account cards used before their ids were key fingerprints:
+ * the account title, and `<title>#<fingerprint prefix>` for a repeated title
+ * (the rule in `go_accounts.workspace_ids` before #45).  `accounts` is
+ * `{title, workspaceId}` in saved order, where `workspaceId` is the current
+ * key-fingerprint id.  Only the settings migration uses this; new ids are
+ * never built from a title.
+ */
+export function legacyAccountWorkspaceIds(accounts) {
+    const seen = new Set();
+    return (accounts ?? []).map(account => {
+        const title = String(account?.title ?? '');
+        let id = title;
+        if (seen.has(id)) {
+            const fingerprint = String(account?.workspaceId ?? '').split('#')[0].slice(0, 6);
+            id = `${title}#${fingerprint}`;
+            let counter = 2;
+            while (seen.has(id))
+                id = `${title}#${fingerprint}-${counter++}`;
+        }
+        seen.add(id);
+        return id;
+    });
+}
+
+// Accounts with a current id; the legacy-id rule needs both the title and
+// the key fingerprint, and an account without an id has no saved card.
+function accountIdAccounts(accounts) {
+    return (accounts ?? []).filter(account =>
+        account?.workspaceId !== undefined && account?.workspaceId !== null
+        && String(account.workspaceId) !== '');
+}
+
+// A current Go account id is a 12-character lowercase SHA-256 prefix. Older
+// collision IDs can use a shorter prefix, and duplicate keys can add `#2`.
+// A title with one of these shapes is ambiguous with a current id. Preserve it
+// instead of treating it as a legacy title or a stale account.
+function isAmbiguousLegacyWorkspaceId(id) {
+    return /^[0-9a-f]{8,12}(?:#(?:[0-9a-f]{6}|[2-9]|[1-9]\d+))?$/.test(String(id));
+}
+
+/**
+ * Layout IDs that belong to configured accounts with ambiguous legacy IDs.
+ * Keep the full account list when assigning IDs so legacy collision suffixes
+ * stay identical to the IDs that the old popup and settings page produced.
+ */
+export function ambiguousLegacyAccountLayoutIds(key, accounts) {
+    const list = accountIdAccounts(accounts);
+    const legacyIds = legacyAccountWorkspaceIds(list);
+    const layoutIds = accountLayoutIds(key, legacyIds);
+    return layoutIds.filter((_id, index) =>
+        isAmbiguousLegacyWorkspaceId(legacyIds[index]));
+}
+
+/**
+ * Map from each account card's legacy title-based id to its current
+ * key-fingerprint id.  `accounts` is `{title, workspaceId}` in saved order.
+ * The old ids are rebuilt with the old rule and then run through
+ * `assignLayoutIds`, so a collision-resolved id (a sanitised suffix that two
+ * titles share) maps to the same account the popup used to give it.  Ids that
+ * are already a current id are left alone: a title can look like a fingerprint.
+ */
+export function accountTitleIdMap(key, accounts) {
+    const list = accountIdAccounts(accounts);
+    const rawOldIds = legacyAccountWorkspaceIds(list);
+    const oldIds = assignLayoutIds(rawOldIds.map(workspace_id => ({key, workspace_id})));
+    const newIds = accountLayoutIds(key, list.map(account => String(account.workspaceId)));
+    const current = new Set(newIds);
+    const map = new Map();
+    oldIds.forEach((oldId, index) => {
+        const newId = newIds[index];
+        if (oldId === newId || current.has(oldId)
+            || isAmbiguousLegacyWorkspaceId(rawOldIds[index]))
+            return;
+        map.set(oldId, newId);
+    });
+    return map;
+}
+
+/**
+ * `layout` with the legacy title-based entries of the account cards of `key`
+ * renamed to their current key-fingerprint ids.  A layout that already has
+ * the current entry drops the stale legacy entry instead of keeping two
+ * entries for one card.  Returns `layout` itself when nothing changes.
+ */
+export function migrateAccountTitleEntries(layout, key, accounts) {
+    const providers = layout?.providers;
+    if (!Array.isArray(providers))
+        return layout;
+    const mapping = accountTitleIdMap(key, accounts);
+    if (!mapping.size)
+        return layout;
+    const used = new Set(providers.map(entry => entry?.id));
+    const migrated = [];
+    let changed = false;
+    for (const entry of providers) {
+        const target = entry?.id ? mapping.get(entry.id) : undefined;
+        if (!target || target === entry.id) {
+            migrated.push(entry);
+            continue;
+        }
+        changed = true;
+        if (used.has(target))
+            continue;
+        used.add(target);
+        migrated.push({...entry, id: target});
+    }
+    return changed ? {...layout, providers: migrated} : layout;
+}
+
+/** JSON wrapper around migrateAccountTitleEntries for the saved popup layout. */
+export function migrateAccountTitleLayoutJson(raw, key, accounts) {
+    if (!raw || typeof raw !== 'string' || !(accounts ?? []).length)
+        return raw;
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    } catch (_error) {
+        return raw;
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.providers))
+        return raw;
+    const layout = migrateAccountTitleEntries(parsed, key, accounts);
+    return layout === parsed ? raw : JSON.stringify(layout);
+}
+
+/**
+ * `hidden-accounts` entries of `key` rewritten from the legacy title-based
+ * account ids to the current key-fingerprint ids.  `accounts` is `{title,
+ * workspaceId}` in saved order (see legacyAccountWorkspaceIds).  An entry whose
+ * current form is already listed is dropped as stale, and entries of other
+ * providers are kept as they are.  Returns `entries` itself when nothing
+ * changes, so a caller can skip the write.
+ */
+export function migrateAccountTitleHiddenEntries(key, accounts, entries) {
+    const list = accountIdAccounts(accounts);
+    const configured = entries ?? [];
+    if (!list.length)
+        return configured;
+    const oldIds = legacyAccountWorkspaceIds(list);
+    const mapping = new Map();
+    const present = new Set(configured.map(String));
+    const currentIds = new Set(list.map(account => String(account.workspaceId)));
+    oldIds.forEach((oldId, index) => {
+        const newId = String(list[index].workspaceId);
+        // Current ids take precedence over a title that happens to have the
+        // same value. Preserve fingerprint-shaped legacy ids because their
+        // saved string cannot identify which account owned the setting.
+        if (currentIds.has(oldId) || isAmbiguousLegacyWorkspaceId(oldId))
+            return;
+        mapping.set(`${key}:${oldId}`, `${key}:${newId}`);
+    });
+    const migrated = [];
+    let changed = false;
+    for (const entry of configured) {
+        const text = String(entry);
+        if (!text.startsWith(`${key}:`)) {
+            migrated.push(entry);
+            continue;
+        }
+        const id = text.slice(key.length + 1);
+        if (currentIds.has(id)) {
+            migrated.push(entry);
+            continue;
+        }
+        const target = mapping.get(text);
+        if (target !== undefined) {
+            changed = true;
+            if (present.has(target))
+                continue;
+            present.add(target);
+            migrated.push(target);
+            continue;
+        }
+        if (isAmbiguousLegacyWorkspaceId(id)) {
+            migrated.push(entry);
+            continue;
+        }
+        changed = true;
+    }
+    return changed ? migrated : configured;
+}
+
+/**
+ * `topbar-metrics` pin entries of `key` rewritten from the legacy title-based
+ * account scope to the current key-fingerprint scope.  A pin is
+ * `<provider>:<account>:<label>`; the bare `<provider>:<label>` pin of a
+ * provider with no account id is kept.  Old entries that match no current
+ * account are dropped as orphans, and entries already using a current id keep
+ * their place.  `accounts` is `{title, workspaceId}` in saved order.  Returns
+ * `pins` itself when nothing changes.
+ */
+export function migrateAccountTitleTopbarPins(key, accounts, pins) {
+    const list = accountIdAccounts(accounts);
+    const configured = pins ?? [];
+    if (!list.length)
+        return configured;
+    const oldIds = legacyAccountWorkspaceIds(list);
+    const mapping = new Map();
+    const currentIds = new Set(list.map(account => String(account.workspaceId)));
+    oldIds.forEach((oldId, index) => {
+        const newId = String(list[index].workspaceId);
+        // Current ids take precedence over a title that happens to have the
+        // same value. Preserve fingerprint-shaped legacy ids because their
+        // saved string cannot identify which account owned the setting.
+        if (currentIds.has(oldId) || isAmbiguousLegacyWorkspaceId(oldId))
+            return;
+        mapping.set(oldId, newId);
+    });
+    const present = new Set(configured.map(String));
+    const migrated = [];
+    let changed = false;
+    for (const entry of configured) {
+        const text = String(entry);
+        // A bare provider pin has no account scope, so it is not ours to
+        // rewrite or prune.  Only `<provider>:<account>:<label>` is scoped.
+        if (!text.startsWith(`${key}:`) || !text.slice(key.length + 1).includes(':')) {
+            migrated.push(entry);
+            continue;
+        }
+        const separator = text.lastIndexOf(':');
+        const scope = text.slice(key.length + 1, separator);
+        const label = text.slice(separator + 1);
+        // Compare the complete account scope. Titles can contain colons, so a
+        // prefix match could attach a removed account's pin to another account.
+        if (currentIds.has(scope)) {
+            migrated.push(entry);
+            continue;
+        }
+        const newId = mapping.get(scope);
+        if (newId !== undefined) {
+            changed = true;
+            const target = `${key}:${newId}:${label}`;
+            if (present.has(target))
+                continue;
+            present.add(target);
+            migrated.push(target);
+            continue;
+        }
+        if (isAmbiguousLegacyWorkspaceId(scope)) {
+            migrated.push(entry);
+            continue;
+        }
+        // A scoped Go pin with no current account is a leftover title entry.
+        changed = true;
+    }
+    return changed ? migrated : configured;
+}
+
 function hasWorkspaceId(status) {
     const id = status?.workspace_id;
     return id !== undefined && id !== null && String(id) !== '';

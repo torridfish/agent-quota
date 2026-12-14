@@ -1,11 +1,15 @@
 import {api, isConfigNotPersisted} from './api.js';
 import {
     accountLayoutIds,
+    ambiguousLegacyAccountLayoutIds,
     codexLayoutId,
     fitParsedLayout,
     LAYOUT_ID_SUFFIX_PATTERN,
     layoutToJson,
     MAX_LAYOUT_ROW,
+    migrateAccountTitleHiddenEntries,
+    migrateAccountTitleLayoutJson,
+    migrateAccountTitleTopbarPins,
     normalizeCardTitle,
     normalizeLayoutColumns,
     normalizeMetricOrder,
@@ -753,17 +757,18 @@ function sanitizeSavedEntry(entry, fallbackColumns) {
  * MAX_LAYOUT_PROVIDERS cap rejects every save.  With `workspaceIds` (the
  * remembered workspace ids, from workspaceOptions), a saved `codex:<suffix>`
  * entry is dropped unless it is the card of a remembered workspace (whether
- * or not that workspace is selected or currently fetching: it keeps its
  * slot) or is already in the view.  Known providers keep their entry, and an
  * empty or missing `workspaceIds` prunes nothing (nothing is remembered yet,
  * or the list could not be read).  For an account provider a missing (null)
  * list prunes nothing, but an empty list is the known saved list and prunes
- * every `<provider>:<suffix>` entry.  Finally the total never exceeds
- * MAX_SAVED_LAYOUT_ENTRIES: when over, the entries that match no known
- * provider and no remembered workspace go first, last saved first.
+ * every `<provider>:<suffix>` entry. Ambiguous title IDs are retained only
+ * while their account titles remain configured. Finally the total never
+ * exceeds MAX_SAVED_LAYOUT_ENTRIES: when over, the entries that match no
+ * known provider and no remembered workspace go first, last saved first.
  */
 export function mergeDisabledProviders(
     view, previousRaw, knownIds, legacyCardId = null, workspaceIds = null,
+    ambiguousAccountIds = null,
 ) {
     if (!view)
         return view;
@@ -780,14 +785,26 @@ export function mergeDisabledProviders(
     // for Codex cards and assignLayoutIds' collision-resolved ids the popup
     // saves under.
     const remembered = new Map();
-    for (const [providerId, ids] of Object.entries(workspaceIdMap(workspaceIds))) {
+    const workspaceMap = workspaceIdMap(workspaceIds);
+    const ambiguousMap = ambiguousAccountIds && typeof ambiguousAccountIds === 'object'
+        ? ambiguousAccountIds : {};
+    const rememberedProviders = new Set([
+        ...Object.keys(workspaceMap), ...Object.keys(ambiguousMap),
+    ]);
+    for (const providerId of rememberedProviders) {
+        const ids = workspaceMap[providerId];
+        const ambiguous = Array.isArray(ambiguousMap[providerId])
+            ? ambiguousMap[providerId] : [];
         // An empty Codex list means "nothing remembered yet"; an empty
         // account list is the known saved list, so it prunes every entry.
-        if (!Array.isArray(ids) || (providerId === 'codex' && !ids.length))
+        if ((!Array.isArray(ids) || (providerId === 'codex' && !ids.length))
+            && !ambiguous.length)
             continue;
+        const knownWorkspaces = Array.isArray(ids) ? ids : [];
         remembered.set(providerId, new Set([
-            ...ids.map(id => `${providerId}:${sanitizeLayoutSuffix(id)}`),
-            ...accountLayoutIds(providerId, ids),
+            ...knownWorkspaces.map(id => `${providerId}:${sanitizeLayoutSuffix(id)}`),
+            ...accountLayoutIds(providerId, knownWorkspaces),
+            ...ambiguous,
         ]));
     }
     const rememberedFor = id => remembered.get(cardProviderId(id)) ?? null;
@@ -892,6 +909,131 @@ export function hydrate(data) {
 
 const MAX_LOAD_ATTEMPTS = 3;
 
+// Settings that still use the title-based account ids from before #45.  The
+// current ids are key fingerprints, so the saved layout entries, hidden
+// entries and top-bar pins are renamed to the ids of the accounts the server
+// reports.  Returns the changed keys, or null when nothing needs a write.
+function accountTitleIdChanges(data) {
+    const accounts = Array.isArray(data?.goAccounts) ? data.goAccounts : [];
+    if (!accounts.length)
+        return null;
+    const settings = data.settings ?? {};
+    const savedLayout = settings['popup-layout'];
+    const layout = migrateAccountTitleLayoutJson(savedLayout, 'go', accounts);
+    const savedHidden = settings['hidden-accounts'];
+    const hidden = migrateAccountTitleHiddenEntries('go', accounts, savedHidden ?? []);
+    const savedPins = settings['topbar-metrics'];
+    const pins = migrateAccountTitleTopbarPins('go', accounts, savedPins ?? []);
+    const changes = {};
+    if (layout !== savedLayout)
+        changes.layout = layout;
+    if (!sameValue(hidden, savedHidden ?? []))
+        changes.hidden = hidden;
+    if (!sameValue(pins, savedPins ?? []))
+        changes.pins = pins;
+    return Object.keys(changes).length ? changes : null;
+}
+
+// Persist a one-time account-id migration.  `popup-layout` is only accepted by
+// the layout endpoint (POST /api/layout), which takes the layout object plus
+// the settings it may carry next to it (hidden-accounts here); the plain
+// settings endpoint rejects it as extension-owned.  Top-bar pins live in a
+// user-facing key, so they go through the settings endpoint.
+async function persistAccountIdChanges(changes) {
+    const previous = {
+        'popup-layout': state.settings['popup-layout'],
+        'hidden-accounts': state.settings['hidden-accounts'],
+        'topbar-metrics': state.settings['topbar-metrics'],
+    };
+    const applied = {};
+    if (changes.layout !== undefined) {
+        state.settings['popup-layout'] = changes.layout;
+        applied['popup-layout'] = changes.layout;
+    }
+    if (changes.hidden !== undefined) {
+        state.settings['hidden-accounts'] = changes.hidden;
+        applied['hidden-accounts'] = changes.hidden;
+    }
+    if (changes.pins !== undefined) {
+        state.settings['topbar-metrics'] = changes.pins;
+        applied['topbar-metrics'] = changes.pins;
+    }
+    state.layout = buildLayout();
+    setSaving(1);
+    let succeeded = false;
+    try {
+        await enqueue(async () => {
+            let unmirrored = null;
+            const errors = [];
+            const rollback = (keys, error) => {
+                for (const key of keys) {
+                    if (!sameValue(state.settings[key], applied[key]))
+                        continue;
+                    state.settings[key] = previous[key];
+                }
+                errors.push(error);
+                needsReload = true;
+            };
+            const markApplied = keys => {
+                for (const key of keys)
+                    committed[key] = structuredClone(applied[key]);
+            };
+            const write = async (keys, operation) => {
+                try {
+                    await operation();
+                    markApplied(keys);
+                } catch (error) {
+                    // The server returns this error after it applies the
+                    // setting to GSettings. Keep that value and report only
+                    // the failed config.toml mirror.
+                    if (isConfigNotPersisted(error)) {
+                        unmirrored ??= error;
+                        markApplied(keys);
+                    } else {
+                        rollback(keys, error);
+                    }
+                }
+            };
+
+            if (changes.layout !== undefined) {
+                const keys = ['popup-layout'];
+                const layoutSettings = {};
+                if (changes.hidden !== undefined) {
+                    keys.push('hidden-accounts');
+                    layoutSettings['hidden-accounts'] = changes.hidden;
+                }
+                await write(keys, () => api.layout(JSON.parse(changes.layout), layoutSettings));
+            } else if (changes.hidden !== undefined) {
+                await write(['hidden-accounts'], () =>
+                    api.setting('hidden-accounts', changes.hidden));
+            }
+            if (changes.pins !== undefined) {
+                await write(['topbar-metrics'], () =>
+                    api.setting('topbar-metrics', changes.pins));
+            }
+
+            if (unmirrored)
+                noteConfigNotPersisted(unmirrored);
+            if (errors.length) {
+                state.layout = buildLayout();
+                for (const error of errors) {
+                    showToast(error.message, true);
+                    emit('save-error', {error});
+                }
+                // One event after state.layout is rebuilt, so a synchronous
+                // render sees the rolled-back settings (as saveChange does).
+                emit('rollback', {});
+            } else {
+                succeeded = !unmirrored;
+            }
+        });
+    } catch (_error) {
+        return;
+    } finally {
+        setSaving(-1, succeeded);
+    }
+}
+
 // Fetch a server snapshot that cannot predate a queued write: wait for the
 // queue to drain first, and fetch again when a write started during the
 // request (the snapshot may miss it).  Returns null when edits keep arriving
@@ -916,8 +1058,16 @@ export async function loadState() {
     emit('loading', {loading: true});
     try {
         const data = await fetchSettledState();
+        const migrated = data === null ? null : accountTitleIdChanges(data);
         if (data !== null)
             hydrate(data);
+        // Persist the one-time id migration through the endpoint each key
+        // actually accepts (layout through /api/layout, pins through
+        // /api/settings); a rejected write rolls back and reloads like any
+        // other setting.  The ids are fingerprints after this, so later title
+        // changes write none.
+        if (migrated)
+            await persistAccountIdChanges(migrated);
         emit('reload', {});
     } catch (error) {
         state.error = error.message;
@@ -1047,7 +1197,9 @@ export function saveLayoutColumns(value) {
 function persistedLayout(layout, previousRaw) {
     return mergeDisabledProviders(
         layout, previousRaw, state.data?.providers.map(provider => provider.id),
-        legacyCardIds(), cardWorkspaceIds());
+        legacyCardIds(), cardWorkspaceIds(), {
+            go: ambiguousLegacyAccountLayoutIds('go', state.data?.goAccounts ?? []),
+        });
 }
 
 // Settings POST /api/layout applies together with the layout in one

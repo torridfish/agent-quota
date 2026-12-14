@@ -493,8 +493,8 @@ test('remembered Codex workspaces are stored before the layout migration and dri
     assert.ok(remember >= 0 && migrate > remember, 'migration must run after remembering workspaces');
     // The migration reads the remembered list, not the filtered statuses.
     const body = extensionSource.slice(extensionSource.indexOf('    _migrateWorkspaceLayoutIds(statuses = []) {'));
-    assert.match(body.slice(0, 900), /get_strv\('codex-workspace-options'\)/);
-    assert.match(body.slice(0, 900), /migrateBareProviderLayoutJson\(current, 'codex', remembered\)/);
+    assert.match(body.slice(0, 1600), /get_strv\('codex-workspace-options'\)/);
+    assert.match(body.slice(0, 1600), /migrateBareProviderLayoutJson\(current, 'codex', remembered\)/);
     assert.match(extensionSource, /expandFailedWorkspaceStatuses\(/);
 });
 
@@ -556,10 +556,12 @@ test('widget layout schema and renderer are wired', () => {
     assert.match(webSource, /parseLayout\(/);
     assert.match(webSource, /saveChange\(/);
     assert.match(extensionSource, /parseLayoutAtColumns\(/);
-    // Workspace-keyed ids: the legacy bare `codex` entry is migrated once, and the
-    // migration's own popup-layout write must not trigger a nested render.
+    // Workspace-keyed ids: the legacy bare `codex` entry is migrated once, and
+    // the migration's own popup-layout and hidden-accounts writes must not
+    // trigger a nested render.
     assert.match(extensionSource, /migrateBareProviderLayoutJson\(/);
-    assert.match(extensionSource, /key === 'popup-layout' && this\._migratingLayout/);
+    assert.match(extensionSource,
+        /\(key === 'popup-layout' \|\| key === 'hidden-accounts' \|\| key === 'topbar-metrics'\) && this\._migratingLayout/);
     assert.match(extensionSource, /layoutGrid\(/);
     assert.match(extensionSource, /agent-quota-widget-card/);
     assert.match(extensionSource, /Clutter\.FixedLayout/);
@@ -976,9 +978,19 @@ test('the popup hides account cards and migrates the bare go entry to the first 
     const remember = render.indexOf('this._rememberMetricOptions(statuses)');
     assert.ok(codex >= 0 && hidden > codex && remember > hidden);
     const body = extensionSource.slice(extensionSource.indexOf('    _migrateWorkspaceLayoutIds(statuses = []) {'));
-    assert.match(body.slice(0, 1200), /status\.key === 'go' && status\.workspace_id/);
-    assert.match(body.slice(0, 1200), /migrateBareAccountLayoutJson\(/);
-    assert.match(body.slice(0, 1200), /'go', goAccounts\)/);
+    assert.match(body.slice(0, 1600), /status\.key === 'go' && status\.workspace_id/);
+    assert.match(body.slice(0, 1600), /migrateBareAccountLayoutJson\(/);
+    assert.match(body.slice(0, 1600), /'go', goAccounts\)/);
+    // Title-based entries rename before the bare `go` entry moves: otherwise
+    // a saved bare `go` entry claims the first account's fingerprint id and
+    // the newer go:<title> entry is dropped as a duplicate.
+    assert.match(body.slice(0, 1600),
+        /titleMigrated = migrateAccountTitleLayoutJson\(/);
+    assert.match(body.slice(0, 1600),
+        /migrateBareAccountLayoutJson\(titleMigrated, 'go', goAccountIds\)/);
+    // Top-bar pins follow the same migration in the same pass.
+    assert.match(body.slice(0, 2400), /migrateAccountTitleTopbarPins\('go', goAccounts, pins\)/);
+    assert.match(body.slice(0, 2400), /set_strv\('topbar-metrics', migratedPins\)/);
     // Account ids are fixed over every account before the hidden ones go.
     const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go'])");
     assert.ok(ids >= 0 && ids < hidden);

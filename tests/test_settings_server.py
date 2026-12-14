@@ -282,21 +282,21 @@ class GoAccountStoreTests(unittest.TestCase):
             self.assertEqual(store.go_accounts(), [])
             self.assertEqual(
                 store.set_go_accounts([{"key": "k1", "title": "Personal"}], []),
-                [{"index": 1, "title": "Personal", "workspaceId": "Personal"}],
+                [{"index": 1, "title": "Personal", "workspaceId": go_accounts.key_fingerprint("k1")}],
             )
             self.assertEqual(
                 store.set_go_accounts([{"index": 1, "title": "Work"}, {"key": "k2"}],
                     [{"index": 1, "title": "Personal"}]),
                 [
-                    {"index": 1, "title": "Work", "workspaceId": "Work"},
-                    {"index": 2, "title": "Go", "workspaceId": "Go"},
+                    {"index": 1, "title": "Work", "workspaceId": go_accounts.key_fingerprint("k1")},
+                    {"index": 2, "title": "Go", "workspaceId": go_accounts.key_fingerprint("k2")},
                 ],
             )
             self.assertEqual(
                 store.go_accounts(),
                 [
-                    {"index": 1, "title": "Work", "workspaceId": "Work"},
-                    {"index": 2, "title": "Go", "workspaceId": "Go"},
+                    {"index": 1, "title": "Work", "workspaceId": go_accounts.key_fingerprint("k1")},
+                    {"index": 2, "title": "Go", "workspaceId": go_accounts.key_fingerprint("k2")},
                 ],
             )
             text = (directory / "go.conf").read_text(encoding="utf-8")
@@ -394,7 +394,7 @@ class GoAccountStoreTests(unittest.TestCase):
                 store.set_go_accounts([], [{"index": 1, "title": "B"}])
             self.assertEqual(
                 store.set_go_accounts([{"index": 1, "title": "C"}], [{"index": 1, "title": "A"}]),
-                [{"index": 1, "title": "C", "workspaceId": "C"}],
+                [{"index": 1, "title": "C", "workspaceId": go_accounts.key_fingerprint("k1")}],
             )
 
     def test_account_limit_is_enforced(self) -> None:
@@ -1419,6 +1419,40 @@ class SetLayoutTests(unittest.TestCase):
             app.set_layout({"layout": self.layout, "settings": {"layout-gap": 8}})
             self.assertEqual(app.backend.values["layout-gap"], 8)
             self.assertEqual(tomllib.loads(path.read_text())["gnome"]["layout-gap"], 8)
+
+    def test_account_title_migration_write_is_accepted(self) -> None:
+        # The payload the settings-page migration sends: renamed fingerprint
+        # ids plus hidden-accounts, exactly as POST /api/layout accepts.
+        work = go_accounts.key_fingerprint("k1")
+        home = go_accounts.key_fingerprint("k2")
+        layout = {
+            "version": 1,
+            "columns": 3,
+            "providers": [
+                {"id": f"go:{work}", "gaugeColumns": 2, "order": ["5h", "7d"], "col": 1, "row": 2},
+                {"id": f"go:{home}", "gaugeColumns": 1, "order": ["30d"], "col": 0, "row": 0},
+                {"id": "claude", "gaugeColumns": 1, "order": []},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self.app(Path(temporary) / "config.toml")
+            app.provider_ids = {"claude", "go"}
+            app.set_layout({
+                "layout": layout,
+                "settings": {"hidden-accounts": [f"go:{home}"]},
+            })
+            stored = json.loads(app.backend.values["popup-layout"])
+            self.assertEqual(stored["version"], 1)
+            self.assertEqual(stored["columns"], 3)
+            self.assertEqual(
+                [entry["id"] for entry in stored["providers"]],
+                [f"go:{work}", f"go:{home}", "claude"],
+            )
+            self.assertEqual(stored["providers"][0]["gaugeColumns"], 2)
+            self.assertEqual(stored["providers"][0]["order"], ["5h", "7d"])
+            self.assertEqual(stored["providers"][0]["col"], 1)
+            self.assertEqual(stored["providers"][0]["row"], 2)
+            self.assertEqual(app.backend.values["hidden-accounts"], [f"go:{home}"])
 
     def test_hidden_metrics_and_workspaces_are_one_batch_and_one_file_write(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -3357,7 +3391,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 10)
+        self.assertEqual(server.SERVER_VERSION, 11)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)

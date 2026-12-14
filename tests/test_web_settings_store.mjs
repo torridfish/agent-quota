@@ -2791,3 +2791,382 @@ test('layoutCardKeys changes when a rename keeps the go card id', () => {
     assert.deepEqual(store.layoutCards().map(card => card.id), ['claude', GO_WORK, GO_HOME, 'zai']);
     assert.notDeepEqual(layoutCardKeys(), before);
 });
+
+test('renaming a go account keeps its card layout and hidden state', async () => {
+    const work = '6ab9f1eb8f7d';
+    const home = '015f7e6bc5ae';
+    fakeGoAccountsSave([
+        {index: 1, title: 'Office', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ]);
+    hydrate(goData({
+        'hidden-accounts': [`go:${home}`],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: `go:${work}`, gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: `go:${home}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+            ],
+        }),
+    }, [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ]));
+    await store.saveGoAccounts([
+        {index: 1, title: 'Office'},
+        {index: 2, title: 'Home lab'},
+    ], null);
+    await sleep(0);
+    const card = state.layout.providers.find(provider => provider.id === `go:${work}`);
+    assert.equal(card.gaugeColumns, 2);
+    assert.equal(card.col, 1);
+    assert.equal(card.row, 2);
+    assert.deepEqual(card.order.slice(0, 2), ['7d', '5h']);
+    assert.equal(store.cardInfo(`go:${work}`).title, 'OpenCode Go · Office');
+    assert.deepEqual(state.settings['hidden-accounts'], [`go:${home}`]);
+    assert.deepEqual(store.enabledCardIds(), ['claude', `go:${work}`]);
+});
+
+test('loadState migrates title-based go layout and hidden entries once', async () => {
+    const work = '6ab9f1eb8f7d';
+    const home = '015f7e6bc5ae';
+    const accounts = [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ];
+    const serverState = goData({
+        'hidden-accounts': ['go:Home lab', 'zen:x'],
+        'topbar-metrics': [`go:Work:5h`, `go:Home lab:7d`, `go:Old:5h`, 'zen:x', 'go:30d'],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: 'go:Home_lab', gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+            ],
+        }),
+    }, accounts);
+    // The plain settings endpoint owns no popup-layout write: the layout goes
+    // through POST /api/layout, exactly as the real server requires.
+    const log = installServer({
+        serverState,
+        fail: entry => entry.path === '/api/settings' && entry.payload?.key === 'popup-layout',
+    });
+    await store.loadState();
+    const persisted = JSON.parse(state.settings['popup-layout']);
+    assert.deepEqual(persisted.providers, [
+        {id: `go:${work}`, gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+        {id: `go:${home}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+    ]);
+    assert.deepEqual(state.settings['hidden-accounts'], [`go:${home}`, 'zen:x']);
+    assert.deepEqual(state.settings['topbar-metrics'], [
+        `go:${work}:5h`, `go:${home}:7d`, 'zen:x', 'go:30d',
+    ]);
+    const layoutWrite = log.finished.find(entry => entry.path === '/api/layout');
+    assert.ok(layoutWrite, 'the migrated layout goes through the layout endpoint');
+    assert.deepEqual(layoutWrite.payload.layout, {
+        version: 1, columns: 3,
+        providers: [
+            {id: `go:${work}`, gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+            {id: `go:${home}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+        ],
+    });
+    assert.deepEqual(layoutWrite.payload.settings, {'hidden-accounts': [`go:${home}`, 'zen:x']});
+    assert.deepEqual(
+        log.finished.filter(entry => entry.path === '/api/settings')
+            .map(entry => entry.payload.key),
+        ['topbar-metrics']);
+    // The ids are fingerprints now, so a second load writes nothing.
+    const migratedState = structuredClone(serverState);
+    migratedState.settings = structuredClone(state.settings);
+    const again = installServer({serverState: migratedState});
+    await store.loadState();
+    assert.equal(again.finished.length, 0);
+});
+
+test('loadState keeps layout and pins when both migration writes only miss config.toml', async () => {
+    const work = '6ab9f1eb8f7d';
+    const home = '015f7e6bc5ae';
+    const serverState = goData({
+        'hidden-accounts': ['go:Home lab'],
+        'topbar-metrics': ['go:Work:5h', 'go:Home lab:7d'],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: 'go:Home_lab', gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+            ],
+        }),
+    }, [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ]);
+    const mirrorError = {
+        status: 500,
+        body: {
+            error: 'saved in dconf, but config.toml could not be updated',
+            code: 'config_not_persisted',
+            persisted: false,
+            configError: 'config.toml could not be updated',
+        },
+    };
+    const log = installServer({
+        serverState,
+        fail: entry => entry.path === '/api/layout'
+            || (entry.path === '/api/settings' && entry.payload?.key === 'topbar-metrics')
+            ? mirrorError : false,
+    });
+    const configWarnings = [];
+    const errors = [];
+    const rollbacks = [];
+    const offWarning = store.subscribe('config-error', detail => configWarnings.push(detail.message));
+    const offError = store.subscribe('save-error', detail => errors.push(detail.error));
+    const offRollback = store.subscribe('rollback', detail => rollbacks.push(detail));
+    await store.loadState();
+    offWarning();
+    offError();
+    offRollback();
+
+    assert.deepEqual(
+        JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id),
+        [`go:${work}`, `go:${home}`]);
+    assert.deepEqual(state.settings['hidden-accounts'], [`go:${home}`]);
+    assert.deepEqual(state.settings['topbar-metrics'], [`go:${work}:5h`, `go:${home}:7d`]);
+    assert.equal(state.configError, mirrorError.body.configError);
+    assert.equal(configWarnings.length, 1, 'report the mirror warning after both applied writes');
+    assert.deepEqual(errors, [], 'a config mirror error is not an unapplied write');
+    assert.deepEqual(rollbacks, [], 'keep both settings writes that dconf applied');
+    assert.deepEqual(
+        log.finished.map(entry => entry.path), ['/api/layout', '/api/settings']);
+});
+
+test('a failed migration rolls back once after state.layout is rebuilt', async () => {
+    const work = '6ab9f1eb8f7d';
+    const home = '015f7e6bc5ae';
+    const legacyIds = ['go:Work', 'go:Home_lab'];
+    const serverState = goData({
+        'hidden-accounts': ['go:Home lab'],
+        'topbar-metrics': ['go:Work:5h', 'go:Home lab:7d'],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: 'go:Home_lab', gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+            ],
+        }),
+    }, [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ]);
+    const log = installServer({serverState, fail: () => true});
+    const events = [];
+    const goProviders = () => JSON.parse(state.settings['popup-layout'])
+        .providers.filter(provider => provider.id.startsWith('go:'))
+        .map(provider => provider.id);
+    const offRollback = store.subscribe('rollback', () => events.push(['rollback', {
+        layout: state.layout ? state.layout.providers.map(provider => provider.id) : null,
+        providers: goProviders(),
+    }]));
+    const offError = store.subscribe('save-error', detail => events.push(['save-error', detail.error.message]));
+    await store.loadState();
+    offRollback();
+    offError();
+
+    assert.deepEqual(events.filter(([type]) => type === 'rollback').length, 1,
+        'emit rollback once no matter how many writes failed');
+    const rollbackEvent = events.find(([type]) => type === 'rollback');
+    assert.deepEqual(rollbackEvent[1].providers, legacyIds,
+        'settings are rolled back before the render event fires');
+    assert.ok(rollbackEvent[1].layout.includes('claude')
+        && rollbackEvent[1].layout.some(id => id.startsWith('go:')),
+        'state.layout is rebuilt from the rolled-back settings');
+    assert.equal(events.filter(([type]) => type === 'save-error').length, 2);
+});
+
+test('a migration write records its own sent value as committed', async () => {
+    const work = '6ab9f1eb8f7d';
+    const home = '015f7e6bc5ae';
+    const serverState = goData({
+        'topbar-metrics': ['go:Work:5h'],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [{id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2}],
+        }),
+    }, [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: 'Home lab', workspaceId: home},
+    ]);
+    // A newer optimistic edit of the same key lands while the migration's
+    // layout write is still in flight. markApplied must record the value this
+    // request sent, so a later failure of the newer edit rolls back to the
+    // confirmed migration value instead of the unconfirmed optimistic edit.
+    let failPins = false;
+    let failStateReads = 0;
+    globalThis.fetch = async (path, {method = 'GET', body = null} = {}) => {
+        if (path === '/api/state') {
+            failStateReads += 1;
+            // Keep the re-read from overwriting state after the failed edit,
+            // so the value the rollback restored stays observable.
+            if (failStateReads > 1)
+                return {ok: false, status: 500, json: async () => ({error: 'down'})};
+            return {ok: true, json: async () => structuredClone(serverState)};
+        }
+        // Hold the layout write open while the optimistic edit lands.
+        await sleep(path === '/api/layout' ? 30 : 0);
+        if (failPins && path === '/api/settings')
+            return {ok: false, status: 400, json: async () => ({error: 'rejected'})};
+        const payload = body ? JSON.parse(body) : null;
+        return {ok: true, json: async () => ({ok: true, key: payload?.key, value: payload?.value ?? null})};
+    };
+    const loading = store.loadState();
+    await sleep(10);
+    state.settings['topbar-metrics'] = ['zen:x'];
+    await loading;
+    assert.deepEqual(state.settings['topbar-metrics'], ['zen:x'],
+        'the optimistic edit stays in state.settings');
+    failPins = true;
+    await store.saveSetting('topbar-metrics', ['zen:x']).catch(() => {});
+    await sleep(50);
+    assert.deepEqual(state.settings['topbar-metrics'], [`go:${work}:5h`],
+        'the failed edit rolls back to the value the migration confirmed');
+});
+
+test('loadState preserves an ambiguous fingerprint-shaped title in a mixed account list', async () => {
+    const work = '6ab9f1eb8f7d';
+    const fingerprintTitle = 'deadbeefcafe';
+    const fingerprintAccount = '015f7e6bc5ae';
+    const serverState = goData({
+        'hidden-accounts': ['go:Work', `go:${fingerprintTitle}`],
+        'topbar-metrics': [`go:Work:5h`, `go:${fingerprintTitle}:7d`],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: `go:${fingerprintTitle}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+            ],
+        }),
+    }, [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: fingerprintTitle, workspaceId: fingerprintAccount},
+    ]);
+    const log = installServer({serverState});
+    await store.loadState();
+    assert.deepEqual(
+        JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id),
+        [`go:${work}`, `go:${fingerprintTitle}`]);
+    assert.deepEqual(state.settings['hidden-accounts'], [`go:${work}`, `go:${fingerprintTitle}`]);
+    assert.deepEqual(state.settings['topbar-metrics'], [`go:${work}:5h`, `go:${fingerprintTitle}:7d`]);
+    const layoutWrite = log.finished.find(entry => entry.path === '/api/layout');
+    assert.deepEqual(layoutWrite.payload.layout.providers.map(provider => provider.id),
+        [`go:${work}`, `go:${fingerprintTitle}`]);
+    assert.deepEqual(layoutWrite.payload.settings['hidden-accounts'],
+        [`go:${work}`, `go:${fingerprintTitle}`]);
+    const pinWrite = log.finished.find(entry => entry.path === '/api/settings');
+    assert.deepEqual(pinWrite.payload.value, [`go:${work}:5h`, `go:${fingerprintTitle}:7d`]);
+
+    const secondState = structuredClone(serverState);
+    secondState.settings = structuredClone(state.settings);
+    const secondLoad = installServer({serverState: secondState});
+    await store.loadState();
+    assert.equal(secondLoad.finished.length, 0, 'second load must issue no migration writes');
+});
+
+test('a later layout edit keeps ambiguous account entries and prunes removed entries', async () => {
+    const work = '6ab9f1eb8f7d';
+    const ambiguous = 'deadbeefcafe';
+    const accounts = [
+        {index: 1, title: 'Work', workspaceId: work},
+        {index: 2, title: ambiguous, workspaceId: '015f7e6bc5ae'},
+    ];
+    const serverState = goData({
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [
+                {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+                {id: `go:${ambiguous}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+                {id: 'go:Removed', gaugeColumns: 1, order: ['5h'], col: 2, row: 1},
+            ],
+        }),
+    }, accounts);
+    const log = installServer({serverState});
+    await store.loadState();
+    assert.deepEqual(
+        JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id),
+        [`go:${work}`, `go:${ambiguous}`, 'go:Removed']);
+
+    await store.saveLayoutColumns(2);
+    const layoutWrite = log.finished.filter(entry => entry.path === '/api/layout').at(-1);
+    const ids = layoutWrite.payload.layout.providers.map(provider => provider.id);
+    assert.ok(ids.includes(`go:${ambiguous}`), 'preserve the ambiguous legacy layout entry');
+    assert.ok(ids.includes(`go:${work}`), 'keep the current fingerprint card');
+    assert.ok(!ids.includes('go:Removed'), 'prune a removed non-ambiguous account');
+    assert.deepEqual(
+        JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id), ids);
+});
+
+test('loadState prunes stale hidden entries with only an ambiguous account', async () => {
+    const title = 'deadbeefcafe';
+    const account = {index: 1, title, workspaceId: '015f7e6bc5ae'};
+    const serverState = goData({
+        'hidden-accounts': [`go:${title}`, 'go:Removed'],
+        'topbar-metrics': [`go:${title}:7d`, 'go:Removed:5h'],
+        'popup-layout': JSON.stringify({
+            version: 1, columns: 3,
+            providers: [{id: `go:${title}`, gaugeColumns: 1, order: ['30d'], col: 0, row: 0}],
+        }),
+    }, [account]);
+    const log = installServer({serverState});
+    await store.loadState();
+    assert.deepEqual(state.settings['hidden-accounts'], [`go:${title}`]);
+    assert.deepEqual(state.settings['topbar-metrics'], [`go:${title}:7d`]);
+    assert.deepEqual(
+        JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id),
+        [`go:${title}`]);
+    assert.deepEqual(log.finished.map(entry => entry.payload.key), ['hidden-accounts', 'topbar-metrics']);
+
+    const secondState = structuredClone(serverState);
+    secondState.settings = structuredClone(state.settings);
+    const secondLoad = installServer({serverState: secondState});
+    await store.loadState();
+    assert.equal(secondLoad.finished.length, 0, 'second load must issue no migration writes');
+});
+
+test('loadState migrates duplicate-title and sanitizer-collision ids end to end', async () => {
+    // The plain settings endpoint rejects popup-layout, as the real one does.
+    const fail = entry => entry.path === '/api/settings' && entry.payload?.key === 'popup-layout';
+    const cases = [
+        {
+            accounts: [
+                {title: 'Work', workspaceId: 'aaaaaa111111'},
+                {title: 'Work', workspaceId: 'bbbbbb222222'},
+            ],
+            saved: ['go:Work', 'go:Work#bbbbbb'],
+            expected: ['go:aaaaaa111111', 'go:bbbbbb222222'],
+        },
+        {
+            accounts: [
+                {title: 'a_b', workspaceId: '111111111111'},
+                {title: 'a b', workspaceId: '222222222222'},
+            ],
+            // 'a b' sorts before 'a_b', so it owned the plain suffix before.
+            saved: ['go:a_b#2', 'go:a_b'],
+            expected: ['go:111111111111', 'go:222222222222'],
+        },
+    ];
+    for (const [index, item] of cases.entries()) {
+        const serverState = goData({
+            'popup-layout': JSON.stringify({version: 1, columns: 3, providers: item.saved.map((id, position) => ({
+                id, gaugeColumns: 1, order: ['5h'], col: position, row: 0,
+            }))}),
+        }, item.accounts);
+        const log = installServer({serverState, fail});
+        await store.loadState();
+        assert.deepEqual(
+            JSON.parse(state.settings['popup-layout']).providers.map(provider => provider.id),
+            item.expected, `case ${index}`);
+        const layoutWrite = log.finished.find(entry => entry.path === '/api/layout');
+        assert.ok(layoutWrite, `case ${index}: the migrated layout is persisted`);
+        assert.deepEqual(
+            layoutWrite.payload.layout.providers.map(provider => provider.id),
+            item.expected, `case ${index}`);
+    }
+});

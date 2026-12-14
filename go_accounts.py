@@ -118,7 +118,7 @@ def layout_accounts(accounts: list[dict]) -> list[dict]:
     return [
         {"index": account["index"], "title": title, "workspaceId": workspace_id}
         for account, title, workspace_id in zip(
-            accounts, titles, workspace_ids(accounts, titles)
+            accounts, titles, workspace_ids(accounts)
         )
     ]
 
@@ -146,32 +146,39 @@ def account_titles(accounts: list[dict]) -> list[str]:
     return titles
 
 
-def workspace_ids(accounts: list[dict], titles: list[str]) -> list[str]:
+def workspace_ids(accounts: list[dict]) -> list[str]:
     """Stable layout ids; the single auth.json account keeps the bare key.
 
-    A duplicated title gets a suffix derived from the key, not from list
-    position, so two accounts with the same title never share an id.
+    Each saved account is identified by the fingerprint of its API key, not by
+    its title, so renaming an account keeps its saved layout card, gauge
+    columns, gauge order and hidden state.  A key that appears twice in a
+    hand-edited file still gets distinct ids.  Replacing the key changes the
+    id: it is a different credential, and the fingerprint is the only stable
+    identity that never includes the key itself.
     """
     if len(accounts) == 1 and accounts[0].get("source") == "auth.json":
         return [""]
     seen: set[str] = set()
     ids: list[str] = []
-    for account, title in zip(accounts, titles):
-        candidate = title
-        if candidate in seen:
-            suffix = key_fingerprint(str(account.get("key") or ""))[:6]
-            candidate = f"{title}#{suffix}"
-            counter = 2
-            while candidate in seen:
-                candidate = f"{title}#{suffix}-{counter}"
-                counter += 1
+    for account in accounts:
+        fingerprint = key_fingerprint(str(account.get("key") or ""))
+        candidate = fingerprint
+        counter = 2
+        while candidate in seen:
+            candidate = f"{fingerprint}#{counter}"
+            counter += 1
         seen.add(candidate)
         ids.append(candidate)
     return ids
 
 
 def key_fingerprint(key: str) -> str:
-    """Short non-reversible fingerprint used to notice a replaced key."""
+    """Short non-reversible key fingerprint.
+
+    ``workspace_ids`` uses it as the stable layout id of a saved account, and
+    the Go cache uses it to notice a replaced key, without ever storing the
+    key itself.
+    """
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
 

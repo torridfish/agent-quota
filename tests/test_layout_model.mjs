@@ -1028,3 +1028,219 @@ test('migrateLayoutJson migrates the legacy labels of account and workspace card
     assert.deepEqual(migrated.providers[0].order, ['5h', '7d', '30d']);
     assert.deepEqual(migrated.providers[1].order, ['7d']);
 });
+
+test('title-based account ids migrate to the key fingerprints', async () => {
+    const {
+        accountTitleIdMap,
+        legacyAccountWorkspaceIds,
+        migrateAccountTitleEntries,
+        migrateAccountTitleLayoutJson,
+    } = await layoutModule;
+    const accounts = [
+        {title: 'Work', workspaceId: '6ab9f1eb8f7d'},
+        {title: 'Home lab', workspaceId: '015f7e6bc5ae'},
+    ];
+    assert.deepEqual(legacyAccountWorkspaceIds(accounts), ['Work', 'Home lab']);
+    assert.deepEqual([...accountTitleIdMap('go', accounts)], [
+        ['go:Work', 'go:6ab9f1eb8f7d'],
+        ['go:Home_lab', 'go:015f7e6bc5ae'],
+    ]);
+    const layout = {columns: 3, providers: [
+        {id: 'claude', gaugeColumns: 1, order: ['5h'], col: 0, row: 0},
+        {id: 'go:Work', gaugeColumns: 2, order: ['5h', '7d'], col: 1, row: 0},
+        {id: 'go:Home_lab', gaugeColumns: 1, order: ['30d', '7d'], col: 2, row: 0},
+    ]};
+    const migrated = migrateAccountTitleEntries(layout, 'go', accounts);
+    assert.deepEqual(migrated.providers.map(entry => entry.id), [
+        'claude', 'go:6ab9f1eb8f7d', 'go:015f7e6bc5ae',
+    ]);
+    assert.deepEqual(migrated.providers[1], {
+        id: 'go:6ab9f1eb8f7d', gaugeColumns: 2, order: ['5h', '7d'], col: 1, row: 0,
+    });
+    assert.deepEqual(migrated.providers[2], {
+        id: 'go:015f7e6bc5ae', gaugeColumns: 1, order: ['30d', '7d'], col: 2, row: 0,
+    });
+    // Applying the migration again is a no-op.
+    assert.equal(migrateAccountTitleEntries(migrated, 'go', accounts), migrated);
+    const raw = JSON.stringify(layout);
+    assert.deepEqual(
+        JSON.parse(migrateAccountTitleLayoutJson(raw, 'go', accounts)).providers.map(entry => entry.id),
+        ['claude', 'go:6ab9f1eb8f7d', 'go:015f7e6bc5ae']);
+    assert.equal(migrateAccountTitleLayoutJson('', 'go', accounts), '');
+    assert.equal(migrateAccountTitleLayoutJson(raw, 'go', []), raw);
+});
+
+test('a repeated title migrates both account cards, including the collision id', async () => {
+    const {legacyAccountWorkspaceIds, migrateAccountTitleEntries} = await layoutModule;
+    const accounts = [
+        {title: 'Work', workspaceId: 'aaaaaa111111'},
+        {title: 'Work', workspaceId: 'bbbbbb222222'},
+    ];
+    assert.deepEqual(legacyAccountWorkspaceIds(accounts), ['Work', 'Work#bbbbbb']);
+    const layout = {providers: [
+        {id: 'go:Work', gaugeColumns: 1, order: []},
+        {id: 'go:Work#bbbbbb', gaugeColumns: 2, order: []},
+    ]};
+    assert.deepEqual(
+        migrateAccountTitleEntries(layout, 'go', accounts).providers.map(entry => entry.id),
+        ['go:aaaaaa111111', 'go:bbbbbb222222']);
+});
+
+test('collision-resolved sanitised ids stay with the account that owned them', async () => {
+    const {migrateAccountTitleEntries} = await layoutModule;
+    // 'a b' sorts before 'a_b', so it owned the plain suffix before #45.
+    const accounts = [
+        {title: 'a_b', workspaceId: '111111111111'},
+        {title: 'a b', workspaceId: '222222222222'},
+    ];
+    const layout = {providers: [{id: 'go:a_b#2'}, {id: 'go:a_b'}]};
+    assert.deepEqual(
+        migrateAccountTitleEntries(layout, 'go', accounts).providers.map(entry => entry.id),
+        ['go:111111111111', 'go:222222222222']);
+});
+
+test('title-based hidden account entries migrate to the key fingerprints', async () => {
+    const {migrateAccountTitleHiddenEntries} = await layoutModule;
+    const accounts = [
+        {title: 'Work', workspaceId: '6ab9f1eb8f7d'},
+        {title: 'Home lab', workspaceId: '015f7e6bc5ae'},
+    ];
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', accounts, ['go:Work', 'zen:x']),
+        ['go:6ab9f1eb8f7d', 'zen:x']);
+    // An old entry whose current form is already saved is stale and dropped.
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', accounts,
+            ['go:Home lab', 'go:015f7e6bc5ae', 'zen:x']),
+        ['go:015f7e6bc5ae', 'zen:x']);
+    const entries = ['go:6ab9f1eb8f7d', 'zen:x'];
+    assert.equal(migrateAccountTitleHiddenEntries('go', accounts, entries), entries);
+    assert.equal(migrateAccountTitleHiddenEntries('go', [], entries), entries);
+});
+
+test('hidden migration prunes stale entries when every title is ambiguous', async () => {
+    const {migrateAccountTitleHiddenEntries} = await layoutModule;
+    const ambiguous = {title: 'deadbeefcafe', workspaceId: '015f7e6bc5ae'};
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', [ambiguous],
+            ['go:deadbeefcafe', 'go:Removed']),
+        ['go:deadbeefcafe']);
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', [ambiguous, {title: 'Work', workspaceId: '6ab9f1eb8f7d'}],
+            ['go:deadbeefcafe', 'go:Removed']),
+        ['go:deadbeefcafe']);
+});
+
+test('fingerprint-shaped titles stay intact across layout, hidden and pin migration', async () => {
+    const {
+        migrateAccountTitleHiddenEntries,
+        migrateAccountTitleLayoutJson,
+        migrateAccountTitleTopbarPins,
+    } = await layoutModule;
+    const accounts = [
+        {title: 'Work', workspaceId: '6ab9f1eb8f7d'},
+        {title: 'deadbeefcafe', workspaceId: '015f7e6bc5ae'},
+    ];
+    const legacy = {
+        version: 1,
+        columns: 3,
+        providers: [
+            {id: 'go:Work', gaugeColumns: 2, order: ['7d', '5h'], col: 1, row: 2},
+            {id: 'go:deadbeefcafe', gaugeColumns: 1, order: ['30d'], col: 0, row: 0},
+        ],
+    };
+    let raw = JSON.stringify(legacy);
+    let hidden = ['go:Work', 'go:deadbeefcafe'];
+    let pins = ['go:Work:5h', 'go:deadbeefcafe:7d'];
+    const migrate = () => {
+        raw = migrateAccountTitleLayoutJson(raw, 'go', accounts);
+        hidden = migrateAccountTitleHiddenEntries('go', accounts, hidden);
+        pins = migrateAccountTitleTopbarPins('go', accounts, pins);
+    };
+    migrate();
+    assert.deepEqual(JSON.parse(raw).providers.map(entry => entry.id), [
+        'go:6ab9f1eb8f7d', 'go:deadbeefcafe',
+    ]);
+    assert.deepEqual(hidden, ['go:6ab9f1eb8f7d', 'go:deadbeefcafe']);
+    assert.deepEqual(pins, ['go:6ab9f1eb8f7d:5h', 'go:deadbeefcafe:7d']);
+    const once = {raw, hidden, pins};
+    migrate();
+    assert.deepEqual({raw, hidden, pins}, once, 'migration must be idempotent');
+
+    // The ambiguous title is preserved even when it is the only saved account.
+    const single = [{title: 'deadbeefcafe', workspaceId: '015f7e6bc5ae'}];
+    const singleLayout = JSON.stringify({providers: [{id: 'go:deadbeefcafe'}]});
+    assert.equal(migrateAccountTitleLayoutJson(singleLayout, 'go', single), singleLayout);
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', single, ['go:deadbeefcafe']),
+        ['go:deadbeefcafe']);
+    assert.deepEqual(
+        migrateAccountTitleTopbarPins('go', single, ['go:deadbeefcafe:7d']),
+        ['go:deadbeefcafe:7d']);
+});
+
+test('fingerprint-shaped duplicate-title suffixes stay ambiguous in all migrations', async () => {
+    const {
+        migrateAccountTitleHiddenEntries,
+        migrateAccountTitleLayoutJson,
+        migrateAccountTitleTopbarPins,
+    } = await layoutModule;
+    // The old duplicate-title form appends six fingerprint characters. Keep
+    // this raw legacy workspace id ambiguous too.
+    const title = 'deadbeefcafe#abcdef';
+    const accounts = [{title, workspaceId: '015f7e6bc5ae'}];
+    const raw = JSON.stringify({providers: [{id: `go:${title}`}]});
+    assert.equal(migrateAccountTitleLayoutJson(raw, 'go', accounts), raw);
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', accounts, [`go:${title}`]),
+        [`go:${title}`]);
+    assert.deepEqual(
+        migrateAccountTitleTopbarPins('go', accounts, [`go:${title}:7d`]),
+        [`go:${title}:7d`]);
+});
+
+test('top-bar pins migrate to the fingerprint scope and stale entries are dropped', async () => {
+    const {migrateAccountTitleTopbarPins} = await layoutModule;
+    const accounts = [
+        {title: 'Work', workspaceId: '6ab9f1eb8f7d'},
+        {title: 'Home lab', workspaceId: '015f7e6bc5ae'},
+    ];
+    const pins = [
+        'go:Work:5h',
+        'go:Home lab:7d',
+        'go:6ab9f1eb8f7d:5h',
+        'go:Old:5h',
+        'go:30d',
+        'zen:x:Balance',
+    ];
+    assert.deepEqual(migrateAccountTitleTopbarPins('go', accounts, pins), [
+        // The old Work pin maps to the fingerprint entry that is already
+        // listed, so the duplicate is dropped instead of saved twice.
+        'go:015f7e6bc5ae:7d',
+        'go:6ab9f1eb8f7d:5h',
+        'go:30d',
+        'zen:x:Balance',
+    ]);
+    const migrated = migrateAccountTitleTopbarPins('go', accounts, pins);
+    assert.equal(migrateAccountTitleTopbarPins('go', accounts, migrated), migrated);
+    // A provider with no account id leaves the pins alone.
+    assert.equal(migrateAccountTitleTopbarPins('go', [], pins), pins);
+});
+
+test('pin migration matches full colon-containing account titles', async () => {
+    const {migrateAccountTitleHiddenEntries, migrateAccountTitleTopbarPins} = await layoutModule;
+    const accounts = [{title: 'Work:Primary', workspaceId: '6ab9f1eb8f7d'}];
+    assert.deepEqual(
+        migrateAccountTitleTopbarPins('go', accounts, [
+            'go:Work:Primary:5h',
+            'go:Work:Removed:5h',
+            'go:30d',
+        ]),
+        ['go:6ab9f1eb8f7d:5h', 'go:30d']);
+    assert.deepEqual(
+        migrateAccountTitleHiddenEntries('go', accounts, [
+            'go:Work:Primary',
+            'go:Work:Removed',
+        ]),
+        ['go:6ab9f1eb8f7d']);
+});
