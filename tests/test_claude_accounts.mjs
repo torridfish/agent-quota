@@ -148,6 +148,32 @@ test('saveClaudeAccounts posts to the Claude endpoint and forgets removed accoun
         ['claude:fp-home']);
 });
 
+test('saveClaudeAccounts sends the rendered snapshot with each workspace id', async () => {
+    const log = fakeClaudeAccountsSave([
+        {index: 1, title: 'Office', workspaceId: 'fp-work'},
+    ]);
+    hydrate(claudeData());
+    const expected = (store.state.data.claudeAccounts ?? []).map(
+        ({index, title, workspaceId}) => ({index, title, workspaceId}));
+    await store.saveClaudeAccounts([{index: 1, title: 'Office'}], expected);
+    const call = log.find(entry => entry.path === '/api/claude-accounts');
+    assert.deepEqual(call.payload.expected, [
+        {index: 1, title: 'Work', workspaceId: 'fp-work'},
+        {index: 2, title: 'Home', workspaceId: 'fp-home'},
+    ]);
+});
+
+test('the Claude account editor sends the workspace id with its snapshot', () => {
+    const source = readFileSync(
+        new URL('../gnome-shell-extension/web-settings/providers.js', import.meta.url),
+        'utf-8');
+    const body = source.slice(
+        source.indexOf('function claudeAccountsEditor()'),
+        source.indexOf('function geminiLabelsEditor()'));
+    assert.match(body, /workspaceId: account\.workspaceId/);
+    assert.match(body, /saveClaudeAccounts\(/);
+});
+
 test('the first Claude account inherits the legacy bare claude layout entry', () => {
     const raw = JSON.stringify({columns: 3, providers: [{id: 'claude', order: ['5h', '7d']}]});
     const ids = ['fp-work', 'fp-home'];

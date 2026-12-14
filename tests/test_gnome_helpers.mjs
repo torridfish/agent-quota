@@ -115,6 +115,24 @@ test('provider plan replaces the provider name and can hide org names', () => {
         providerPlan({key: 'codex', plan: 'Business (Studio)'}, false),
         'Business',
     );
+    // A saved Claude account title is the user's own text and is never
+    // rewritten, even when it ends in parentheses: two accounts titled
+    // "Work (EU)" and "Work (US)" must stay distinguishable.
+    assert.equal(
+        providerPlan({key: 'claude', plan: 'Work (EU)', workspace_id: 'fp-eu'}, false),
+        'Work (EU)',
+    );
+    assert.equal(
+        providerPlan({key: 'claude', plan: 'Work (US)', workspace_id: 'fp-us'}, false),
+        'Work (US)',
+    );
+    // The single browser account has no workspace id and keeps the old rule.
+    assert.equal(providerPlan({key: 'claude', plan: 'Team (Elsa Lab)'}, false), 'Team');
+    // A Codex workspace card still strips the workspace name.
+    assert.equal(
+        providerPlan({key: 'codex', plan: 'Business (Studio)', workspace_id: 'ws-1'}, false),
+        'Business',
+    );
     // Only Claude and Codex strip workspace suffixes.
     assert.equal(providerPlan({key: 'go', plan: 'Team (Studio)'}, false), 'Team (Studio)');
     assert.equal(providerPlan({key: 'gemini', plan: '', name: 'Gemini'}), 'Gemini');

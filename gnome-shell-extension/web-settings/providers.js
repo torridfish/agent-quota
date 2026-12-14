@@ -404,8 +404,14 @@ function goAccountsEditor() {
 function claudeAccountsEditor() {
     const accounts = state.data.claudeAccounts ?? [];
     // The page's view of the list, sent with every write so a stale tab cannot
-    // edit a different account after the indexes were renumbered.
-    const expected = () => accounts.map(account => ({index: account.index, title: account.title}));
+    // edit a different account after the indexes were renumbered.  The
+    // workspaceId is the account's key fingerprint, so a replaced session key
+    // (same index and title) is still detected as a different account.
+    const expected = () => accounts.map(account => ({
+        index: account.index,
+        title: account.title,
+        workspaceId: account.workspaceId,
+    }));
     // Titles here are the resolved ones, so saving a row makes its default
     // explicit; that keeps the title stable when another account is removed.
     const keptEntries = list => list.map(account => ({index: account.index, title: account.title}));
