@@ -59,6 +59,13 @@ jq -c --argjson max_age "$MAX_AGE" --arg state "$STATE" '
   (try (.generated_at | epoch) catch null) as $generated
   | (if $generated == null then 0 else (now - $generated) end) as $writer_age
 
+  # Failed provider cards are data too: list them even when they expose no
+  # metric, so an all-auth-err state never looks healthy.
+  | ([.statuses[]? | select(.state != "ok")
+      | "\(.name // .key // "?"): \(.state // "error")"
+        + (if (.error // "") != "" then ": " + .error else "" end)]
+    ) as $failed
+
   | ([.statuses[]? as $card
       | ($card.metrics // [])[]
       | select(.remaining != null)
@@ -81,14 +88,17 @@ jq -c --argjson max_age "$MAX_AGE" --arg state "$STATE" '
       {
         text: "agent-quota stale",
         tooltip: ("The writer has not refreshed for \($writer_age | round)s."
-                  + "\n  agent-quota --write-state \($state) --interval 60"),
+                  + "\n  agent-quota --write-state \($state) --interval 60"
+                  + (if ($failed | length) > 0
+                     then "\n" + ($failed | join("\n")) else "" end)),
         class: "warning"
       }
     elif $worst == null then
       {
-        text: "agent-quota",
-        tooltip: ("No quota metrics in \($state)"),
-        class: "ok"
+        text: (if ($failed | length) > 0
+               then "agent-quota error" else "agent-quota" end),
+        tooltip: (($failed + ["No quota metrics in \($state)"]) | join("\n")),
+        class: (if ($failed | length) > 0 then "critical" else "ok" end)
       }
     else
       {
@@ -98,8 +108,11 @@ jq -c --argjson max_age "$MAX_AGE" --arg state "$STATE" '
                   + (if ($stale | length) > 0
                      then ["", "stale provider data: \($stale | join(", "))"]
                      else [] end)
+                  + (if ($failed | length) > 0
+                     then [""] + $failed else [] end)
                   | join("\n")),
-        class: (if ($stale | length) > 0 and $worst.state == "ok"
+        class: (if ($failed | length) > 0 then "critical"
+                elif ($stale | length) > 0 and $worst.state == "ok"
                 then "warning" else $worst.state end)
       }
     end

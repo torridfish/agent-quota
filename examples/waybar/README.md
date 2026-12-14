@@ -10,10 +10,13 @@ line, because waybar parses each output line independently:
 
 - `text`: the worst single metric, for example `Claude 7d 8%`.
 - `tooltip`: every metric of every provider, one per line, plus a note when
-  any provider's cached data is older than that provider's own TTL.
-- `class`: `ok`, `warning`, or `critical` from the worst metric. `warning` is
-  also used when provider data is stale, and when the writer has not run for
-  `AGENT_QUOTA_MAX_AGE` seconds (the text then reads `agent-quota stale`).
+  any provider's cached data is older than that provider's own TTL. Failed
+  providers are always listed with their state and error.
+- `class`: `ok`, `warning`, or `critical`. A failed provider makes it
+  `critical` (an all-failed state reads `agent-quota error` instead of a
+  healthy-looking empty module). `warning` is used when provider data is
+  stale, and when the writer has not run for `AGENT_QUOTA_MAX_AGE` seconds
+  (the text then reads `agent-quota stale`).
 
 The writer age is measured at read time from `generated_at`, so a stopped
 writer is detected even when its last snapshot was fresh. Provider freshness
