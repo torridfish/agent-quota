@@ -5,14 +5,21 @@ It reads a JSON file that `agent-quota --write-state` keeps current, so the
 panel never spawns the Python backend; see `docs/state-file.md` for the file
 format.
 
-`agent-quota-waybar.sh` requires `jq`. It prints one waybar module payload:
+`agent-quota-waybar.sh` requires `jq`. It prints exactly one compact JSON
+line, because waybar parses each output line independently:
 
 - `text`: the worst single metric, for example `Claude 7d 8%`.
-- `tooltip`: every metric of every provider, one per line.
-- `class`: `ok`, `warning`, or `critical` from the worst metric, or `stale`
-  (mapped to the `warning` style) when the newest provider cache file is
-  older than `AGENT_QUOTA_MAX_AGE` seconds, which usually means the writer
-  stopped running.
+- `tooltip`: every metric of every provider, one per line, plus a note when
+  any provider's cached data is older than that provider's own TTL.
+- `class`: `ok`, `warning`, or `critical` from the worst metric. `warning` is
+  also used when provider data is stale, and when the writer has not run for
+  `AGENT_QUOTA_MAX_AGE` seconds (the text then reads `agent-quota stale`).
+
+The writer age is measured at read time from `generated_at`, so a stopped
+writer is detected even when its last snapshot was fresh. Provider freshness
+is evaluated separately, with the TTL the fetch actually applied (60 seconds
+for most providers, 120 for Gemini, OpenCode Go and OpenCode Zen, 15 for a Go
+entry with errors).
 
 Metrics without a remaining percentage (for example a currency balance) are
 skipped in the text and tooltip.
@@ -45,6 +52,11 @@ skipped in the text and tooltip.
    systemctl --user enable --now agent-quota.service
    ```
 
+   Only one writer may run per state file: the writer holds
+   `<state>.lock`, and a second instance exits with a message instead of
+   racing. systemd's `Restart=on-failure` will retry a failed writer, but a
+   duplicate unit entry cannot start.
+
 3. Add the module to your waybar config:
 
    ```jsonc
@@ -69,7 +81,7 @@ skipped in the text and tooltip.
 | Variable | Default | Meaning |
 |---|---|---|
 | `AGENT_QUOTA_STATE` | `$XDG_CACHE_HOME/agent-quota/state.json`, then `~/.cache/agent-quota/state.json` | State file to read. |
-| `AGENT_QUOTA_MAX_AGE` | `600` | Seconds after which the newest provider cache file counts as stale. |
+| `AGENT_QUOTA_MAX_AGE` | `600` | Seconds since `generated_at` after which the writer counts as stopped. |
 
 If the state file is missing or unreadable, the module shows `agent-quota`
 with the path and the start command in the tooltip, styled `critical`.
