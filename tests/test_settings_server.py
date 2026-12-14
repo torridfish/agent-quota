@@ -1786,6 +1786,21 @@ class SetLayoutTests(unittest.TestCase):
             self.assertEqual(app.backend.values["layout-gap"], 8)
             self.assertEqual(tomllib.loads(path.read_text())["gnome"]["layout-gap"], 8)
 
+    def test_gemini_workspace_hidden_accounts_and_pools(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self.app(Path(temporary) / "config.toml")
+            app.provider_ids = {"gemini"}
+            workspace = "gemini:1234567890abcdef"
+            settings = {
+                "hidden-accounts": [workspace],
+                "hidden-pools": [json.dumps({"key": workspace, "pool": "C/C"})],
+            }
+            app.set_layout({"layout": {"columns": 1, "providers": [
+                {"id": workspace, "gaugeColumns": 1, "order": []},
+            ]}, "settings": settings})
+            for key, value in settings.items():
+                self.assertEqual(app.backend.values[key], value)
+
     def test_account_title_migration_write_is_accepted(self) -> None:
         # The payload the settings-page migration sends: renamed fingerprint
         # ids plus hidden-accounts, exactly as POST /api/layout accepts.
@@ -3066,6 +3081,43 @@ class ConfigErrorReportingTests(unittest.TestCase):
             self.assertEqual(state["settings"]["hidden-metrics"], ["claude:7d"])
             self.assertEqual(state["metricOptions"], {"claude": ["7d"]})
 
+    def test_gemini_accounts_state_and_label_edits_keep_secrets_private(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            app = self.app(directory / "config.toml")
+            store = app.secrets = server.SecretStore([{"id": "gemini"}], directory)
+            labels = {"plan": "Pro", "user": "me@example.com"}
+            store.set_gemini_labels(labels)
+            saved = store.set_gemini_accounts([{"key": "private-token", "title": "Work"}], [])
+            state = app.state()
+            self.assertEqual(state["geminiLabels"], labels)
+            self.assertEqual(state["geminiAccounts"], saved)
+            self.assertIsNone(state["geminiAccountsError"])
+            self.assertNotIn("private-token", json.dumps(state))
+            store.set_gemini_labels({"plan": "Ultra", "user": ""})
+            self.assertEqual(store.gemini_accounts(), saved)
+            self.assertEqual(store.set_gemini_accounts([], saved), [])
+            self.assertEqual(store.gemini_labels()["plan"], "Ultra")
+
+    def test_gemini_accounts_unreadable_file_and_missing_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            app = self.app(directory / "config.toml")
+            app.secrets = server.SecretStore([{"id": "gemini"}], directory)
+            path = directory / "gemini.conf"
+            path.write_bytes(b"private-token\xff")
+            state = app.state()
+            self.assertEqual(state["geminiAccounts"], [])
+            self.assertIn("gemini.conf", state["geminiAccountsError"])
+            self.assertNotIn("private-token", state["geminiAccountsError"])
+            with self.assertRaises(server.CredentialFileError):
+                app.secrets.set_gemini_accounts([], [])
+            self.assertEqual(path.read_bytes(), b"private-token\xff")
+            store = server.SecretStore([], directory)
+            self.assertEqual(store.gemini_accounts(), [])
+            with self.assertRaises(ValueError):
+                store.set_gemini_accounts([], [])
+
     def test_state_includes_the_gemini_labels(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             app = self.app(Path(temporary) / "config.toml")
@@ -3358,6 +3410,9 @@ class WriteFailureAtomicityTests(unittest.TestCase):
 
 class SettingsErrorHttpTests(unittest.TestCase):
     def post(self, app: object, route: str, body: dict) -> tuple[int, dict]:
+        return self.request(app, route, "POST", body)
+
+    def request(self, app, route, method, body=None, token="good-token") -> tuple[int, dict]:
         import http.client
         app.token = "good-token"
         httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -3370,8 +3425,8 @@ class SettingsErrorHttpTests(unittest.TestCase):
         self.addCleanup(httpd.shutdown)
         connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
         connection.request(
-            "POST", route, body=json.dumps(body),
-            headers={server.TOKEN_HEADER: "good-token", "Content-Type": "application/json"})
+            method, route, body=json.dumps(body) if body is not None else None,
+            headers={server.TOKEN_HEADER: token, "Content-Type": "application/json"})
         response = connection.getresponse()
         payload = json.loads(response.read())
         connection.close()
@@ -3409,6 +3464,39 @@ class SettingsErrorHttpTests(unittest.TestCase):
             "error": "/x/zai.conf could not be read: nope",
             "code": "credential_unreadable",
         })
+
+    def test_gemini_accounts_routes_guard_keys_and_stale_edits(self) -> None:
+        route = "/api/gemini-accounts"
+        with tempfile.TemporaryDirectory() as temporary:
+            app = mock.Mock(web_dir=Path(temporary))
+            app.secrets = server.SecretStore([{"id": "gemini"}], Path(temporary))
+            status, payload = self.post(app, route, {
+                "accounts": [{"key": "private-token", "title": "Work"}], "expected": [],
+            })
+            self.assertEqual(status, 200)
+            saved, = payload["accounts"]
+            self.assertEqual(set(saved), {"index", "title", "workspaceId"})
+            self.assertEqual((saved["index"], saved["title"]), (1, "Work"))
+            self.assertNotIn("private-token", json.dumps(payload))
+            self.assertEqual(self.request(app, route, "GET", token="bad")[0], 403)
+            self.assertEqual(self.request(app, route, "GET"), (200, payload))
+            for expected in (None, [], [dict(saved, workspaceId="old")]):
+                status, error = self.post(app, route, {"accounts": [], "expected": expected})
+                self.assertEqual(status, 400)
+                self.assertNotIn("private-token", json.dumps(error))
+            self.assertEqual(app.secrets.gemini_accounts(), payload["accounts"])
+
+    def test_gemini_accounts_routes_report_credential_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = mock.Mock(web_dir=Path(temporary))
+            app.secrets = server.SecretStore([{"id": "gemini"}], Path(temporary))
+            (Path(temporary) / "gemini.conf").write_bytes(b"private-token\xff")
+            for method in ("GET", "POST"):
+                status, payload = self.request(app, "/api/gemini-accounts", method,
+                    {"accounts": [], "expected": []} if method == "POST" else None)
+                self.assertEqual(status, 500)
+                self.assertEqual(payload["code"], "credential_unreadable")
+                self.assertNotIn("private-token", json.dumps(payload))
 
     def test_gemini_labels_route_saves_and_returns_the_labels(self) -> None:
         app = mock.Mock()
@@ -3757,7 +3845,7 @@ class LogRedactionTests(unittest.TestCase):
 
 class ServerVersionTests(unittest.TestCase):
     def test_version_matches_what_prefs_js_parses(self) -> None:
-        self.assertEqual(server.SERVER_VERSION, 15)
+        self.assertEqual(server.SERVER_VERSION, 16)
         # prefs.js reads the number with this exact pattern from the source.
         match = re.search(r"^SERVER_VERSION\s*=\s*(\d+)", SERVER_PATH.read_text(), re.MULTILINE)
         self.assertIsNotNone(match)
