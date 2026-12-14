@@ -1438,9 +1438,11 @@ class CodexRefreshDeadlineTests(unittest.TestCase):
                 release.set()
                 timer.cancel()
             saved = codex_accounts.load_saved_accounts(path)
-        self.assertNotIn("_error", usages[0])
+        # The rotation persisted even though the deadline passed mid-exchange;
+        # the post-deadline usage retry is refused (a timeout card is fine).
         self.assertEqual(saved[0]["key"], "fresh")
         self.assertEqual(saved[0]["refresh_token"], "rotated")
+        self.assertEqual(usages[0]["identity"]["workspace_id"], codex_accounts.key_fingerprint("single-use"))
 
     def test_workers_do_not_start_queued_accounts_after_the_deadline(self) -> None:
         import threading
@@ -1587,3 +1589,193 @@ class CodexAliasResolutionTests(unittest.TestCase):
         # single-use token is spent.
         self.assertEqual(exchanges, [])
         self.assertEqual(text, original)
+
+
+class CodexDuplicateIdTests(unittest.TestCase):
+    def test_refresh_of_the_second_duplicate_id_uses_its_own_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=a1\n"
+                "CODEX_REFRESH_TOKEN_1=r1\n"
+                "CODEX_ID_1=shared-id\n"
+                "CODEX_TITLE_1=One\n"
+                "CODEX_ACCESS_TOKEN_2=a2\n"
+                "CODEX_REFRESH_TOKEN_2=r2\n"
+                "CODEX_ID_2=shared-id\n"
+                "CODEX_TITLE_2=Two\n",
+            )
+            snapshot = codex_accounts.load_saved_accounts(path)
+            exchanges = []
+
+            def exchange(refresh_token):
+                exchanges.append(refresh_token)
+                return "fresh2", "rotated2"
+
+            returned = codex_accounts.refresh_saved_account(
+                snapshot[1], exchange, path
+            )
+            saved = codex_accounts.load_saved_accounts(path)
+            text = path.read_text(encoding="utf-8")
+        # Account 2 must rotate with its own refresh token and only its lines.
+        self.assertEqual(exchanges, ["r2"])
+        self.assertEqual(returned["key"], "fresh2")
+        self.assertEqual(saved[1]["key"], "fresh2")
+        self.assertEqual(saved[1]["refresh_token"], "rotated2")
+        self.assertEqual(saved[0]["key"], "a1")
+        self.assertIn("CODEX_ACCESS_TOKEN_1=a1", text)
+        self.assertIn("CODEX_ACCESS_TOKEN_2=fresh2", text)
+
+
+class CodexSetupPreservationTests(unittest.TestCase):
+    def run_setup(self, console, loads, save):
+        import agent_quota
+
+        def capture(accounts, **kwargs):
+            save(accounts)
+
+        with mock.patch.object(agent_quota, "Console", return_value=console), \
+                mock.patch.object(agent_quota.Confirm, "ask", return_value=True), \
+                mock.patch.object(agent_quota, "Prompt") as prompt, \
+                mock.patch.object(codex_accounts, "load_saved_accounts", side_effect=loads), \
+                mock.patch.object(codex_accounts, "save_codex_accounts", side_effect=capture):
+            prompt.ask.side_effect = ["tok", "", "Work", ""]
+            agent_quota._maybe_prompt_for_codex_accounts(console)
+        return prompt
+
+    def test_setup_aborts_when_credentials_changed_while_typing(self) -> None:
+        before = [{"key": "old", "refresh_token": "old-rt", "account_id": "",
+                   "title": "Work", "id": "card-1", "index": 1}]
+        rotated = [{"key": "fresh", "refresh_token": "rotated", "account_id": "",
+                    "title": "Work", "id": "card-1", "index": 1}]
+        saves = []
+        console = mock.Mock()
+        self.run_setup(console, [before, rotated], saves.append)
+        self.assertEqual(saves, [])
+        self.assertTrue(any("changed" in str(call) for call in console.print.call_args_list))
+
+    def test_setup_preserves_existing_id_and_account_id(self) -> None:
+        saved = [{"key": "tok", "refresh_token": "rt", "account_id": "acc-1",
+                  "title": "Work", "id": "card-1", "index": 1}]
+        saves = []
+        console = mock.Mock()
+        self.run_setup(console, [saved, saved], saves.append)
+        self.assertEqual(len(saves), 1)
+        entries = saves[0]
+        self.assertEqual(entries[0]["id"], "card-1")
+        self.assertEqual(entries[0]["account_id"], "acc-1")
+
+
+class CodexBudgetTests(unittest.TestCase):
+    def test_a_past_deadline_stops_before_any_request(self) -> None:
+        import time
+
+        accounts = [account_snapshot()]
+        with mock.patch.object(codex.requests, "Session") as session, \
+                mock.patch.object(codex, "get_cached_or_fetch", self_passthrough_cache()):
+            with self.assertRaises(codex._SafeError):
+                codex._fetch_codex_account_usage_uncached(
+                    accounts[0], deadline=time.monotonic() - 1.0
+                )
+        session.assert_not_called()
+
+    def test_a_retry_does_not_sleep_past_the_deadline(self) -> None:
+        import time
+
+        def script(call):
+            method, url, headers = call
+            if url == "https://chatgpt.com/":
+                return FakeResponse(200, {})
+            return FakeResponse(500, {})
+
+        sleeps = []
+        deadline = time.monotonic() + 0.05
+        with mock.patch.object(codex.time, "sleep", side_effect=lambda value: sleeps.append(value)), \
+                mock.patch.object(codex.requests, "Session", return_value=FakeSession(script)):
+            started = time.monotonic()
+            with self.assertRaises(codex._SafeError):
+                codex._fetch_codex_account_usage_uncached(
+                    account_snapshot(), deadline=deadline
+                )
+            elapsed = time.monotonic() - started
+        self.assertEqual(sleeps, [])
+        self.assertLess(elapsed, 0.5)
+
+
+class CodexRefreshStatusTests(unittest.TestCase):
+    def exchange(self, status):
+        with mock.patch.object(
+                codex.requests, "post", return_value=FakeResponse(status, {})
+        ):
+            return codex._exchange_refresh_token("rt")
+
+    def test_429_and_5xx_are_transient(self) -> None:
+        for status in (408, 429, 500, 503):
+            with self.subTest(status=status):
+                with self.assertRaises(codex._RefreshTransient):
+                    self.exchange(status)
+
+    def test_definitive_auth_failures_reject_the_refresh_token(self) -> None:
+        for status in (400, 401, 403):
+            with self.subTest(status=status):
+                with self.assertRaises(codex._RefreshRejected):
+                    self.exchange(status)
+
+    def test_a_transient_refresh_failure_is_retried(self) -> None:
+        usage = {"plan_type": "pro"}
+
+        def script(call):
+            method, url, headers = call
+            if url == "https://chatgpt.com/":
+                return FakeResponse(200, {})
+            if headers.get("Authorization") == "Bearer fresh":
+                return FakeResponse(200, usage)
+            return FakeResponse(401, {})
+
+        posts = []
+
+        def post(url, json=None, **kwargs):
+            posts.append(1)
+            if len(posts) == 1:
+                return FakeResponse(429, {})
+            return FakeResponse(200, {"access_token": "fresh", "refresh_token": "rotated"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.conf"
+            write_conf(
+                path,
+                "CODEX_ACCESS_TOKEN_1=stale\n"
+                "CODEX_REFRESH_TOKEN_1=single-use\n"
+                "CODEX_TITLE_1=Work\n",
+            )
+            accounts = codex_accounts.load_saved_accounts(path)
+            with mock.patch.object(codex_accounts, "CODEX_CONFIG_PATH", path), \
+                    mock.patch.object(codex, "get_cached_or_fetch", self_passthrough_cache()), \
+                    mock.patch.object(codex.requests, "Session", return_value=FakeSession(script)), \
+                    mock.patch.object(codex.requests, "post", side_effect=post), \
+                    mock.patch.object(codex.time, "sleep"):
+                usages = codex._fetch_codex_account_usages_uncached(accounts)
+            saved = codex_accounts.load_saved_accounts(path)
+        self.assertNotIn("_error", usages[0])
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(saved[0]["key"], "fresh")
+
+
+class CodexClearedAccountIdTests(unittest.TestCase):
+    def test_a_cleared_account_id_is_not_resurrected(self) -> None:
+        def script(call):
+            method, url, headers = call
+            if url == "https://chatgpt.com/":
+                return FakeResponse(200, {})
+            if headers.get("Authorization") == "Bearer fresh":
+                return FakeResponse(200, {"plan_type": "pro"})
+            return FakeResponse(401, {})
+
+        account = account_snapshot(key="stale", account_id="acc-1")
+        updated = dict(account, key="fresh", refresh_token="rotated", account_id="")
+        with mock.patch.object(codex, "get_cached_or_fetch", self_passthrough_cache()), \
+                mock.patch.object(codex, "refresh_saved_account", return_value=updated), \
+                mock.patch.object(codex.requests, "Session", return_value=FakeSession(script)):
+            usage, used = codex._fetch_codex_account_usage_uncached(account)
+        self.assertEqual(used["account_id"], "")

@@ -112,7 +112,15 @@ class _FatalAccountError(_SafeError):
 
 
 class _RefreshRejected(_SafeError):
-    """The OAuth exchange rejected the refresh token (HTTP 4xx)."""
+    """The OAuth exchange rejected the refresh token (definitive auth failure)."""
+
+
+class _RefreshTransient(_SafeError):
+    """The OAuth exchange failed transiently (408/429/5xx/transport)."""
+
+
+class _DeadlineReached(_SafeError):
+    """The account's share of the fetch deadline ran out."""
 
 
 class _RefreshTracker:
@@ -139,7 +147,32 @@ class _RefreshTracker:
         return self._idle.wait(max(0.0, timeout))
 
 
-def _exchange_refresh_token(refresh_token: str) -> tuple[str, str]:
+def _budget_timeout(deadline: float | None, default: float) -> float:
+    """A request timeout that fits inside the remaining account budget."""
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _DeadlineReached("Codex account fetch deadline reached")
+    return max(0.1, min(default, remaining))
+
+
+def _sleep_within_budget(deadline: float | None, seconds: float) -> None:
+    """Sleep only when the account budget can still afford the whole wait."""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _DeadlineReached("Codex account fetch deadline reached")
+        if remaining <= seconds:
+            raise _DeadlineReached(
+                "Codex account fetch deadline reached before a retry"
+            )
+    time.sleep(seconds)
+
+
+def _exchange_refresh_token(
+    refresh_token: str, timeout: float = 15
+) -> tuple[str, str]:
     """Exchange a Codex CLI refresh token for a fresh access token.
 
     Mirrors the refresh request the Codex CLI itself makes and returns
@@ -157,22 +190,25 @@ def _exchange_refresh_token(refresh_token: str) -> tuple[str, str]:
                 "refresh_token": refresh_token,
             },
             impersonate="chrome",
-            timeout=15,
+            timeout=timeout,
         )
     except Exception:
-        raise _SafeError(
+        raise _RefreshTransient(
             "Could not reach the Codex token refresh endpoint"
         ) from None
     status = getattr(response, "status_code", None)
     if status != 200:
         code = status if isinstance(status, int) else "unknown"
-        if isinstance(status, int) and 400 <= status < 500:
+        # 400/401/403 are the definitive credential rejections.  A rate
+        # limit (429), a request timeout (408), a 5xx or any other status is
+        # transient: retrying must not demand a new sign-in.
+        if status in (400, 401, 403):
             raise _RefreshRejected(
                 f"Codex token refresh failed (HTTP {code}): the refresh token "
                 "was rejected. Sign in again and paste fresh tokens into "
                 "codex.conf."
             )
-        raise _SafeError(f"Codex token refresh failed (HTTP {code})")
+        raise _RefreshTransient(f"Codex token refresh failed (HTTP {code})")
     try:
         payload = response.json()
     except Exception:
@@ -196,7 +232,9 @@ def _account_usage_headers(access_token: str, account_id: str) -> dict[str, str]
     return headers
 
 
-def _get_account_usage(http, headers: dict[str, str]) -> dict:
+def _get_account_usage(
+    http, headers: dict[str, str], timeout: float = 10, deadline: float | None = None
+) -> dict:
     """Fetch usage for one saved account, with the legacy endpoint fallback.
 
     Unlike the browser flow, a 401 is distinguished from other errors: it
@@ -204,7 +242,13 @@ def _get_account_usage(http, headers: dict[str, str]) -> dict:
     """
     endpoint_errors: list[str] = []
     for usage_url in CODEX_USAGE_URLS:
-        usage_resp = http.get(usage_url, headers=headers, timeout=10)
+        # Re-check the budget per endpoint: the legacy fallback runs after
+        # the first request may already have used part of it.
+        usage_resp = http.get(
+            usage_url,
+            headers=headers,
+            timeout=_budget_timeout(deadline, timeout),
+        )
         if usage_resp.status_code == 401:
             raise _TokenRejected("401 Unauthorized from the Codex usage endpoint")
         if usage_resp.status_code == 404:
@@ -265,12 +309,23 @@ def _fetch_codex_account_usage_uncached(
     transient_attempts = 0
     while True:
         try:
+            # Every request and retry is checked against the account's share
+            # of the deadline; a timed-out worker must not keep issuing HTTP
+            # requests after the caller stopped waiting for it.
+            request_timeout = _budget_timeout(deadline, 10)
             # Session construction itself is guarded: a library can raise
             # there with request data in the message.
             http = requests.Session(impersonate="chrome")
-            http.get(CHATGPT_HOME_URL, headers=BASE_HEADERS, timeout=10)
+            http.get(
+                CHATGPT_HOME_URL,
+                headers=BASE_HEADERS,
+                timeout=_budget_timeout(deadline, request_timeout),
+            )
             usage_data = _get_account_usage(
-                http, _account_usage_headers(access_token, account_id)
+                http,
+                _account_usage_headers(access_token, account_id),
+                timeout=request_timeout,
+                deadline=deadline,
             )
             return usage_data, {
                 **account,
@@ -291,24 +346,40 @@ def _fetch_codex_account_usage_uncached(
                     "refresh token is saved. Sign in again and paste fresh "
                     "tokens into codex.conf."
                 ) from None
-            if refreshing is not None:
-                refreshing.begin()
-            try:
-                updated = refresh_saved_account(
-                    account, _exchange_refresh_token, deadline=deadline
-                )
-            except (_SafeError, CodexAccountError) as error:
-                # Both types carry a controlled message (never transport text,
-                # never a token).
-                raise _FatalAccountError(str(error)) from None
-            except Exception:
-                # An unexpected type may carry request data; keep it generic.
-                raise _FatalAccountError(
-                    "Codex token refresh failed"
-                ) from None
-            finally:
+            refresh_attempts = 0
+            while True:
                 if refreshing is not None:
-                    refreshing.end()
+                    refreshing.begin()
+                try:
+                    updated = refresh_saved_account(
+                        account,
+                        lambda token: _exchange_refresh_token(
+                            token, timeout=_budget_timeout(deadline, 15)
+                        ),
+                        deadline=deadline,
+                    )
+                except _RefreshTransient as error:
+                    # 408/429/5xx/transport: retry the exchange, but never
+                    # beyond the account budget.
+                    if refresh_attempts >= ACCOUNTS_REQUEST_ATTEMPTS - 1:
+                        raise _FatalAccountError(str(error)) from None
+                    refresh_attempts += 1
+                    _sleep_within_budget(deadline, refresh_attempts)
+                    continue
+                except (_SafeError, CodexAccountError) as error:
+                    # Both types carry a controlled message (never transport
+                    # text, never a token).
+                    raise _FatalAccountError(str(error)) from None
+                except Exception:
+                    # An unexpected type may carry request data; keep it
+                    # generic.
+                    raise _FatalAccountError(
+                        "Codex token refresh failed"
+                    ) from None
+                finally:
+                    if refreshing is not None:
+                        refreshing.end()
+                break
             if updated is None:
                 raise _FatalAccountError(
                     "The Codex account was removed from codex.conf while its "
@@ -317,7 +388,9 @@ def _fetch_codex_account_usage_uncached(
             refreshed = True
             access_token = str(updated["key"])
             refresh_token = str(updated.get("refresh_token") or "")
-            account_id = str(updated.get("account_id") or "") or account_id
+            # Honor the persisted value even when it is empty: clearing
+            # CODEX_ACCOUNT_ID must not resurrect the stale header.
+            account_id = str(updated.get("account_id") or "")
             # A successful exchange always earns one usage request, even when
             # the transient budget is already spent.
             continue
@@ -329,7 +402,7 @@ def _fetch_codex_account_usage_uncached(
                 raise _SafeError(
                     f"Codex usage request failed ({_safe_request_error(error)})"
                 ) from None
-            time.sleep(transient_attempts)
+            _sleep_within_budget(deadline, transient_attempts)
 
 
 def _credential_digest(account: dict, title: str) -> str:

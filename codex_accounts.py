@@ -455,27 +455,42 @@ def _check_expected(text: str, expected: object) -> None:
     )
 
 
-def _find_saved_account(saved: list[dict], account: dict) -> dict | None:
-    """The saved entry that belongs to `account`, by id first, then tokens.
-
-    The caller's snapshot may predate the save of an id, so a saved id that
-    equals the snapshot's derived id still matches.
-    """
-    wanted_id = str(account.get("id") or "").strip() or key_fingerprint(
+def _effective_id(account: dict) -> str:
+    """The immutable id this account would render with, before deduplication."""
+    return str(account.get("id") or "").strip() or key_fingerprint(
         _account_secret(account)
     )
+
+
+def _find_saved_account(saved: list[dict], account: dict) -> dict | None:
+    """The saved entry that belongs to `account`.
+
+    Matching order matters for hand-edited files where two accounts share a
+    raw ``CODEX_ID``: a plain "first id match" would hand account 1 to
+    account 2's refresh.  The account is therefore identified by, in order:
+
+    1. the exact credential pair (survives renumbering, and finds the entry a
+       concurrent process just rotated),
+    2. the effective id together with the account's saved index (tells two
+       duplicate ids apart by position),
+    3. the effective id alone, but only when it is unique in the file.
+
+    A duplicate id that cannot be resolved by index is ambiguous: returning
+    ``None`` makes the caller refuse the refresh instead of touching another
+    account's credentials.
+    """
     for item in saved:
-        item_id = str(item.get("id") or "").strip() or key_fingerprint(
-            _account_secret(item)
-        )
-        if item_id == wanted_id:
+        if _same_tokens(item, account):
             return item
-    for item in saved:
-        if (
-            item["key"] == account.get("key")
-            and item["refresh_token"] == account.get("refresh_token", "")
-        ):
-            return item
+    wanted_id = _effective_id(account)
+    index = account.get("index")
+    if isinstance(index, int) and not isinstance(index, bool):
+        for item in saved:
+            if item.get("index") == index and _effective_id(item) == wanted_id:
+                return item
+    matches = [item for item in saved if _effective_id(item) == wanted_id]
+    if len(matches) == 1:
+        return matches[0]
     return None
 
 
