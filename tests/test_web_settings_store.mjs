@@ -19,7 +19,7 @@ const {previewSetting, previewedSettings, clearPreview, hasPreview} = store;
 // The editor module runs its module-level bookkeeping on import and only
 // touches the DOM inside its render functions, so its pure helpers load here.
 const {createEditHistory} = await import('../gnome-shell-extension/web-settings/edit-history.js');
-const {snapshot, cardWidthControls, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
+const {snapshot, cardWidthControls, cardDisplayTitle, layoutCardKeys, cardDropColumns, restoreSnapshotChanges, removalDropTarget} = await import('../gnome-shell-extension/web-settings/layout-editor.js');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -552,12 +552,40 @@ test('a reload that finishes after a newer edit is discarded', async () => {
     assert.equal(state.settings['circle-radius'], 31);
 });
 
+test('a custom card label is saved, previewed, and restored to the derived label when cleared', async () => {
+    const saved = JSON.stringify({
+        version: 1,
+        columns: 3,
+        providers: [{id: 'claude', gaugeColumns: 2, order: ['5h', '7d'], title: 'My Claude'}],
+    });
+    const log = installServer();
+    hydrate(baseData({'popup-layout': saved}));
+    const claudeCard = () => layoutModel.layoutGrid(state.layout, store.metricMap())
+        .providers.find(card => card.id === 'claude');
+    assert.equal(claudeCard().title, 'My Claude');
+    assert.equal(cardDisplayTitle(claudeCard(), store.cardInfo('claude')), 'My Claude');
+
+    // A layout save carries the label, and a reload keeps it.
+    await saveChange({layout: state.layout});
+    const sent = log.finished.filter(entry => entry.path === '/api/layout').at(-1).payload.layout;
+    assert.equal(sent.providers.find(card => card.id === 'claude').title, 'My Claude');
+    hydrate({...state.data, settings: {...state.settings, 'popup-layout': JSON.stringify(sent)}});
+    assert.equal(claudeCard().title, 'My Claude');
+
+    // Clearing it removes the field, so the card shows the derived title again.
+    await saveChange({layout: layoutModel.setProviderTitle(state.layout, 'claude', '')});
+    const cleared = log.finished.filter(entry => entry.path === '/api/layout').at(-1).payload.layout;
+    assert.ok(!('title' in cleared.providers.find(card => card.id === 'claude')));
+    assert.equal(claudeCard().title, undefined);
+    assert.equal(cardDisplayTitle(claudeCard(), store.cardInfo('claude')), 'claude');
+});
+
 test('persisted layout keeps entries of disabled providers', async () => {
     const saved = JSON.stringify({
         version: 1,
         columns: 3,
         providers: [
-            {id: 'claude', gaugeColumns: 2, order: ['7d', '5h'], col: 0, row: 0},
+            {id: 'claude', gaugeColumns: 2, order: ['7d', '5h'], col: 0, row: 0, title: 'Claude work'},
             {id: 'codex', gaugeColumns: 1, order: ['5h'], col: 1, row: 0},
         ],
     });
@@ -573,12 +601,14 @@ test('persisted layout keeps entries of disabled providers', async () => {
     const claude = sent.payload.layout.providers.find(p => p.id === 'claude');
     assert.ok(claude, 'disabled provider is still persisted');
     assert.equal(claude.gaugeColumns, 2);
+    assert.equal(claude.title, 'Claude work');
     assert.deepEqual(claude.order, ['7d', '5h']);
     assert.equal(state.settings['popup-layout'], JSON.stringify(sent.payload.layout));
 
     // Re-enabling restores the arrangement instead of the default.
     const view = parseLayout(state.settings['popup-layout'], ['claude', 'codex'], new Map(), {});
     assert.equal(view.providers.find(p => p.id === 'claude').gaugeColumns, 2);
+    assert.equal(view.providers.find(p => p.id === 'claude').title, 'Claude work');
     assert.deepEqual(view.providers.find(p => p.id === 'claude').order, ['7d', '5h']);
 });
 
@@ -667,6 +697,15 @@ test('addProviderEntry seeds a re-added provider from its saved entry', () => {
     const packed = packLayout(seeded, metrics, {columns: 3});
     const placed = packed.providers.find(p => p.id === 'claude');
     assert.deepEqual([placed.col, placed.row, placed.gaugeColumns], [1, 0, 2]);
+});
+
+test('a re-added card keeps its saved custom label', () => {
+    const raw = JSON.stringify({version: 1, columns: 3, providers: [
+        {id: 'claude', gaugeColumns: 1, order: ['5h'], title: 'Work'},
+    ]});
+    const view = {version: 1, columns: 3, providers: []};
+    const seeded = store.addProviderEntry(view, 'claude', raw, new Map(), ['claude']);
+    assert.equal(seeded.providers[0].title, 'Work');
 });
 
 test('addProviderEntry keeps the saved order when no metrics are known', () => {

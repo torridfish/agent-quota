@@ -6,6 +6,7 @@ import {
     LAYOUT_ID_SUFFIX_PATTERN,
     layoutToJson,
     MAX_LAYOUT_ROW,
+    normalizeCardTitle,
     normalizeLayoutColumns,
     normalizeMetricOrder,
     packLayout,
@@ -671,13 +672,16 @@ function parseSavedProviders(previousRaw) {
     }
 }
 
-/** A saved entry reduced to id, gaugeColumns, order and in-range col/row. */
+/** A saved entry reduced to id, gaugeColumns, order, title and in-range col/row. */
 function sanitizeSavedEntry(entry, fallbackColumns) {
     const item = {id: entry.id};
     item.gaugeColumns = normalizeLayoutColumns(entry.gaugeColumns, fallbackColumns);
     item.order = Array.isArray(entry.order)
         ? entry.order.filter(label => typeof label === 'string')
         : [];
+    const title = normalizeCardTitle(entry.title);
+    if (title)
+        item.title = title;
     // Columns are at most MAX_LAYOUT_COLUMNS wide; the server allows a col up
     // to 100.  Rows share the packer's MAX_LAYOUT_ROW.
     for (const [axis, max] of [['col', 100], ['row', MAX_LAYOUT_ROW]]) {

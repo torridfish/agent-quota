@@ -1,4 +1,5 @@
 import {
+    MAX_CARD_TITLE_LENGTH,
     MAX_LAYOUT_COLUMNS,
     defaultLayout,
     insertGauge,
@@ -10,6 +11,7 @@ import {
     providerGridSpan,
     removeProvider,
     setProviderGaugeColumns,
+    setProviderTitle,
 } from '../layout-model.js';
 import {normalizeProviderOrder} from '../meter-layout.js';
 import {createEditHistory} from './edit-history.js';
@@ -76,6 +78,14 @@ export function cardWidthControls(gridProvider, columns) {
         maxWidth: Math.max(1, Math.min(normalizeLayoutColumns(columns), gridProvider.order.length)),
         showResizeHandle: gridProvider.order.length > 1 || gridProvider.gaugeColumns > 1,
     };
+}
+
+/**
+ * The title a card preview shows: its saved custom label when it has one,
+ * otherwise the label derived from the provider, workspace or account.
+ */
+export function cardDisplayTitle(gridProvider, card) {
+    return gridProvider.title || card.title;
 }
 
 function rowOffsets(rowHeights, gap) {
@@ -396,10 +406,23 @@ export function renderLayout(container) {
 
     const resetLayout = () => {
         const ids = enabledCardIds();
-        const next = defaultLayout(ids, metrics, {
+        // Reset restores the default arrangement, not the text the user wrote:
+        // custom labels are carried over to the same card ids.
+        const titles = new Map(layout.providers
+            .filter(provider => provider.title)
+            .map(provider => [provider.id, provider.title]));
+        let next = defaultLayout(ids, metrics, {
             columns: maxColumns,
             gaugeColumns: maxColumns,
         });
+        if (titles.size) {
+            next = {
+                ...next,
+                providers: next.providers.map(provider => titles.has(provider.id)
+                    ? {...provider, title: titles.get(provider.id)}
+                    : provider),
+            };
+        }
         commit(next);
     };
 
@@ -875,7 +898,8 @@ export function renderLayout(container) {
     // --- Populate cards on the canvas ---
 
     for (const gridProvider of grid.providers) {
-        const provider = info(gridProvider.id);
+        const infoCard = info(gridProvider.id);
+        const provider = {...infoCard, title: cardDisplayTitle(gridProvider, infoCard)};
         const card = h('div', {
             class: 'layout-card',
             dataset: {provider: provider.id},
@@ -972,7 +996,8 @@ export function renderLayout(container) {
     // removal live here where 40px targets are not shrunk by the transform.
     if (narrowScreen) {
         const cardRows = grid.providers.map(gridProvider => {
-            const provider = info(gridProvider.id);
+            const infoCard = info(gridProvider.id);
+            const provider = {...infoCard, title: cardDisplayTitle(gridProvider, infoCard)};
             const controls = cardWidthControls(gridProvider, layout.columns);
             const fixedTitle = 'Width is fixed until gauge data is available';
             return h('div', {class: 'card-row'},
@@ -1006,8 +1031,63 @@ export function renderLayout(container) {
             h('div', {class: 'card-rows'}, cardRows)));
     }
 
+    const setCardTitle = (providerId, value) => {
+        const next = setProviderTitle(layout, providerId, value);
+        const before = layout.providers.find(item => item.id === providerId)?.title ?? '';
+        const after = next.providers.find(item => item.id === providerId)?.title ?? '';
+        if (before !== after)
+            commit(next);
+        return after;
+    };
+
+    // Custom labels are edited here rather than on the scaled canvas: a text
+    // field there would shrink with the preview and fight the drag handlers.
+    const titleRows = grid.providers.map(gridProvider => {
+        const infoCard = info(gridProvider.id);
+        const derived = infoCard.title;
+        const custom = gridProvider.title ?? '';
+        const input = h('input', {
+            class: 'card-title-input',
+            type: 'text',
+            value: custom,
+            placeholder: derived,
+            maxlength: String(MAX_CARD_TITLE_LENGTH),
+            'aria-label': `Custom label for ${derived}`,
+            title: `Leave empty to show ${derived}`,
+        });
+        input.addEventListener('change', () => {
+            // Show the normalised text even when it differs only in spacing.
+            input.value = setCardTitle(gridProvider.id, input.value);
+        });
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                input.blur();
+            } else if (event.key === 'Escape') {
+                input.value = custom;
+                input.blur();
+            }
+        });
+        return h('label', {class: 'card-title-row'},
+            icon(infoCard.providerId),
+            h('span', {class: 'card-title-derived', text: derived, title: derived}),
+            input);
+    });
+    const customTitleCount = grid.providers.filter(provider => provider.title).length;
+
     tray.append(
         removeBanner,
+        h('div', {class: 'tray-section'},
+            h('div', {class: 'tray-head'},
+                h('span', {class: 'tray-title', text: 'Card labels'}),
+                statusPill(customTitleCount ? `${customTitleCount} custom` : 'Derived labels', 'muted')),
+            h('p', {class: 'tray-sub',
+                text: titleRows.length
+                    ? 'Leave a field empty to use the card\'s own label.'
+                    : 'Add a card to the grid to give it a label.'}),
+            titleRows.length
+                ? h('div', {class: 'card-title-rows'}, titleRows)
+                : null),
         h('div', {class: 'tray-section'},
             h('div', {class: 'tray-head'},
                 h('span', {class: 'tray-title', text: 'Available providers'}),
