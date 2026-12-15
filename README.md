@@ -294,7 +294,7 @@ Without numbered entries, the balance shown is the workspace selected by `WORKSP
 WORKSPACE_ID=wrk_xxxxxxxxxxxxxxxx
 ```
 
-To show several workspaces as separate cards, list numbered workspace IDs. `WORKSPACE_TITLE_<n>` is optional and keeps its punctuation and inner whitespace; leading and trailing whitespace is trimmed. Without a title the card title is the workspace ID.
+To show several workspaces as separate cards, list numbered workspace IDs. `WORKSPACE_TITLE_<n>` is optional and keeps its punctuation and inner whitespace; leading and trailing whitespace is trimmed. Without a title the card title is the workspace ID. You can save up to 10 workspaces.
 
 ```ini
 # ~/.config/agent-quota/zen.conf
