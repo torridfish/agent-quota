@@ -501,9 +501,9 @@ function poolAccounts(data = state.data) {
  * Saved accounts of `providerId` as `{id, label}`: `id` is the raw
  * `workspace_id` the backend reports for the account (the server's
  * `workspaceId`), `label` its title.  Empty when the provider has no saved
- * account (OpenCode Go then uses the single auth.json key, Claude the
- * signed-in browser, Codex the browser sign-in).  Those providers keep the
- * bare card id.
+ * account (OpenCode Go then uses the single auth.json key; Claude and Codex
+ * use their CLI config directories and ambient sign-in).  Those providers
+ * keep the bare card id.
  */
 export function accountOptions(providerId, data = state.data) {
     const fields = ACCOUNT_STATE_FIELDS[providerId];
