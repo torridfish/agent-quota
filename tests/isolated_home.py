@@ -49,6 +49,18 @@ class IsolatedHome:
             ):
                 path = config / getattr(module, attr).name
                 stack.enter_context(mock.patch.object(module, attr, path))
+            stack.enter_context(mock.patch.object(
+                claude_accounts, "CLAUDE_HOMES_DIR", config / "claude-homes"
+            ))
+            stack.enter_context(mock.patch.object(
+                codex_accounts, "CODEX_HOMES_DIR", config / "codex-homes"
+            ))
+            stack.enter_context(mock.patch.object(
+                claude_accounts, "AMBIENT_CLAUDE_DIR", self.path / ".claude"
+            ))
+            stack.enter_context(mock.patch.object(
+                codex_accounts, "AMBIENT_CODEX_DIR", self.path / ".codex"
+            ))
             stack.enter_context(mock.patch.dict(agent_quota.PROVIDER_META, {
                 key: replace(meta, secret_path=config / meta.secret_path.name)
                 for key, meta in agent_quota.PROVIDER_META.items()
