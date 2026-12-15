@@ -786,6 +786,80 @@ class CliSignInTests(unittest.TestCase):
             self.assertNotIn("URLSECRET", snapshot)
             self.assertNotIn("URLSECRET", json.dumps(public))
 
+    def test_credential_fragment_urls_are_rejected_in_every_public_field(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            script = bin_dir / "codex"
+            variants = [
+                "code=FRAGMENTCODE1",
+                "CODE=FRAGMENTCODE2",
+                "authorization-code=FRAGMENTCODE3",
+                "authorization_code=FRAGMENTCODE4",
+                "access-token=FRAGMENTCODE5",
+                "Authorization-Code=FRAGMENTCODE6",
+            ]
+            lines = "\n".join(
+                f"echo 'open https://auth.openai.com/oauth/authorize#{variant}'"
+                for variant in variants
+            )
+            script.write_text(
+                "#!/bin/sh\n" + lines + "\nsleep 3\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }):
+                manager.start("codex")
+                time.sleep(0.2)
+                snapshot = json.dumps(manager.snapshot())
+                public = manager.state("codex")
+                manager.cancel("codex")
+            for index in range(1, 7):
+                self.assertNotIn(f"FRAGMENTCODE{index}", snapshot)
+                self.assertNotIn(f"FRAGMENTCODE{index}", json.dumps(public))
+            self.assertEqual(public["url"], "")
+            self.assertEqual(public["code"], "")
+
+    def test_device_code_is_redacted_from_all_fields_after_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            script = bin_dir / "codex"
+            script.write_text(
+                "#!/bin/sh\n"
+                "echo 'Device code: ZXCV-9876'\n"
+                "sleep 0.7\n"
+                "exit 2\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }):
+                started = manager.start("codex")
+                self.assertEqual(started["code"], "ZXCV-9876")
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    state = manager.state("codex")
+                    if state["state"] == "failed":
+                        break
+                    time.sleep(0.05)
+                snapshot = json.dumps(manager.snapshot())
+                public = manager.state("codex")
+            self.assertEqual(state["state"], "failed")
+            self.assertEqual(public["code"], "")
+            self.assertEqual(public["url"], "")
+            self.assertNotIn("ZXCV-9876", snapshot)
+            self.assertNotIn("ZXCV-9876", json.dumps(public))
+            self.assertIn("[redacted]", public["message"])
+            self.assertIn("[redacted]", public["error"])
+
     def test_failed_cli_reports_status_without_credential_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

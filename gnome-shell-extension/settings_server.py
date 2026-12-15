@@ -1363,6 +1363,42 @@ _SIGNIN_SENSITIVE_PARAM_PARTS = (
 )
 
 
+def _signin_param_is_sensitive(name: object) -> bool:
+    normalized = str(name or "").strip().lower().replace("-", "_")
+    if normalized in {"code", "auth", "authorization_code"}:
+        return True
+    return any(part in normalized for part in _SIGNIN_SENSITIVE_PARAM_PARTS)
+
+
+def _signin_component_has_credential(component: str) -> bool:
+    if not component:
+        return False
+    for key, _value in parse_qsl(component, keep_blank_values=True):
+        if _signin_param_is_sensitive(key):
+            return True
+    for segment in re.split(r"[&;?#]", component):
+        head = re.split(r"[=:]", segment, maxsplit=1)[0]
+        if _signin_param_is_sensitive(head):
+            return True
+    if re.search(
+        r"(?i)(?:^|[&;?#])(?:code|auth|authorization[_-]?code)(?:[=:]|$)",
+        component,
+    ):
+        return True
+    return False
+
+
+def _redact_signin_codes(text: object, known_code: str = "") -> str:
+    cleaned = str(text or "")
+    if known_code:
+        cleaned = re.sub(re.escape(known_code), "[redacted]", cleaned, flags=re.IGNORECASE)
+    return re.sub(
+        _SIGNIN_CODE_RE,
+        lambda match: match.group(0)[: match.start(1) - match.start(0)] + "[redacted]",
+        cleaned,
+    )
+
+
 def _clean_signin_url(provider: str, raw: str) -> str:
     """Return a validated provider authorization URL, or an empty string."""
     candidate = str(raw or "").strip().rstrip(".,);]'\"")
@@ -1384,17 +1420,9 @@ def _clean_signin_url(provider: str, raw: str) -> str:
         return ""
     if any(part in path for part in _SIGNIN_SENSITIVE_PARAM_PARTS):
         return ""
-    for key, _value in parse_qsl(parsed.query, keep_blank_values=True):
-        normalized = key.lower().replace("-", "_")
-        if normalized in {"code", "auth", "authorization_code"}:
-            return ""
-        if any(part in normalized for part in _SIGNIN_SENSITIVE_PARAM_PARTS):
-            return ""
-    fragment = parsed.fragment.lower()
-    if any(
-        part + "=" in fragment or fragment.startswith(part)
-        for part in _SIGNIN_SENSITIVE_PARAM_PARTS
-    ):
+    if _signin_component_has_credential(parsed.query):
+        return ""
+    if _signin_component_has_credential(parsed.fragment):
         return ""
     return candidate
 
@@ -1595,13 +1623,14 @@ class CliSignInManager:
                 if url:
                     session["url"] = url
                     break
-            match = _SIGNIN_CODE_RE.search(text)
+            code_text = _SIGNIN_URL_RE.sub(" ", text)
+            match = _SIGNIN_CODE_RE.search(code_text)
             if match:
                 code = match.group(1).replace(" ", "-").upper()
                 if code:
                     session["code"] = code
             elif session.get("code") in ("", None):
-                bare = _SIGNIN_BARE_CODE_RE.match(text)
+                bare = _SIGNIN_BARE_CODE_RE.match(code_text.strip())
                 if bare and any(ch.isdigit() for ch in bare.group(1)):
                     session["code"] = bare.group(1).upper()
             if session.get("state") not in {"done", "failed", "cancelled"}:
@@ -1628,16 +1657,26 @@ class CliSignInManager:
         except Exception:
             returncode = getattr(process, "returncode", 1)
         with self._lock:
+            known_code = str(session.get("code") or "")
             session["returncode"] = returncode
             session["url"] = ""
             session["code"] = ""
+            session["message"] = _redact_signin_codes(
+                session.get("message") or "", known_code
+            )
+            if session.get("error"):
+                session["error"] = _redact_signin_codes(
+                    session["error"], known_code
+                )
             if session.get("cancelled"):
                 session["state"] = "cancelled"
             elif returncode == 0:
                 session["state"] = "done"
             else:
                 session["state"] = "failed"
-                reason = _signin_safe_text(last_line)
+                reason = _redact_signin_codes(
+                    _signin_safe_text(last_line), known_code
+                )
                 session["error"] = (
                     f"{self.PROVIDERS[provider][0]} sign-in exited with status "
                     f"{returncode}" + (f": {reason}" if reason else "")
@@ -1648,9 +1687,17 @@ class CliSignInManager:
             session = self._sessions.get(provider)
             if not session:
                 return None
+            known_code = str(session.get("code") or "")
             session["cancelled"] = True
             session["url"] = ""
             session["code"] = ""
+            session["message"] = _redact_signin_codes(
+                session.get("message") or "", known_code
+            )
+            if session.get("error"):
+                session["error"] = _redact_signin_codes(
+                    session["error"], known_code
+                )
             process = session.get("_process")
             if session.get("state") not in {"done", "failed", "cancelled"}:
                 session["state"] = "cancelled"
