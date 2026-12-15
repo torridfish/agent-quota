@@ -1,53 +1,73 @@
-"""Claude session-key accounts shared by the CLI and the GNOME settings server.
+"""Claude CLI config directories shared by the CLI and the GNOME settings server.
 
-A browser holds one signed-in claude.ai session at a time, so the provider can
-only show one account from cookies.  Additional accounts each contribute their
-own session key (the value of the browser's ``sessionKey`` cookie): each is a
-``CLAUDE_SESSION_KEY_<n>`` line plus an optional ``CLAUDE_TITLE_<n>`` in
-``~/.config/agent-quota/claude.conf``.  With no saved keys the provider keeps
-its original behaviour and reads the cookies of the signed-in browser (that
-fallback lives in providers/claude.py).
+Each Claude account is one directory under
+``~/.config/agent-quota/claude-homes/<id>/``.  The official CLI signs in with
+``CLAUDE_CONFIG_DIR`` pointing at that directory and keeps the OAuth credential
+in ``<dir>/.credentials.json``.  No pasted session keys or browser cookies are
+stored here.
 
-The file layout and the read-modify-write rules are the ones ``go_accounts``
-established for multi-account credentials: numbered lines not in the saved list
-are removed on save, every write runs under the same cross-process lock as the
-other credential writers, and the settings server only ever sees titles and
-stable layout ids, never keys.
-
-This module reuses go_accounts's generic credential-file helpers (parsing,
-title checks, key fingerprints) instead of copying them, so the two account
-stores cannot drift.  It only touches the credential file and therefore has no
-network or curl_cffi dependency: the GNOME settings server bundles it too.
+Legacy ``claude.conf`` files from releases before per-directory accounts stay
+readable for migration: each saved entry becomes an empty directory named from
+its old card id with ``reauth_required`` metadata, so the user's layout card
+keeps its id while they re-authenticate with the CLI.  The old pasted keys are
+never copied into the new directories.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import time
 from pathlib import Path
 
-from go_accounts import (
-    _remove_assignments,
-    check_title,
-    key_fingerprint,
-    parse_conf,
-    read_conf,
+import cli_accounts
+from cli_accounts import (
+    MAX_ACCOUNTS,
+    account_ids as _account_ids,
+    account_titles as _account_titles,
+    layout_accounts as _layout_accounts,
 )
-from toml_edit import check_secret_value, edit_secret_file, upsert_secret_value
+from go_accounts import check_title, key_fingerprint
 
 
 CLAUDE_CONFIG_PATH = Path("~/.config/agent-quota/claude.conf").expanduser()
-# Canonical indexes are 1, 2, ...; the legacy unnumbered spellings are removed
-# on save the same way go_accounts clears its retired ones.
+CLAUDE_HOMES_DIR = Path("~/.config/agent-quota/claude-homes").expanduser()
+# The user's own Claude CLI account.  It is read-only: credentials are never
+# refreshed or written here.
+AMBIENT_CLAUDE_DIR = Path("~/.claude").expanduser()
+_DEFAULT_CLAUDE_CONFIG_PATH = CLAUDE_CONFIG_PATH
+_DEFAULT_CLAUDE_HOMES_DIR = CLAUDE_HOMES_DIR
+_DEFAULT_AMBIENT_CLAUDE_DIR = AMBIENT_CLAUDE_DIR
+
+
+def config_path_default() -> Path:
+    path = Path(CLAUDE_CONFIG_PATH)
+    if path == _DEFAULT_CLAUDE_CONFIG_PATH:
+        return Path.home() / ".config" / "agent-quota" / "claude.conf"
+    return path
+
+
+def homes_dir_default() -> Path:
+    path = Path(CLAUDE_HOMES_DIR)
+    if path == _DEFAULT_CLAUDE_HOMES_DIR:
+        return Path.home() / ".config" / "agent-quota" / "claude-homes"
+    return path
+
+
+def ambient_dir_default() -> Path:
+    path = Path(AMBIENT_CLAUDE_DIR)
+    if path == _DEFAULT_AMBIENT_CLAUDE_DIR:
+        return Path.home() / ".claude"
+    return path
+
+# Legacy claude.conf spellings, kept only for one-release migration parsing.
 ACCOUNT_KEY_RE = re.compile(r"^CLAUDE_SESSION_KEY(?:_([1-9]\d*))?$")
 ACCOUNT_TITLE_RE = re.compile(r"^CLAUDE_TITLE(?:_([1-9]\d*))?$")
-# Anything that looks like an account line, including stale spellings such as
-# `_0` or `_01`, so a save can remove them.
-ANY_ACCOUNT_KEY_RE = re.compile(r"^CLAUDE_(?:SESSION_KEY|TITLE)(?:_\d+)?$")
-MAX_ACCOUNTS = 10
 
 
 def accounts_from_values(values: dict[str, str]) -> list[dict]:
-    """Saved accounts from parsed lines, in index order."""
+    """Legacy claude.conf accounts, in index order (used for migration only)."""
     entries: dict[int, dict] = {}
     for key, value in values.items():
         match = ACCOUNT_KEY_RE.match(key)
@@ -58,7 +78,6 @@ def accounts_from_values(values: dict[str, str]) -> list[dict]:
         match = ACCOUNT_TITLE_RE.match(key)
         if match and value:
             entries.setdefault(int(match.group(1) or 1), {})["title"] = value
-
     accounts: list[dict] = []
     for index in sorted(entries):
         entry = entries[index]
@@ -70,261 +89,191 @@ def accounts_from_values(values: dict[str, str]) -> list[dict]:
     return accounts
 
 
-def load_saved_accounts(config_path: Path | None = None) -> list[dict]:
-    """Accounts saved in claude.conf, in index order.
+def _resolve_paths(
+    homes_dir: Path | None, legacy_conf: Path | None
+) -> tuple[Path, Path]:
+    if homes_dir is not None and str(homes_dir).endswith(".conf"):
+        legacy_conf = Path(homes_dir)
+        homes_dir = legacy_conf.parent / "claude-homes"
+    if homes_dir is None:
+        if legacy_conf is not None and str(legacy_conf).endswith(".conf"):
+            homes_dir = Path(legacy_conf).parent / "claude-homes"
+        else:
+            homes_dir = homes_dir_default()
+    homes_dir = Path(homes_dir)
+    if legacy_conf is None:
+        legacy_conf = homes_dir.parent / "claude.conf"
+    return homes_dir, Path(legacy_conf)
 
-    Each item is ``{"key", "title", "index"}``; an empty title means "use the
-    default".  Returns an empty list when the file is missing or holds no key.
-    """
-    return accounts_from_values(read_conf(config_path or CLAUDE_CONFIG_PATH))
 
-
-def layout_accounts(accounts: list[dict]) -> list[dict]:
-    """The public account list plus each account's ``workspaceId``.
-
-    ``workspaceId`` is the ``workspace_id`` that providers/claude.py reports
-    for the account, so the settings page builds the same ``claude:<suffix>``
-    layout card ids as the popup.  Keys are never included.
-    """
-    titles = account_titles(accounts)
-    return [
-        {"index": account["index"], "title": title, "workspaceId": workspace_id}
-        for account, title, workspace_id in zip(
-            accounts, titles, workspace_ids(accounts)
-        )
-    ]
+def load_saved_accounts(
+    homes_dir: Path | None = None, *, legacy_conf: Path | None = None
+) -> list[dict]:
+    """Accounts saved in claude-homes, migrating legacy claude.conf once."""
+    homes_dir, legacy_conf = _resolve_paths(homes_dir, legacy_conf)
+    cli_accounts.migrate_legacy_accounts(
+        homes_dir, legacy_conf, "claude", accounts_from_values
+    )
+    return cli_accounts.load_accounts(homes_dir)
 
 
 def account_titles(accounts: list[dict]) -> list[str]:
-    """Display title per account: the saved title, else the first free `Claude N`."""
-    taken = {
-        str(account.get("title") or "").strip()
-        for account in accounts
-        if str(account.get("title") or "").strip()
-    }
-    titles: list[str] = []
-    for account in accounts:
-        title = str(account.get("title") or "").strip()
-        if not title:
-            number = 1
-            while True:
-                candidate = "Claude" if number == 1 else f"Claude {number}"
-                if candidate not in taken:
-                    break
-                number += 1
-            title = candidate
-        taken.add(title)
-        titles.append(title)
-    return titles
+    """Display title per account: saved title, else first free ``Claude N``."""
+    return _account_titles(accounts, "Claude")
 
 
 def workspace_ids(accounts: list[dict]) -> list[str]:
-    """Stable layout ids; the single browser-cookie account keeps the bare key.
+    """Immutable layout card ids from each account directory.
 
-    Each saved account is identified by the fingerprint of its session key,
-    not by its title, so renaming an account keeps its saved layout card,
-    gauge columns, gauge order and hidden state.  A key that appears twice in
-    a hand-edited file still gets distinct ids.  Replacing the key changes the
-    id: it is a different credential, and the fingerprint is the only stable
-    identity that never includes the key itself.
+    A single ambient user CLI account (``~/.claude``, read-only) keeps the
+    historical bare workspace id so its existing layout card stays valid.
     """
-    if len(accounts) == 1 and accounts[0].get("source") == "browser":
-        return [""]
-    seen: set[str] = set()
     ids: list[str] = []
+    seen: set[str] = set()
     for account in accounts:
-        fingerprint = key_fingerprint(str(account.get("key") or ""))
-        candidate = fingerprint
-        counter = 2
-        while candidate in seen:
-            candidate = f"{fingerprint}#{counter}"
-            counter += 1
-        seen.add(candidate)
+        candidate = str(account.get("card_id") or account.get("id") or "")
+        if not candidate and account.get("key"):
+            candidate = key_fingerprint(str(account["key"]))
+        if candidate and candidate in seen:
+            counter = 2
+            while f"{candidate}#{counter}" in seen:
+                counter += 1
+            candidate = f"{candidate}#{counter}"
+        if candidate:
+            seen.add(candidate)
         ids.append(candidate)
     return ids
 
 
-def _checked_accounts(accounts: list[dict], limit: int = MAX_ACCOUNTS) -> list[dict]:
-    """Validated copy: non-empty unique keys, valid and unique titles."""
-    if len(accounts) > limit:
-        raise ValueError(f"at most {limit} accounts")
-    checked: list[dict] = []
-    key_owner: dict[str, str] = {}
-    for position, account in enumerate(accounts, 1):
-        if not isinstance(account, dict):
-            raise ValueError("each account must be an object")
-        label = f"account {account['index']}" if account.get("index") else "new account"
-        key = account.get("key")
-        if not isinstance(key, str) or not key.strip():
-            raise ValueError(f"{label}: each account needs a session key")
-        key = key.strip()
-        try:
-            check_secret_value(key)
-        except ValueError as error:
-            raise ValueError(f"{label}: {error}") from error
-        owner = key_owner.get(key)
-        if owner is not None:
-            if owner.startswith("account "):
-                raise ValueError(
-                    f"{label}: this session key is already saved as {owner}"
-                )
-            raise ValueError(f"{label}: the same session key is listed twice")
-        key_owner[key] = label
-        try:
-            title = check_title(account.get("title", ""))
-        except ValueError as error:
-            raise ValueError(f"{label}: {error}") from error
-        checked.append({"key": key, "title": title, "index": position})
-    titles = account_titles(checked)
-    if len(set(titles)) != len(titles):
-        raise ValueError("account titles must be unique")
-    return checked
+def account_ids(accounts: list[dict]) -> list[str]:
+    return workspace_ids(accounts)
 
 
-def merge_entries(existing: list[dict], entries: list[dict]) -> list[dict]:
-    """Apply page edits to the saved list.
-
-    An entry with ``index`` keeps that saved account's key and replaces its
-    title; an entry with ``key`` adds a new account.  Accounts not listed are
-    dropped.
-    """
-    by_index = {account["index"]: account for account in existing}
-    merged: list[dict] = []
-    seen_indexes: set[int] = set()
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise ValueError("each account must be an object")
-        if "index" in entry and "key" in entry:
-            raise ValueError("an account entry takes either index or key, not both")
-        try:
-            title = check_title(entry.get("title", ""))
-        except ValueError as error:
-            label = (
-                f"account {entry['index']}" if "index" in entry else "new account"
-            )
-            raise ValueError(f"{label}: {error}") from error
-        if "index" in entry:
-            index = entry["index"]
-            if isinstance(index, bool) or not isinstance(index, int) or index not in by_index:
-                raise ValueError(f"unknown account index: {index!r}")
-            if index in seen_indexes:
-                raise ValueError(f"duplicate account index: {index}")
-            seen_indexes.add(index)
-            merged.append({"key": by_index[index]["key"], "title": title, "index": index})
-            continue
-        key = entry.get("key")
-        if not isinstance(key, str) or not key.strip():
-            raise ValueError("a new account needs a session key")
-        merged.append({"key": key.strip(), "title": title})
-    return merged
-
-
-def _render_conf(text: str, values: dict[str, str], accounts: list[dict]) -> str:
-    """claude.conf text holding exactly `accounts`, removing every other account line."""
-    updates: dict[str, str] = {}
-    for position, account in enumerate(accounts, 1):
-        updates[f"CLAUDE_SESSION_KEY_{position}"] = account["key"]
-        # An empty title needs no line; an existing one becomes stale below.
-        if account["title"]:
-            updates[f"CLAUDE_TITLE_{position}"] = account["title"]
-    stale = {
-        key
-        for key in values
-        if ANY_ACCOUNT_KEY_RE.match(key) and key not in updates
-    }
-    if stale:
-        text = _remove_assignments(text, stale)
-    for key, value in updates.items():
-        check_secret_value(value)
-        text = upsert_secret_value(text, key, value)
-    return text
-
-
-def _check_expected(text: str, expected: object) -> None:
-    """Refuse an edit based on a snapshot that no longer matches the file.
-
-    The snapshot carries each account's ``workspaceId``, not only its index
-    and title: a session key can be replaced while keeping both, and an
-    index-only check would let a stale page delete or rename the replacement.
-    """
-    if expected is None:
-        return
-    if not isinstance(expected, list):
-        raise ValueError("expected must be the account list the page rendered")
-    snapshot: list[dict] = []
-    for entry in expected:
-        if not isinstance(entry, dict):
-            raise ValueError("expected must be the account list the page rendered")
-        snapshot.append(
-            {
-                "index": entry.get("index"),
-                "title": entry.get("title"),
-                "workspaceId": entry.get("workspaceId"),
-            }
-        )
-    current = [
-        {
-            "index": account["index"],
-            "title": account["title"],
-            "workspaceId": account["workspaceId"],
-        }
-        for account in layout_accounts(accounts_from_values(parse_conf(text)))
+def layout_accounts(accounts: list[dict]) -> list[dict]:
+    """The public account list; keys and credentials are never included."""
+    titles = account_titles(accounts)
+    ids = workspace_ids(accounts)
+    return [
+        {"index": index, "title": title, "workspaceId": workspace_id}
+        for index, (title, workspace_id) in enumerate(zip(titles, ids), 1)
     ]
-    if snapshot != current:
-        raise ValueError(
-            "Claude accounts changed since the page loaded; reload and retry"
-        )
-
-
-def save_claude_accounts(
-    accounts: list[dict], config_path: Path | None = None, *, expected: object = None
-) -> None:
-    """Replace the saved list in one locked, atomic update.
-
-    Validates everything first, including the titles' line-break rules, so a
-    rejected title never leaves earlier keys written.  Entries no longer used
-    are removed, including the legacy unnumbered and stale spellings.
-    """
-    path = config_path or CLAUDE_CONFIG_PATH
-
-    def edit(text: str) -> str:
-        _check_expected(text, expected)
-        values = parse_conf(text)
-        # An existing list may exceed the UI limit; only growing is refused.
-        checked = _checked_accounts(
-            accounts, limit=max(MAX_ACCOUNTS, len(accounts_from_values(values)))
-        )
-        return _render_conf(text, values, checked)
-
-    edit_secret_file(path, edit)
 
 
 def update_claude_accounts(
-    entries: object, expected: object, config_path: Path | None = None
+    entries: object,
+    expected: object,
+    config_path: Path | None = None,
+    *,
+    homes_dir: Path | None = None,
 ) -> list[dict]:
-    """Merge page edits into claude.conf under one lock and return the saved
-    list (see ``layout_accounts``).
-
-    ``expected`` is the list the page rendered (index and title) and is
-    required: this is a replace-all edit, so an unguarded call could drop
-    accounts the caller never saw.
-    """
-    path = config_path or CLAUDE_CONFIG_PATH
+    """Merge page edits into claude-homes under one lock and return the layout list."""
     if not isinstance(entries, list):
         raise ValueError("accounts must be a list")
     if not isinstance(expected, list):
         raise ValueError("expected must be the account list the page rendered")
+    homes, legacy_conf = _resolve_paths(homes_dir, config_path)
+    result = cli_accounts.update_accounts(
+        homes,
+        "Claude",
+        entries,
+        expected,
+        legacy_path=legacy_conf,
+        legacy_parser=accounts_from_values,
+        provider="claude",
+    )
+    return result
 
-    result: list[dict] = []
 
-    def edit(text: str) -> str:
-        _check_expected(text, expected)
-        values = parse_conf(text)
-        existing = accounts_from_values(values)
-        merged = merge_entries(existing, entries)
-        checked = _checked_accounts(merged, limit=max(MAX_ACCOUNTS, len(existing)))
-        result[:] = layout_accounts(checked)
-        return _render_conf(text, values, checked)
+def save_claude_accounts(
+    accounts: list[dict],
+    config_path: Path | None = None,
+    *,
+    expected: object = None,
+    homes_dir: Path | None = None,
+) -> None:
+    """Replace the saved account directories in one locked update."""
+    homes, legacy_conf = _resolve_paths(homes_dir, config_path)
+    cli_accounts.save_accounts(
+        homes,
+        "Claude",
+        accounts,
+        legacy_path=legacy_conf,
+        legacy_parser=accounts_from_values,
+        provider="claude",
+        expected=expected,
+    )
 
-    edit_secret_file(path, edit)
+
+def create_claude_account(
+    title: str = "",
+    *,
+    homes_dir: Path | None = None,
+    account_id: str | None = None,
+    legacy_conf: Path | None = None,
+) -> dict:
+    """Create one empty Claude CLI directory for a new sign-in."""
+    homes, legacy = _resolve_paths(homes_dir, legacy_conf)
+    cli_accounts.migrate_legacy_accounts(
+        homes, legacy, "claude", accounts_from_values
+    )
+    cli_accounts.ensure_homes_dir(homes)
+    with cli_accounts.file_lock(homes / cli_accounts.LOCK_NAME):
+        current = cli_accounts.load_accounts(homes)
+        if len(current) >= MAX_ACCOUNTS:
+            raise ValueError(f"at most {MAX_ACCOUNTS} accounts")
+        checked_title = check_title(title)
+        if checked_title and checked_title in account_titles(current):
+            raise ValueError("account titles must be unique")
+        if account_id:
+            if not cli_accounts.valid_account_id(account_id):
+                raise ValueError("invalid account id")
+            if any(account["id"] == account_id for account in current):
+                raise ValueError("this account id is already used")
+            new_id = account_id
+        else:
+            new_id = cli_accounts.new_account_id({account["id"] for account in current})
+        home = homes / new_id
+        home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cli_accounts.write_metadata(
+            home,
+            {
+                "id": new_id,
+                "title": checked_title,
+                "order": cli_accounts._next_order(current),
+                "created": int(time.time()),
+            },
+        )
+    return {
+        "id": new_id,
+        "home": str(home),
+        "path": str(home),
+        "title": checked_title,
+    }
+
+
+def read_credentials(home: Path | str) -> dict:
+    """Read ``<home>/.credentials.json`` without writing anything.
+
+    Returns the parsed ``claudeAiOauth`` mapping plus the credential-file
+    digest used for cache identity.  Raises ValueError with controlled text
+    when the file is missing or malformed; no credential material is placed in
+    the error.
+    """
+    path = Path(home) / ".credentials.json"
+    try:
+        raw_bytes = path.read_bytes()
+    except FileNotFoundError:
+        raise ValueError("Claude CLI is not signed in for this directory") from None
+    except OSError:
+        raise ValueError("Claude credential file could not be read") from None
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError("Claude credential file is invalid JSON") from None
+    oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
+    if not isinstance(oauth, dict):
+        raise ValueError("Claude credential file has no Claude OAuth sign-in")
+    result = dict(oauth)
+    result["_digest"] = digest
     return result

@@ -1,100 +1,103 @@
-"""ChatGPT Codex account credentials shared by the CLI and the GNOME settings server.
+"""Codex CLI config directories shared by the CLI and the GNOME settings server.
 
-The provider reads one or more access tokens from
-``~/.config/agent-quota/codex.conf``.  Each account is a
-``CODEX_ACCESS_TOKEN_<n>`` line (the ChatGPT access token, for example from
-``~/.codex/auth.json``) plus an optional ``CODEX_REFRESH_TOKEN_<n>``, an
-optional ``CODEX_ACCOUNT_ID_<n>`` (the ``ChatGPT-Account-Id`` header value),
-an optional ``CODEX_TITLE_<n>`` and an immutable ``CODEX_ID_<n>`` card
-identifier.  Numbered lines that are not part of the saved list are removed
-on save, so removing an account never leaves its tokens behind.  With no
-saved tokens the browser-cookie sign-in is used (that fallback lives in
-providers/codex.py, which owns the cookie flow).
+Each account is one directory under
+``~/.config/agent-quota/codex-homes/<id>/`` used as ``CODEX_HOME``.  The
+official ``codex login`` writes ``<dir>/auth.json`` there.  This module reads
+that file without copying credentials elsewhere, keeps only an immutable id,
+title and migration state in ``account.json``, and safely refreshes OAuth
+tokens for owned directories under the shared credential-file lock.
 
-``CODEX_ID_<n>`` is written on the next save for an account that does not
-have one yet.  It keeps the card identity across a refresh-token rotation,
-which the OAuth exchange performs automatically: before that, the id was the
-fingerprint of the refresh token, so a rotated token would have moved the
-card.  An id is never derived from a title.
-
-The Codex CLI can hold only one sign-in at a time (``~/.codex/auth.json`` is
-replaced by every ``codex login``), so a second account cannot be read from
-there; pasting each account's tokens here is the accepted pattern.
-
-Every read-modify-write runs under the same cross-process lock as the other
-credential writers (``toml_edit.edit_secret_file``), so the CLI and the
-settings server cannot overwrite each other's account list.
-
-This module only touches the credential file and therefore has no network or
-curl_cffi dependency: the GNOME settings server bundles it too.
+Legacy ``codex.conf`` accounts stay readable for one release: on first run each
+becomes an empty directory named from its old card id with ``reauth_required``
+metadata.  Pasted tokens are never copied or accepted.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
+import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from go_accounts import (  # noqa: F401  (re-exported helpers)
-    check_title,
-    key_fingerprint,
-    parse_conf,
-    read_conf,
-)
-from toml_edit import (
-    check_secret_value,
-    edit_secret_file,
-    upsert_secret_value,
-)
+import cli_accounts
+from cli_accounts import MAX_ACCOUNTS, account_ids as _account_ids, account_titles as _account_titles
+from go_accounts import check_title, key_fingerprint
+from toml_edit import atomic_write_text, check_secret_value, file_lock
 
 
 CODEX_CONFIG_PATH = Path("~/.config/agent-quota/codex.conf").expanduser()
+CODEX_HOMES_DIR = Path("~/.config/agent-quota/codex-homes").expanduser()
+# The user's own Codex CLI account.  It is read-only: credentials are never
+# refreshed or written here.
+AMBIENT_CODEX_DIR = Path("~/.codex").expanduser()
+_DEFAULT_CODEX_CONFIG_PATH = CODEX_CONFIG_PATH
+_DEFAULT_CODEX_HOMES_DIR = CODEX_HOMES_DIR
+_DEFAULT_AMBIENT_CODEX_DIR = AMBIENT_CODEX_DIR
 
 
-class CodexAccountError(Exception):
-    """A controlled account-file error that is safe to show to the user.
-
-    The provider only echoes this type (and its own controlled errors) into a
-    card error or the cache; anything else becomes a generic message.  Never
-    build one of these from an arbitrary exception's text.
-    """
+def config_path_default() -> Path:
+    path = Path(CODEX_CONFIG_PATH)
+    if path == _DEFAULT_CODEX_CONFIG_PATH:
+        return Path.home() / ".config" / "agent-quota" / "codex.conf"
+    return path
 
 
-class CodexRefreshDeferred(CodexAccountError):
-    """The refresh was not started because the caller's deadline was too near."""
-# Canonical indexes are 1, 2, ...; an unnumbered hand-written line is account 1
-# (the same rule as go.conf, so a single-account file never loses its token).
+def homes_dir_default() -> Path:
+    path = Path(CODEX_HOMES_DIR)
+    if path == _DEFAULT_CODEX_HOMES_DIR:
+        return Path.home() / ".config" / "agent-quota" / "codex-homes"
+    return path
+
+
+def ambient_dir_default() -> Path:
+    path = Path(AMBIENT_CODEX_DIR)
+    if path == _DEFAULT_AMBIENT_CODEX_DIR:
+        return Path.home() / ".codex"
+    return path
+
+OAUTH_TOKEN_URL = os.environ.get(
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE", "https://auth.openai.com/oauth/token"
+)
+OAUTH_CLIENT_ID = os.environ.get(
+    "CODEX_APP_SERVER_LOGIN_CLIENT_ID", "app_EMoamEEZ73f0CkXaXp7hrann"
+)
+# A refresh must finish before the caller's deadline: the OAuth exchange allows
+# 15 s and the atomic write needs a little room.  The provider passes its
+# absolute deadline; a refresh that cannot fit is deferred before the
+# single-use refresh token is spent.
+REFRESH_RESERVE_SECONDS = 16.0
+
+# Legacy codex.conf spellings, kept only for one-release migration parsing.
 ACCESS_TOKEN_RE = re.compile(r"^CODEX_ACCESS_TOKEN(?:_([1-9]\d*))?$")
 REFRESH_TOKEN_RE = re.compile(r"^CODEX_REFRESH_TOKEN(?:_([1-9]\d*))?$")
 ACCOUNT_ID_RE = re.compile(r"^CODEX_ACCOUNT_ID(?:_([1-9]\d*))?$")
 ACCOUNT_TITLE_RE = re.compile(r"^CODEX_TITLE(?:_([1-9]\d*))?$")
 STABLE_ID_RE = re.compile(r"^CODEX_ID(?:_([1-9]\d*))?$")
-# Anything that looks like an account line, including stale spellings such as
-# `_0` or `_01`, so a save can remove them.
-ANY_ACCOUNT_KEY_RE = re.compile(
-    r"^CODEX_(?:ACCESS_TOKEN|REFRESH_TOKEN|ACCOUNT_ID|TITLE|ID)(?:_\d+)?$"
-)
-# A persisted card id must survive the layout-id grammar in layout-model.js /
-# settings_server.py, so it never needs sanitising when it becomes
-# `codex:<id>`.  `#` is reserved for the collision suffix account_ids adds for
-# a hand-edited duplicate.
-ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:@+=-]{1,64}$")
-MAX_ACCOUNTS = 10
-MAX_TITLE_LENGTH = 40
-# A refresh must be able to finish before the caller's deadline: the OAuth
-# exchange allows 15 s and the atomic write needs a little room.  The provider
-# passes its absolute deadline; a refresh that cannot fit is deferred before
-# the single-use token is spent.
-REFRESH_RESERVE_SECONDS = 16.0
+ACCOUNT_ID_PATTERN = cli_accounts.ACCOUNT_ID_PATTERN
+
+
+class CodexAccountError(Exception):
+    """A controlled, user-facing error safe to cache, print and log."""
+
+
+class CodexRefreshDeferred(CodexAccountError):
+    """The refresh was not started because the caller's deadline was too near."""
+
+
+class CodexRefreshTransient(CodexAccountError):
+    """The OAuth exchange failed transiently (408/429/5xx/transport)."""
+
+
+class CodexRefreshRejected(CodexAccountError):
+    """The OAuth exchange definitively rejected the refresh token."""
 
 
 def accounts_from_values(values: dict[str, str]) -> list[dict]:
-    """Saved accounts from parsed lines, in index order.
-
-    Each item is ``{"key", "refresh_token", "account_id", "title", "index"}``;
-    an empty title means "use the default".  ``refresh_token`` and
-    ``account_id`` are ``""`` when their lines are missing or empty.
-    """
+    """Legacy codex.conf accounts, in index order (used for migration only)."""
     entries: dict[int, dict] = {}
     for key, value in values.items():
         for pattern, field in (
@@ -108,7 +111,6 @@ def accounts_from_values(values: dict[str, str]) -> list[dict]:
             if match and value:
                 entries.setdefault(int(match.group(1) or 1), {})[field] = value
                 break
-
     accounts: list[dict] = []
     for index in sorted(entries):
         entry = entries[index]
@@ -127,495 +129,313 @@ def accounts_from_values(values: dict[str, str]) -> list[dict]:
     return accounts
 
 
-def load_saved_accounts(config_path: Path | None = None) -> list[dict]:
-    """Accounts saved in codex.conf, in index order.
+def _resolve_paths(
+    homes_dir: Path | None, legacy_conf: Path | None
+) -> tuple[Path, Path]:
+    if homes_dir is not None and str(homes_dir).endswith(".conf"):
+        legacy_conf = Path(homes_dir)
+        homes_dir = legacy_conf.parent / "codex-homes"
+    if homes_dir is None:
+        if legacy_conf is not None and str(legacy_conf).endswith(".conf"):
+            homes_dir = Path(legacy_conf).parent / "codex-homes"
+        else:
+            homes_dir = homes_dir_default()
+    homes_dir = Path(homes_dir)
+    if legacy_conf is None:
+        legacy_conf = homes_dir.parent / "codex.conf"
+    return homes_dir, Path(legacy_conf)
 
-    Each item is ``{"key", "refresh_token", "account_id", "title", "id",
-    "index"}``; an empty title means "use the default", an empty id means the
-    account has not been saved since ids were introduced.  Returns an empty
-    list when the file is missing or holds no access token.
-    """
-    return accounts_from_values(read_conf(config_path or CODEX_CONFIG_PATH))
 
-
-def public_accounts(accounts: list[dict]) -> list[dict]:
-    """The account list as the settings page sees it: never tokens.
-
-    ``workspaceId`` is the immutable card id, so a settings tab can detect
-    that an account with the same index and title was replaced under it (see
-    ``_check_expected``).
-    """
-    return [
-        {"index": account["index"], "title": title, "workspaceId": stable_id}
-        for account, title, stable_id in zip(
-            accounts, account_titles(accounts), account_ids(accounts)
-        )
-    ]
+def load_saved_accounts(
+    homes_dir: Path | None = None, *, legacy_conf: Path | None = None
+) -> list[dict]:
+    """Accounts saved in codex-homes, migrating legacy codex.conf once."""
+    homes_dir, legacy_conf = _resolve_paths(homes_dir, legacy_conf)
+    cli_accounts.migrate_legacy_accounts(
+        homes_dir, legacy_conf, "codex", accounts_from_values
+    )
+    return cli_accounts.load_accounts(homes_dir)
 
 
 def account_titles(accounts: list[dict]) -> list[str]:
-    """Display title per account: the saved title, else the first free `Codex N`."""
-    taken = {
-        str(account.get("title") or "").strip()
-        for account in accounts
-        if str(account.get("title") or "").strip()
-    }
-    titles: list[str] = []
-    for account in accounts:
-        title = str(account.get("title") or "").strip()
-        if not title:
-            number = 1
-            while True:
-                candidate = "Codex" if number == 1 else f"Codex {number}"
-                if candidate not in taken:
-                    break
-                number += 1
-            title = candidate
-        taken.add(title)
-        titles.append(title)
-    return titles
-
-
-def _account_secret(account: dict) -> str:
-    """The credential whose fingerprint identifies the account.
-
-    The refresh token wins when one is saved: refreshing the access token
-    must not move the account's cards, and a new paste of a fresh access
-    token keeps the same card while the refresh token stays.  Without a
-    refresh token the access token is the only identity available, so
-    replacing it is replacing the credential.
-    """
-    return str(account.get("refresh_token") or "") or str(account.get("key") or "")
+    return _account_titles(accounts, "Codex")
 
 
 def account_ids(accounts: list[dict]) -> list[str]:
-    """Stable layout ids, one per saved account.
-
-    A saved ``CODEX_ID_<n>`` wins: the OAuth refresh rotates the refresh token,
-    and the card must not move because of it.  An account saved before ids
-    existed falls back to the fingerprint of its refresh token (or, when none
-    is saved, of its access token); the next save writes that fingerprint as
-    the permanent id.  Titles are never part of an id, so renaming an account
-    keeps its saved layout card, gauge columns, gauge order, hidden entries
-    and top-bar pins.  A duplicate id or token in a hand-edited file still
-    gets distinct ids, and no id ever includes the token itself.
-    """
-    seen: set[str] = set()
     ids: list[str] = []
+    seen: set[str] = set()
     for account in accounts:
-        fingerprint = str(account.get("id") or "").strip() or key_fingerprint(
-            _account_secret(account)
-        )
-        candidate = fingerprint
-        counter = 2
-        while candidate in seen:
-            candidate = f"{fingerprint}#{counter}"
-            counter += 1
-        seen.add(candidate)
+        candidate = str(account.get("card_id") or account.get("id") or "")
+        if not candidate and (account.get("refresh_token") or account.get("key")):
+            candidate = key_fingerprint(
+                str(account.get("refresh_token") or account.get("key"))
+            )
+        if candidate and candidate in seen:
+            counter = 2
+            while f"{candidate}#{counter}" in seen:
+                counter += 1
+            candidate = f"{candidate}#{counter}"
+        if candidate:
+            seen.add(candidate)
         ids.append(candidate)
     return ids
 
 
 def layout_accounts(accounts: list[dict]) -> list[dict]:
-    """The public account list plus each account's ``workspaceId``.
-
-    ``workspaceId`` is the stable ``account_ids`` value, so the settings page
-    builds the same ``codex:<suffix>`` layout card ids as the popup.  Tokens
-    are never included.
-    """
     titles = account_titles(accounts)
     return [
-        {"index": account["index"], "title": title, "workspaceId": workspace_id}
-        for account, title, workspace_id in zip(accounts, titles, account_ids(accounts))
+        {"index": index, "title": title, "workspaceId": workspace_id}
+        for index, (title, workspace_id) in enumerate(zip(titles, account_ids(accounts)), 1)
     ]
 
 
-def check_access_token(value: object) -> str:
-    """One access token: a non-empty printable string without line breaks."""
-    if not isinstance(value, str):
-        raise ValueError("the access token must be a string")
-    token = value.strip()
-    if not token:
-        raise ValueError("each account needs an access token")
-    check_secret_value(token)
-    return token
+def public_accounts(accounts: list[dict]) -> list[dict]:
+    return layout_accounts(accounts)
 
 
-def _optional_token(value: object, label: str) -> str:
-    """One optional secret line: empty or printable without line breaks."""
-    if value in (None, ""):
-        return ""
-    if not isinstance(value, str):
-        raise ValueError(f"{label} must be a string")
-    token = value.strip()
-    if not token:
-        return ""
-    check_secret_value(token)
-    return token
+def update_codex_accounts(
+    entries: object,
+    expected: object,
+    config_path: Path | None = None,
+    *,
+    homes_dir: Path | None = None,
+) -> list[dict]:
+    if not isinstance(entries, list):
+        raise ValueError("accounts must be a list")
+    if not isinstance(expected, list):
+        raise ValueError("expected must be the account list the page rendered")
+    homes, legacy_conf = _resolve_paths(homes_dir, config_path)
+    return cli_accounts.update_accounts(
+        homes,
+        "Codex",
+        entries,
+        expected,
+        legacy_path=legacy_conf,
+        legacy_parser=accounts_from_values,
+        provider="codex",
+    )
 
 
-def check_stable_id(value: object) -> str:
-    """One immutable card id: layout-suffix-safe, never derived from a title."""
-    if not isinstance(value, str):
-        raise ValueError("the account id must be a string")
-    stable_id = value.strip()
-    if not stable_id:
-        raise ValueError("the account id must not be empty")
-    if not ACCOUNT_ID_PATTERN.match(stable_id):
-        raise ValueError(
-            "the account id may use letters, digits and ._@+=- only, up to 64"
-        )
-    return stable_id
+def save_codex_accounts(
+    accounts: list[dict],
+    config_path: Path | None = None,
+    *,
+    expected: object = None,
+    expected_credentials: object = None,
+    homes_dir: Path | None = None,
+) -> None:
+    """Replace saved account directories in one locked update.
 
-
-def _checked_accounts(accounts: list[dict], limit: int = MAX_ACCOUNTS) -> list[dict]:
-    """Validated copy: tokens, immutable ids and unique titles.
-
-    An account without a saved id gets the fingerprint of its secret now, so
-    the file freezes the card identity before any later token rotation.  Two
-    accounts may not share an access token, a non-empty refresh token or an
-    id; sharing a refresh token would let two accounts consume each other's
-    single-use token on refresh.
+    ``expected_credentials`` is accepted for caller compatibility; directories
+    hold credentials managed by the CLI and are never overwritten here.
     """
-    if len(accounts) > limit:
-        raise ValueError(f"at most {limit} accounts")
-    checked: list[dict] = []
-    token_owner: dict[str, str] = {}
-    refresh_owner: dict[str, str] = {}
-    id_owner: dict[str, str] = {}
-    for position, account in enumerate(accounts, 1):
-        if not isinstance(account, dict):
-            raise ValueError("each account must be an object")
-        label = f"account {account['index']}" if account.get("index") else "new account"
-        try:
-            access = check_access_token(account.get("key"))
-            refresh = _optional_token(account.get("refresh_token"), "the refresh token")
-            account_id = _optional_token(account.get("account_id"), "the account id")
-            title = check_title(account.get("title", ""))
-            saved_id = account.get("id")
-            stable_id = (
-                check_stable_id(saved_id)
-                if saved_id not in (None, "")
-                else key_fingerprint(refresh or access)
-            )
-        except ValueError as error:
-            raise ValueError(f"{label}: {error}") from error
-        owner = token_owner.get(access)
-        if owner is not None:
-            if owner.startswith("account "):
-                raise ValueError(f"{label}: this access token is already saved as {owner}")
-            raise ValueError(f"{label}: the same access token is listed twice")
-        token_owner[access] = label
-        if refresh:
-            owner = refresh_owner.get(refresh)
-            if owner is not None:
-                if owner.startswith("account "):
-                    raise ValueError(f"{label}: this refresh token is already saved as {owner}")
-                raise ValueError(f"{label}: the same refresh token is listed twice")
-            refresh_owner[refresh] = label
-        owner = id_owner.get(stable_id)
-        if owner is not None:
-            raise ValueError(f"{label}: this account id is already used by {owner}")
-        id_owner[stable_id] = label
-        checked.append(
-            {
-                "key": access,
-                "refresh_token": refresh,
-                "account_id": account_id,
-                "title": title,
-                "id": stable_id,
-                "index": position,
-            }
-        )
-    titles = account_titles(checked)
-    if len(set(titles)) != len(titles):
-        raise ValueError("account titles must be unique")
-    return checked
+    homes, legacy_conf = _resolve_paths(homes_dir, config_path)
+    cli_accounts.save_accounts(
+        homes,
+        "Codex",
+        accounts,
+        legacy_path=legacy_conf,
+        legacy_parser=accounts_from_values,
+        provider="codex",
+        expected=expected,
+    )
 
 
-def merge_entries(existing: list[dict], entries: list[dict]) -> list[dict]:
-    """Apply page edits to the saved list.
-
-    An entry with ``index`` keeps that saved account's tokens and replaces its
-    title; an entry with ``key`` adds a new account, with its optional
-    ``refresh_token`` and ``account_id``.  Accounts not listed are dropped.
-    """
-    by_index = {account["index"]: account for account in existing}
-    merged: list[dict] = []
-    seen_indexes: set[int] = set()
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise ValueError("each account must be an object")
-        if "index" in entry and "key" in entry:
-            raise ValueError("an account entry takes either index or key, not both")
-        try:
-            title = check_title(entry.get("title", ""))
-        except ValueError as error:
-            label = f"account {entry['index']}" if "index" in entry else "new account"
-            raise ValueError(f"{label}: {error}") from error
-        if "index" in entry:
-            index = entry["index"]
-            if isinstance(index, bool) or not isinstance(index, int) or index not in by_index:
-                raise ValueError(f"unknown account index: {index!r}")
-            if index in seen_indexes:
-                raise ValueError(f"duplicate account index: {index}")
-            seen_indexes.add(index)
-            merged.append(
-                {
-                    "key": by_index[index]["key"],
-                    "refresh_token": by_index[index].get("refresh_token", ""),
-                    "account_id": by_index[index].get("account_id", ""),
-                    "title": title,
-                    "id": by_index[index].get("id", ""),
-                    "index": index,
-                }
-            )
-            continue
-        merged.append(
-            {
-                "key": entry.get("key"),
-                "refresh_token": entry.get("refresh_token", ""),
-                "account_id": entry.get("account_id", ""),
-                "title": title,
-            }
-        )
-    return merged
-
-
-def _remove_assignments(text: str, keys: set[str]) -> str:
-    """Drop every `KEY=value` line whose key is in `keys`, keeping everything else."""
-    kept: list[str] = []
-    for line in text.split("\n"):
-        stripped = line.strip()
-        if "=" in stripped and not stripped.startswith("#"):
-            if stripped.partition("=")[0].strip() in keys:
-                continue
-        kept.append(line)
-    return "\n".join(kept)
-
-
-def _render_conf(text: str, values: dict[str, str], accounts: list[dict]) -> str:
-    """codex.conf text holding exactly `accounts`, removing every other account line."""
-    updates: dict[str, str] = {}
-    for position, account in enumerate(accounts, 1):
-        updates[f"CODEX_ACCESS_TOKEN_{position}"] = account["key"]
-        # The id freezes the card identity before a token rotation can change
-        # every other account line.  A hand-written row that no save has
-        # normalized yet has no id; the refresh keeps it that way rather than
-        # inventing one for an account the user may still be editing.
-        if account.get("id"):
-            updates[f"CODEX_ID_{position}"] = account["id"]
-        # An optional line is written only when set; an existing one becomes
-        # stale below and is removed, so clearing it in the page clears it
-        # from the file.
-        if account.get("refresh_token"):
-            updates[f"CODEX_REFRESH_TOKEN_{position}"] = account["refresh_token"]
-        if account.get("account_id"):
-            updates[f"CODEX_ACCOUNT_ID_{position}"] = account["account_id"]
-        if account["title"]:
-            updates[f"CODEX_TITLE_{position}"] = account["title"]
-    stale = {
-        key
-        for key in values
-        if ANY_ACCOUNT_KEY_RE.match(key) and key not in updates
-    }
-    if stale:
-        text = _remove_assignments(text, stale)
-    for key, value in updates.items():
-        check_secret_value(value)
-        text = upsert_secret_value(text, key, value)
-    return text
-
-
-def _check_expected(text: str, expected: object) -> None:
-    """Refuse a page edit whose rendered list no longer matches the file.
-
-    ``expected`` entries carry ``index``, ``title`` and (when the page sent
-    it) ``workspaceId``.  The id catches an account that the CLI replaced
-    while keeping the same index and title; entries without an id still work,
-    so a caller written before ids existed is only as strict as before.
-    """
-    if expected is None:
-        return
-    current = public_accounts(accounts_from_values(parse_conf(text)))
-    if isinstance(expected, list) and len(expected) == len(current):
-        for want, have in zip(expected, current):
-            if not isinstance(want, dict):
-                break
-            if want.get("index") != have["index"]:
-                break
-            if want.get("title") != have["title"]:
-                break
-            if "workspaceId" in want and want["workspaceId"] != have["workspaceId"]:
-                break
+def create_codex_account(
+    title: str = "",
+    *,
+    homes_dir: Path | None = None,
+    account_id: str | None = None,
+    legacy_conf: Path | None = None,
+) -> dict:
+    homes, legacy = _resolve_paths(homes_dir, legacy_conf)
+    cli_accounts.migrate_legacy_accounts(
+        homes, legacy, "codex", accounts_from_values
+    )
+    cli_accounts.ensure_homes_dir(homes)
+    with file_lock(homes / cli_accounts.LOCK_NAME):
+        current = cli_accounts.load_accounts(homes)
+        if len(current) >= MAX_ACCOUNTS:
+            raise ValueError(f"at most {MAX_ACCOUNTS} accounts")
+        checked_title = check_title(title)
+        if checked_title and checked_title in account_titles(current):
+            raise ValueError("account titles must be unique")
+        if account_id:
+            if not cli_accounts.valid_account_id(account_id):
+                raise ValueError("invalid account id")
+            if any(account["id"] == account_id for account in current):
+                raise ValueError("this account id is already used")
+            new_id = account_id
         else:
-            return
-    raise ValueError(
-        "Codex accounts changed since the page loaded; reload and retry"
-    )
+            new_id = cli_accounts.new_account_id({account["id"] for account in current})
+        home = homes / new_id
+        home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cli_accounts.write_metadata(
+            home,
+            {
+                "id": new_id,
+                "title": checked_title,
+                "order": cli_accounts._next_order(current),
+                "created": int(time.time()),
+            },
+        )
+    return {"id": new_id, "home": str(home), "path": str(home), "title": checked_title}
 
 
-def _effective_id(account: dict) -> str:
-    """The immutable id this account would render with, before deduplication."""
-    return str(account.get("id") or "").strip() or key_fingerprint(
-        _account_secret(account)
-    )
+def _jwt_payload(token: str) -> dict:
+    try:
+        parts = token.split(".")
+        if len(parts) < 2:
+            return {}
+        segment = parts[1]
+        segment += "=" * (-len(segment) % 4)
+        raw = base64.urlsafe_b64decode(segment.encode("ascii"))
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
-def _find_saved_account(
-    saved: list[dict], account: dict, ambiguous_ids: set[str] | None = None
-) -> dict | None:
-    """The saved entry that belongs to `account`.
+def _account_id_from_jwt(*tokens: str) -> str:
+    for token in tokens:
+        if not token:
+            continue
+        payload = _jwt_payload(token)
+        candidates = [
+            payload.get("chatgpt_account_id"),
+            (payload.get("https://api.openai.com/auth") or {}).get("chatgpt_account_id")
+            if isinstance(payload.get("https://api.openai.com/auth"), dict)
+            else None,
+        ]
+        organizations = payload.get("organizations")
+        if isinstance(organizations, list):
+            for item in organizations:
+                if isinstance(item, dict) and item.get("id"):
+                    candidates.append(item.get("id"))
+        for value in candidates:
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
 
-    Matching order matters for hand-edited files where two accounts share a
-    raw ``CODEX_ID``: a plain "first id match" would hand account 1 to
-    account 2's refresh.  The account is therefore identified by, in order:
 
-    1. the exact credential pair (survives renumbering, and finds the entry a
-       concurrent process just rotated),
-    2. the effective id together with the account's saved index (tells two
-       duplicate ids apart by position),
-    3. the effective id alone, but only when it is unique in the file.
-
-    A duplicate id that cannot be resolved by index is ambiguous: returning
-    ``None`` makes the caller refuse the refresh instead of touching another
-    account's credentials.
-    """
-    for item in saved:
-        if _same_tokens(item, account):
-            return item
-    wanted_id = _effective_id(account)
-    if ambiguous_ids and wanted_id in ambiguous_ids:
-        # The snapshot's id was shared by several accounts.  Once the original
-        # pair no longer matches, ownership cannot be established: a removal
-        # may have made the id unique, but the survivor is not necessarily
-        # this account.  Refuse instead of substituting its credentials.
+def _jwt_expiration_ms(token: str) -> int | None:
+    payload = _jwt_payload(token)
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
         return None
-    index = account.get("index")
-    if isinstance(index, int) and not isinstance(index, bool):
-        for item in saved:
-            if item.get("index") == index and _effective_id(item) == wanted_id:
-                return item
-    matches = [item for item in saved if _effective_id(item) == wanted_id]
-    if len(matches) == 1:
-        return matches[0]
-    return None
+    return int(exp * 1000)
 
 
-def ambiguous_account_ids(accounts: list[dict]) -> set[str]:
-    """Effective ids shared by more than one account in this snapshot.
+def is_ambient_home(home: Path | str) -> bool:
+    """Whether a directory is the user's own read-only ``~/.codex``."""
+    try:
+        return Path(home).resolve() == ambient_dir_default().resolve()
+    except OSError:
+        return str(home) == str(ambient_dir_default())
 
-    An id that is duplicated here cannot identify an account on its own: a
-    later removal can make it unique in the file, and the surviving account
-    may be a different one.  The refresh path uses this set to refuse
-    credential substitution for such ids.
+
+def read_auth_json(home: Path | str) -> dict:
+    """Read ``<home>/auth.json`` and classify its credential mode.
+
+    Returns a dict with ``mode`` (``oauth``, ``api_key``, ``pat`` or
+    ``unknown``), OAuth fields when present, the JWT expiration and a short
+    digest of the file used for cache identity.  Every error message is
+    controlled and never contains credential material.
     """
-    counts: dict[str, int] = {}
-    for account in accounts:
-        raw = _effective_id(account)
-        counts[raw] = counts.get(raw, 0) + 1
-    return {raw for raw, count in counts.items() if count > 1}
+    path = Path(home) / "auth.json"
+    try:
+        raw_bytes = path.read_bytes()
+    except FileNotFoundError:
+        raise ValueError("Codex CLI is not signed in for this directory") from None
+    except OSError:
+        raise ValueError("Codex auth.json could not be read") from None
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError("Codex auth.json is invalid JSON") from None
+    if not isinstance(data, dict):
+        raise ValueError("Codex auth.json is invalid")
 
+    tokens = data.get("tokens")
+    if isinstance(tokens, dict):
+        access = tokens.get("access_token") or tokens.get("accessToken")
+        refresh = tokens.get("refresh_token") or tokens.get("refreshToken")
+        id_token = tokens.get("id_token") or tokens.get("idToken")
+        access = access.strip() if isinstance(access, str) and access.strip() else ""
+        refresh = refresh.strip() if isinstance(refresh, str) and refresh.strip() else ""
+        id_token = id_token.strip() if isinstance(id_token, str) and id_token.strip() else ""
+        if access:
+            raw_account_id = tokens.get("account_id") or tokens.get("accountId") or ""
+            account_id = (
+                raw_account_id.strip() if isinstance(raw_account_id, str) else ""
+            ) or _account_id_from_jwt(id_token, access)
+            expires_at = _jwt_expiration_ms(access)
+            if expires_at is None:
+                last_refresh = data.get("last_refresh")
+                if isinstance(last_refresh, str) and last_refresh.strip():
+                    try:
+                        stamp = datetime.fromisoformat(
+                            last_refresh.strip().replace("Z", "+00:00")
+                        )
+                        if stamp.tzinfo is None:
+                            stamp = stamp.replace(tzinfo=timezone.utc)
+                        if datetime.now(timezone.utc) - stamp > timedelta(days=8):
+                            expires_at = 1
+                    except ValueError:
+                        pass
+            return {
+                "mode": "oauth",
+                "access_token": access,
+                "refresh_token": refresh,
+                "id_token": id_token,
+                "account_id": account_id,
+                "expires_at": expires_at,
+                "digest": digest,
+                "path": str(path),
+            }
 
-def credential_snapshot(accounts: list[dict]) -> list[tuple[str, str, str]]:
-    """The credential triple of every account, in order.
-
-    Internal to the Python process: the settings API and error messages never
-    include it.  ``save_codex_accounts`` compares it under the file lock so an
-    interactive save cannot overwrite a rotation that landed while the user
-    was typing.
-    """
-    return [
-        (
-            str(account.get("key") or ""),
-            str(account.get("refresh_token") or ""),
-            str(account.get("account_id") or ""),
-        )
-        for account in accounts
-    ]
-
-
-def _same_tokens(saved: dict, account: dict) -> bool:
-    return (
-        saved["key"] == account.get("key")
-        and saved["refresh_token"] == account.get("refresh_token", "")
-    )
-
-
-def _field_key(
-    values: dict[str, str], pattern: re.Pattern[str], index: int, *, require_value: bool = True
-) -> str | None:
-    """The key spelling that supplies one field of an account at `index`.
-
-    The loader (`accounts_from_values`) overwrites the field for every
-    matching truthy assignment while it walks `parse_conf`'s order, so the
-    LAST matching spelling is the effective one.  Returning that same key
-    keeps the loader and the targeted writer in agreement when the
-    unnumbered and numbered forms coexist (hand-written files may use either,
-    and sparse indexes are allowed).
-
-    With ``require_value=False`` the last matching key is returned even when
-    its value is empty; the id renderer uses that only when no effective
-    (nonempty) spelling exists, so an empty leftover line is updated in
-    place instead of being shadowed by a new one.
-    """
-    effective: str | None = None
-    for key, value in values.items():
-        match = pattern.match(key)
-        if not match or int(match.group(1) or 1) != index:
-            continue
-        if require_value and not value:
-            continue
-        effective = key
-    return effective
-
-
-def _refresh_keys(values: dict[str, str], index: int) -> tuple[str, str]:
-    """The access-token and refresh-token lines of one saved account."""
-    access_key = _field_key(values, ACCESS_TOKEN_RE, index)
-    refresh_key = _field_key(values, REFRESH_TOKEN_RE, index)
-    if access_key is None or refresh_key is None:
-        raise CodexAccountError(
-            "the Codex account could not be located in codex.conf"
-        )
-    return access_key, refresh_key
-
-
-def _render_refreshed_conf(
-    text: str,
-    values: dict[str, str],
-    index: int,
-    access_token: str,
-    refresh_token: str,
-    stable_id: str,
-) -> str:
-    """Rewrite ONLY the target account's token and id lines.
-
-    Automatic refresh must not renumber other accounts or remove sparse or
-    unnumbered entries a hand-written file may hold; that is reserved for an
-    explicit account save (see ``_render_conf``).  Everything else is left
-    byte-for-byte as it was.
-    """
-    access_key, refresh_key = _refresh_keys(values, index)
-    id_key = _field_key(values, STABLE_ID_RE, index) or _field_key(
-        values, STABLE_ID_RE, index, require_value=False
-    )
-    updates = {
-        access_key: access_token,
-        refresh_key: refresh_token,
-        id_key or f"CODEX_ID_{index}": stable_id,
+    api_key = data.get("OPENAI_API_KEY")
+    if isinstance(api_key, str) and api_key.strip():
+        return {
+            "mode": "api_key",
+            "access_token": "",
+            "refresh_token": "",
+            "id_token": "",
+            "account_id": "",
+            "expires_at": None,
+            "digest": digest,
+            "path": str(path),
+        }
+    pat = data.get("personal_access_token") or data.get("personalAccessToken")
+    if isinstance(pat, str) and pat.strip():
+        return {
+            "mode": "pat",
+            "access_token": "",
+            "refresh_token": "",
+            "id_token": "",
+            "account_id": "",
+            "expires_at": None,
+            "digest": digest,
+            "path": str(path),
+        }
+    if isinstance(tokens, dict):
+        raise ValueError("Codex auth.json contains no OAuth access token")
+    return {
+        "mode": "unknown",
+        "access_token": "",
+        "refresh_token": "",
+        "id_token": "",
+        "account_id": "",
+        "expires_at": None,
+        "digest": digest,
+        "path": str(path),
     }
-    for key, value in updates.items():
-        try:
-            check_secret_value(value)
-        except ValueError:
-            # The value may be a token returned by the exchange; never repeat
-            # it in the error text.
-            raise CodexAccountError(
-                "the refreshed Codex credentials could not be saved"
-            ) from None
-        text = upsert_secret_value(text, key, value)
-    return text
+
+
+def _write_auth_json_locked(path: Path, data: dict) -> None:
+    payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    atomic_write_text(path, payload, 0o600)
 
 
 def refresh_saved_account(
@@ -626,166 +446,127 @@ def refresh_saved_account(
     deadline: float | None = None,
     ambiguous_ids: set[str] | None = None,
 ) -> dict | None:
-    """Refresh one saved account under the credential-file lock, then persist it.
+    """Refresh one owned Codex directory's OAuth token under the file lock.
 
-    ``exchange(refresh_token)`` performs the network exchange and returns the
-    new ``(access_token, refresh_token_or_None)``.  It runs while the
-    credential-file lock is held, so two processes (CLI and GNOME) can never
-    exchange the same single-use refresh token at the same time.
-
-    A refresh is a targeted update: only the target account's access token,
-    refresh token and immutable id lines change, at the account's existing
-    index.  Every other row is preserved as it is; whole-list renumbering and
-    stale-line removal stay in explicit saves.  The lines to rewrite are
-    located BEFORE the exchange, and an exchange that cannot finish before
-    `deadline` (absolute, from time.monotonic) is not started at all, so a
-    single-use refresh token is never spent on a write that cannot happen.
-
-    The lock is taken before the file is read.  When another process already
-    replaced the tokens, its saved values are returned without an exchange.
-    The new tokens are written only when the saved tokens still equal the
-    snapshot that asked for the refresh (compare-and-swap), so a concurrent
-    rename, removal or re-paste is never overwritten.  Returns the saved
-    account after the call, or ``None`` when it is no longer saved.
+    ``exchange(refresh_token)`` returns ``(access_token, refresh_token_or_None)``
+    and runs while the auth.json lock is held, so CLI and GNOME processes can
+    never exchange the same single-use refresh token concurrently.  The new
+    tokens are written only when auth.json still holds the credential snapshot
+    that asked for the refresh (CAS); another writer's rotation is returned
+    instead of overwritten.  Never called for the user's own ``~/.codex``.
     """
-    path = config_path or CODEX_CONFIG_PATH
-    result: dict[str, dict | None] = {"account": None}
+    del ambiguous_ids
+    home = Path(account.get("home") or account.get("path") or "")
+    if not str(account.get("home") or account.get("path") or "") and config_path is not None:
+        candidate = Path(config_path)
+        home = candidate if candidate.is_dir() else candidate.parent
+        if home.name == "codex-homes" and account.get("id"):
+            home = home / str(account["id"])
+    if account.get("read_only") or account.get("ambient") or is_ambient_home(home):
+        raise CodexAccountError(
+            "the user's own Codex sign-in is read-only; sign in again with the CLI"
+        )
+    path = home / "auth.json"
+    result: dict = {"account": None}
 
-    def edit(text: str) -> str:
-        values = parse_conf(text)
-        saved = accounts_from_values(values)
-        # A duplicate can APPEAR in the file while the fetch is in flight
-        # (another writer adds or renumbers an account with the same id), so
-        # the guard is the union of the snapshot's ambiguities and the ones
-        # the current file holds, not just the snapshot's.
-        live_ambiguous = ambiguous_account_ids(saved)
-        ambiguous = set(ambiguous_ids or ()) | live_ambiguous
-        target = _find_saved_account(saved, account, ambiguous)
-        if target is None:
-            return text
-        if not _same_tokens(target, account):
-            # Another writer already refreshed or replaced these credentials.
-            result["account"] = target
-            return text
-        if not target["refresh_token"]:
-            result["account"] = target
-            return text
-        # Locate the lines now, before anything is spent, and dry-run the
-        # targeted rewrite with the current values.  This validates the
-        # effective id line and every target field the renderer will write
-        # (for example a hand-written CODEX_ID value a token cannot contain)
-        # while the single-use refresh token is still usable.
-        _refresh_keys(values, target["index"])
-        stable_id = str(target.get("id") or "") or key_fingerprint(
-            _account_secret(target)
-        )
-        _render_refreshed_conf(
-            text,
-            values,
-            target["index"],
-            target["key"],
-            target["refresh_token"],
-            stable_id,
-        )
-        if deadline is not None and deadline - time.monotonic() < REFRESH_RESERVE_SECONDS:
-            raise CodexRefreshDeferred(
-                "Codex account refresh was deferred because the fetch "
-                "deadline was reached"
-            )
-        access_token, refresh_token = exchange(target["refresh_token"])
-        updated = dict(target, key=access_token, id=stable_id)
-        if refresh_token:
-            updated["refresh_token"] = refresh_token
-        new_text = _render_refreshed_conf(
-            text,
-            values,
-            target["index"],
-            access_token,
-            updated["refresh_token"],
-            stable_id,
-        )
-        result["account"] = updated
-        return new_text
+    def read_snapshot() -> tuple[bytes, dict] | None:
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        return raw, data
 
     try:
-        edit_secret_file(path, edit)
+        with file_lock(path):
+            try:
+                snapshot = read_snapshot()
+            except (OSError, ValueError, UnicodeDecodeError):
+                raise CodexAccountError(
+                    "the Codex auth.json could not be read for refresh"
+                ) from None
+            if snapshot is None:
+                return None
+            raw_bytes, data = snapshot
+            current = read_auth_json(home)
+            if current.get("mode") != "oauth":
+                raise CodexAccountError(
+                    "Codex auth.json is not a ChatGPT OAuth sign-in"
+                )
+            # Compare against the credential the caller requested from.  A
+            # concurrent process that already rotated it wins: return its
+            # tokens without spending the (now stale) refresh token again.
+            requested_access = str(account.get("access_token") or account.get("key") or "")
+            requested_refresh = str(account.get("refresh_token") or "")
+            if requested_refresh and current["refresh_token"] != requested_refresh:
+                result["account"] = current
+                return result["account"]
+            if requested_access and current["access_token"] != requested_access and not requested_refresh:
+                result["account"] = current
+                return result["account"]
+            refresh_token = current["refresh_token"]
+            if not refresh_token:
+                raise CodexAccountError(
+                    "Codex auth.json has no refresh token; sign in again with the CLI"
+                )
+            if deadline is not None and deadline - time.monotonic() < REFRESH_RESERVE_SECONDS:
+                raise CodexRefreshDeferred(
+                    "Codex account refresh was deferred because the fetch deadline was reached"
+                )
+            try:
+                new_access, new_refresh = exchange(refresh_token)
+            except CodexAccountError:
+                raise
+            except Exception:
+                raise CodexAccountError("Codex token refresh failed") from None
+            if not isinstance(new_access, str) or not new_access.strip():
+                raise CodexAccountError("Codex token refresh returned no access token")
+            new_access = new_access.strip()
+            new_refresh_value = (
+                new_refresh.strip()
+                if isinstance(new_refresh, str) and new_refresh.strip()
+                else refresh_token
+            )
+            try:
+                check_secret_value(new_access)
+                check_secret_value(new_refresh_value)
+            except ValueError:
+                raise CodexAccountError(
+                    "the refreshed Codex credentials could not be saved"
+                ) from None
+            # CAS: an external CLI may rewrite auth.json without our lock.
+            try:
+                if path.read_bytes() != raw_bytes:
+                    try:
+                        latest = read_auth_json(home)
+                    except ValueError:
+                        latest = current
+                    result["account"] = latest
+                    return latest
+            except OSError:
+                return None
+            tokens = data.get("tokens")
+            if not isinstance(tokens, dict):
+                tokens = {}
+            key_name = "access_token" if "access_token" in tokens else "accessToken"
+            refresh_key = (
+                "refresh_token" if "refresh_token" in tokens else "refreshToken"
+            )
+            tokens[key_name] = new_access
+            tokens[refresh_key] = new_refresh_value
+            data["tokens"] = tokens
+            data["last_refresh"] = datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            _write_auth_json_locked(path, data)
+            updated = read_auth_json(home)
+            result["account"] = updated
     except CodexAccountError:
         raise
-    except (ValueError, OSError):
-        # A credential writer, line-rule or exchange-callback error of an
-        # unexpected type may carry request data; the message is fixed and
-        # never derived from the exception.
+    except (OSError, ValueError):
         raise CodexAccountError(
             "the Codex credential file could not be updated after the refresh"
         ) from None
     return result["account"]
-
-
-def save_codex_accounts(
-    accounts: list[dict],
-    config_path: Path | None = None,
-    *,
-    expected: object = None,
-    expected_credentials: object = None,
-) -> None:
-    """Replace the saved list in one locked, atomic update.
-
-    Validates everything first, including the titles' line-break rules, so a
-    rejected title never leaves earlier tokens written.  Entries no longer
-    used are removed, including stale spellings.
-    """
-    path = config_path or CODEX_CONFIG_PATH
-
-    def edit(text: str) -> str:
-        values = parse_conf(text)
-        current = accounts_from_values(values)
-        if expected_credentials is not None:
-            if not isinstance(expected_credentials, (list, tuple)):
-                raise ValueError("expected_credentials must be a list")
-            if credential_snapshot(current) != list(expected_credentials):
-                # Checked under the same lock as the write: a rotation that
-                # landed while the caller waited must not be overwritten with
-                # the credentials the caller read earlier.
-                raise ValueError(
-                    "Codex credentials changed while setup was open; "
-                    "re-run setup"
-                )
-        _check_expected(text, expected)
-        # An existing list may exceed the UI limit; only growing is refused.
-        checked = _checked_accounts(
-            accounts, limit=max(MAX_ACCOUNTS, len(current))
-        )
-        return _render_conf(text, values, checked)
-
-    edit_secret_file(path, edit)
-
-
-def update_codex_accounts(
-    entries: object, expected: object, config_path: Path | None = None
-) -> list[dict]:
-    """Merge page edits into codex.conf under one lock and return the saved
-    list (see ``layout_accounts``).
-
-    ``expected`` is the list the page rendered (index and title) and is
-    required: this is a replace-all edit, so an unguarded call could drop
-    accounts the caller never saw.
-    """
-    path = config_path or CODEX_CONFIG_PATH
-    if not isinstance(entries, list):
-        raise ValueError("accounts must be a list")
-    if not isinstance(expected, list):
-        raise ValueError("expected must be the account list the page rendered")
-
-    result: list[dict] = []
-
-    def edit(text: str) -> str:
-        _check_expected(text, expected)
-        values = parse_conf(text)
-        existing = accounts_from_values(values)
-        merged = merge_entries(existing, entries)
-        checked = _checked_accounts(merged, limit=max(MAX_ACCOUNTS, len(existing)))
-        result[:] = layout_accounts(checked)
-        return _render_conf(text, values, checked)
-
-    edit_secret_file(path, edit)
-    return result
