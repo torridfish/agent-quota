@@ -153,38 +153,47 @@ test('the CLI sign-in panel shows the URL and device code', () => {
     assert.ok(labels.includes('Open URL'));
     assert.ok(labels.includes('Copy URL'));
     assert.ok(labels.includes('Copy code'));
-    assert.ok(labels.includes('Restart CLI sign-in'));
+    assert.ok(!labels.includes('Start CLI sign-in'));
+    assert.ok(!labels.includes('Restart CLI sign-in'));
+    assert.ok(labels.includes('Cancel sign-in'));
 });
 
-test('retrying a sign-in reuses the existing account id', async () => {
-    hydrateSignIn();
+test('starting a sign-in applies the account list from the response', async () => {
+    hydrateSignIn({
+        claudeAccounts: [],
+        cliSignIns: {},
+    });
     const calls = [];
+    const updated = {
+        provider: 'claude', accountId: 'acct-new', accountTitle: 'New',
+        state: 'waiting', url: '', code: '', command: 'claude auth login',
+    };
     globalThis.fetch = async (path, {body = null} = {}) => {
         const payload = body ? JSON.parse(body) : null;
         calls.push({path, payload});
         return {
             ok: true,
             json: async () => ({
-                signIn: {...store.state.data.cliSignIns.claude, state: 'waiting'},
-                signIns: {claude: {...store.state.data.cliSignIns.claude, state: 'waiting'}},
+                signIn: updated,
+                signIns: {claude: updated},
+                accounts: [{index: 1, title: 'New', workspaceId: 'acct-new'}],
             }),
         };
     };
+    await store.startCliSignIn('claude', {accountId: 'acct-new'});
+    assert.equal(calls[0].path, '/api/cli-signin');
+    assert.equal(calls[0].payload.provider, 'claude');
+    assert.equal(calls[0].payload.accountId, 'acct-new');
+    assert.deepEqual(store.state.data.claudeAccounts,
+        [{index: 1, title: 'New', workspaceId: 'acct-new'}]);
     const panel = providers.cliSignInPanel('claude');
-    let restart = null;
+    const labels = [];
     walk(panel, node => {
-        if (node.tagName === 'BUTTON' && textOf(node) === 'Restart CLI sign-in')
-            restart = node;
+        if (node.tagName === 'BUTTON')
+            labels.push(textOf(node));
     });
-    assert.ok(restart);
-    restart.click();
-    await new Promise(resolve => setTimeout(resolve, 0));
-    await new Promise(resolve => setTimeout(resolve, 0));
-    const call = calls.find(entry => entry.path === '/api/cli-signin');
-    assert.ok(call);
-    assert.equal(call.payload.provider, 'claude');
-    assert.equal(call.payload.accountId, 'acct-1');
-    assert.equal(store.state.data.claudeAccounts.length, 1);
+    assert.ok(!labels.includes('Start CLI sign-in'));
+    assert.ok(!labels.includes('Restart CLI sign-in'));
 });
 
 test('a polled CLI sign-in event updates state and the page rerenders', async () => {
@@ -220,6 +229,46 @@ test('a polled CLI sign-in event updates state and the page rerenders', async ()
         new URL('../gnome-shell-extension/web-settings/settings.js', import.meta.url),
         'utf-8');
     assert.match(settings, /subscribe\('cli-signin'/);
+    assert.match(settings, /activeTab !== 'providers'/);
+    const providersSource = readFileSync(
+        new URL('../gnome-shell-extension/web-settings/providers.js', import.meta.url),
+        'utf-8');
+    assert.doesNotMatch(providersSource, /subscribe\('cli-signin'/);
+});
+
+test('the CLI sign-in panel shows a countdown for the timeout', () => {
+    hydrateSignIn();
+    store.state.data.cliSignIns.claude.expiresIn = 900;
+    const panel = providers.cliSignInPanel('claude');
+    assert.match(textOf(panel), /expires in 15:00/);
+});
+
+test('an unchanged poll does not emit a full render event', async () => {
+    const same = {
+        provider: 'claude', accountId: 'acct-1', accountTitle: 'Work',
+        state: 'waiting', url: 'https://claude.ai/oauth/authorize?state=abc',
+        code: 'ABCD-1234', error: '', message: '', returncode: null,
+    };
+    hydrateSignIn({cliSignIns: {claude: same}});
+    globalThis.fetch = async (path, {body = null} = {}) => {
+        const payload = JSON.parse(body);
+        assert.equal(path, '/api/cli-signin');
+        assert.equal(payload.action, 'status');
+        return {ok: true, json: async () => ({signIn: {...same}, signIns: {claude: {...same}}})};
+    };
+    let renders = 0;
+    let countdowns = 0;
+    const off = store.subscribe('cli-signin', () => {
+        renders += 1;
+    });
+    const offCountdown = store.subscribe('cli-signin-countdown', () => {
+        countdowns += 1;
+    });
+    await store.refreshCliSignIn('claude');
+    off();
+    offCountdown();
+    assert.equal(renders, 0);
+    assert.equal(countdowns, 1);
 });
 
 function updates(value) {

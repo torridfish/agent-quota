@@ -14,7 +14,7 @@ import {
     subscribe,
 } from './store.js';
 import {errorBox, h, uiIcon} from './ui.js';
-import {renderProviders} from './providers.js';
+import {renderProviders, updateCliSignInPanel} from './providers.js';
 import {renderLayout} from './layout-editor.js';
 import {disposeAppearance, renderAppearance} from './appearance.js';
 
@@ -219,9 +219,19 @@ subscribe('rollback', () => {
 });
 subscribe('config-error', renderConfigBanner);
 // Server sign-in state can gain a URL or device code while the CLI waits.
-subscribe('cli-signin', () => {
-    if (state.data)
+subscribe('cli-signin', detail => {
+    if (!state.data || activeTab !== 'providers')
+        return;
+    const providerId = detail?.provider;
+    if (!providerId || !updateCliSignInPanel(providerId))
         render();
+});
+// Only the countdown changed: update the sign-in panel without touching
+// inputs elsewhere on the page.
+subscribe('cli-signin-countdown', detail => {
+    if (!state.data || activeTab !== 'providers')
+        return;
+    updateCliSignInPanel(detail?.provider);
 });
 subscribe('reload', () => {
     if (state.error)

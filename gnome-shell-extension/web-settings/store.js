@@ -1957,6 +1957,28 @@ export async function saveGeminiAccounts(accounts, expected = null) {
     return saveAccounts('gemini', api.geminiAccounts, accounts, expected);
 }
 
+function applyCliSignInAccounts(provider, response) {
+    const accounts = response?.accounts
+        ?? (provider === 'claude' ? response?.claudeAccounts : response?.codexAccounts);
+    if (!Array.isArray(accounts))
+        return;
+    const field = provider === 'claude' ? 'claudeAccounts' : 'codexAccounts';
+    state.data[field] = accounts;
+    try {
+        state.layout = buildLayout();
+    } catch (_error) {
+        // A partial test state may not carry layout settings yet.
+    }
+}
+
+function cliSignInSignature(signIn) {
+    if (!signIn || typeof signIn !== 'object')
+        return JSON.stringify(signIn ?? null);
+    const copy = {...signIn};
+    delete copy.expiresIn;
+    return JSON.stringify(copy);
+}
+
 /** Start or cancel one official CLI sign-in and remember its state. */
 export async function startCliSignIn(provider, options = {}) {
     setSaving(1);
@@ -1964,11 +1986,12 @@ export async function startCliSignIn(provider, options = {}) {
     try {
         const response = await enqueue(async () => {
             const result = await api.cliSignIn(provider, {action: 'start', ...options});
+            applyCliSignInAccounts(provider, result);
             state.data.cliSignIns = {...(state.data.cliSignIns ?? {}), ...(result.signIns ?? {})};
             return result;
         });
         succeeded = true;
-        emit('cli-signin', {provider, state: response.signIn});
+        emit('cli-signin', {provider, state: response.signIn, changed: true});
         return response.signIn;
     } catch (error) {
         showToast(error.message, true);
@@ -1980,15 +2003,24 @@ export async function startCliSignIn(provider, options = {}) {
 
 export async function cancelCliSignIn(provider) {
     const result = await api.cliSignIn(provider, {action: 'cancel'});
+    applyCliSignInAccounts(provider, result);
     state.data.cliSignIns = {...(state.data.cliSignIns ?? {}), ...(result.signIns ?? {})};
-    emit('cli-signin', {provider, state: result.signIn});
+    emit('cli-signin', {provider, state: result.signIn, changed: true});
     return result.signIn;
 }
 
 export async function refreshCliSignIn(provider) {
+    const previous = state.data.cliSignIns?.[provider] ?? null;
     const result = await api.cliSignIn(provider, {action: 'status'});
+    applyCliSignInAccounts(provider, result);
     state.data.cliSignIns = {...(state.data.cliSignIns ?? {}), ...(result.signIns ?? {})};
-    emit('cli-signin', {provider, state: result.signIn});
+    const next = state.data.cliSignIns?.[provider] ?? result.signIn ?? null;
+    const changed = cliSignInSignature(previous) !== cliSignInSignature(next);
+    emit(changed ? 'cli-signin' : 'cli-signin-countdown', {
+        provider,
+        state: next,
+        changed,
+    });
     return result.signIn;
 }
 

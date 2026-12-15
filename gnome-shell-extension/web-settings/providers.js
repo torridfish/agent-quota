@@ -16,7 +16,6 @@ import {
     showToast,
     startCliSignIn,
     state,
-    subscribe,
     toggleAccount,
     toggleWorkspace,
 } from './store.js';
@@ -34,13 +33,6 @@ import {
     switchControl,
     uiIcon,
 } from './ui.js';
-
-// Server sign-in state can gain a URL or device code while the CLI waits.
-subscribe('cli-signin', () => {
-    const content = document.getElementById('content');
-    if (content && state.data)
-        renderProviders(content);
-});
 
 // Which provider cards are expanded survives re-renders (e.g. after a save).
 const openIds = new Set();
@@ -300,6 +292,13 @@ const ACCOUNT_EDITOR = {
 
 const cliPollTimers = new Map();
 
+function formatCliCountdown(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    const minutes = Math.floor(total / 60);
+    const rest = total % 60;
+    return `${minutes}:${String(rest).padStart(2, '0')}`;
+}
+
 function scheduleCliPoll(providerId) {
     if (cliPollTimers.has(providerId))
         return;
@@ -314,12 +313,41 @@ function scheduleCliPoll(providerId) {
             // A failed poll leaves the last known state; the user can retry.
         }
         const next = state.data?.cliSignIns?.[providerId];
-        rerender();
         if (next && ['starting', 'running', 'waiting'].includes(next.state)) {
+            if (next.expiresIn !== undefined && next.expiresIn !== null
+                && Number.isFinite(Number(next.expiresIn)) && Number(next.expiresIn) <= 0) {
+                try {
+                    await cancelCliSignIn(providerId);
+                } catch (_error) {
+                    // cancelCliSignIn already surfaced the error.
+                }
+                return;
+            }
             cliPollTimers.set(providerId, window.setTimeout(tick, 1500));
         }
     };
     cliPollTimers.set(providerId, window.setTimeout(tick, 800));
+}
+
+export function updateCliSignInPanel(providerId) {
+    if (typeof document.querySelector !== 'function')
+        return false;
+    const existing = document.querySelector(`[data-cli-signin-provider="${providerId}"]`);
+    if (!existing)
+        return false;
+    const fresh = cliSignInPanel(providerId);
+    if (typeof existing.replaceWith === 'function') {
+        existing.replaceWith(fresh);
+        return true;
+    }
+    if (existing.parentNode && typeof existing.parentNode.replaceChild === 'function') {
+        existing.parentNode.replaceChild(fresh, existing);
+        return true;
+    }
+    existing.children = fresh.children;
+    existing.textContent = fresh.textContent;
+    existing.className = fresh.className;
+    return true;
 }
 
 export function cliSignInPanel(providerId) {
@@ -336,19 +364,6 @@ export function cliSignInPanel(providerId) {
             showToast(`Could not copy ${label.toLowerCase()}.`, true);
         }
     };
-    const start = button(signIn?.accountId ? 'Restart CLI sign-in' : 'Start CLI sign-in', {
-        className: 'button primary',
-        onClick: async () => {
-            try {
-                const options = signIn?.accountId ? {accountId: signIn.accountId} : {};
-                await startCliSignIn(providerId, options);
-                scheduleCliPoll(providerId);
-                rerender();
-            } catch (_error) {
-                // startCliSignIn already surfaced the error.
-            }
-        },
-    });
     const cancel = signIn && ['starting', 'running', 'waiting'].includes(signIn.state)
         ? button('Cancel sign-in', {
             className: 'button danger',
@@ -362,8 +377,12 @@ export function cliSignInPanel(providerId) {
             },
         })
         : null;
+    const active = signIn && ['starting', 'running', 'waiting'].includes(signIn.state);
+    const countdown = active && Number.isFinite(Number(signIn.expiresIn)) && Number(signIn.expiresIn) > 0
+        ? ` · expires in ${formatCliCountdown(signIn.expiresIn)}`
+        : '';
     const status = signIn
-        ? `CLI sign-in ${signIn.state}${signIn.accountTitle ? ` for ${signIn.accountTitle}` : ''}`
+        ? `CLI sign-in ${signIn.state}${signIn.accountTitle ? ` for ${signIn.accountTitle}` : ''}${countdown}`
         : `Sign in with the official CLI in its own ${envVar} directory. No browser cookie or pasted token is used.`;
     const details = [];
     if (signIn?.url) {
@@ -394,10 +413,13 @@ export function cliSignInPanel(providerId) {
     }
     if (signIn?.error)
         details.push(row('Sign-in error', signIn.error, statusPill('Failed', 'warn')));
-    return h('div', {class: 'workspace-group'},
-        row(`${title} CLI sign-in`, status, h('div', {class: 'secret-controls'}, start, cancel)),
+    return h('div', {
+        class: 'workspace-group',
+        dataset: {cliSignInProvider: providerId},
+    },
+        row(`${title} CLI sign-in`, status, h('div', {class: 'secret-controls'}, cancel)),
         row('Sign-in command',
-            'Run the CLI in this account directory, or use the button above to start it and surface its URL or device code.',
+            'Run the CLI in this account directory, or use Sign in on an account row or Add account to start it and surface its URL or device code.',
             button('Copy command', {
                 className: 'button ghost',
                 onClick: () => copyText(command, 'Command'),
