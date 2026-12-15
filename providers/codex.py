@@ -851,16 +851,26 @@ def _fetch_codex_account_usages_uncached(
 
 
 def _account_cache_name(account: dict, title: str, workspace_id: str) -> str:
-    material = json.dumps(
-        [
-            "codex",
-            workspace_id,
-            str(title or ""),
-            str(account.get("home") or account.get("path") or ""),
-        ],
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return "codex-home-" + hashlib.sha256(material).hexdigest()[:24]
+    return codex_accounts.account_cache_name(account, title, workspace_id)
+
+
+def _clean_account_caches(accounts: list[dict], titles: list[str], workspace_ids: list[str]) -> None:
+    keep = {
+        _account_cache_name(account, title, workspace_id)
+        for account, title, workspace_id in zip(accounts, titles, workspace_ids)
+    }
+    try:
+        for pattern in ("codex-home-*.json", "codex-home-*.updating"):
+            for path in common.CACHE_DIR.glob(pattern):
+                name = path.name
+                stem = name[: -len(".updating")] if name.endswith(".updating") else path.stem
+                if stem not in keep:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
 
 
 def _expected_from_item(item: object) -> tuple[str, str, str]:
@@ -903,6 +913,7 @@ def get_codex_account_usages(accounts: list[dict]) -> list[dict]:
     """Fetch every saved Codex directory with a per-directory cache key."""
     titles = account_titles(accounts)
     workspace_ids = account_ids(accounts)
+    _clean_account_caches(accounts, titles, workspace_ids)
     entries = list(zip(accounts, titles, workspace_ids))
     deadline_at = time.monotonic() + ACCOUNTS_DEADLINE_SECONDS
     wait_until = time.monotonic() + ACCOUNTS_DEADLINE_SECONDS / 2
@@ -953,7 +964,11 @@ def get_codex_account_usages(accounts: list[dict]) -> list[dict]:
                     )
             if not isinstance(data, list) or not data:
                 raise _SafeError("Codex usage returned an invalid response")
-            results[index] = data[0]
+            item = data[0]
+            events = common.take_cache_events()
+            if isinstance(item, dict) and events:
+                item = {**item, "_cache_event": events[-1]}
+            results[index] = item
         except Exception as error:
             digest = _account_digest(account)
             results[index] = {

@@ -167,6 +167,10 @@ def account_titles(accounts: list[dict]) -> list[str]:
 
 
 def account_ids(accounts: list[dict]) -> list[str]:
+    if len(accounts) == 1 and (
+        accounts[0].get("ambient") or accounts[0].get("source") == "cli"
+    ):
+        return [""]
     ids: list[str] = []
     seen: set[str] = set()
     for account in accounts:
@@ -210,7 +214,7 @@ def update_codex_accounts(
     if not isinstance(expected, list):
         raise ValueError("expected must be the account list the page rendered")
     homes, legacy_conf = _resolve_paths(homes_dir, config_path)
-    return cli_accounts.update_accounts(
+    result = cli_accounts.update_accounts(
         homes,
         "Codex",
         entries,
@@ -219,6 +223,8 @@ def update_codex_accounts(
         legacy_parser=accounts_from_values,
         provider="codex",
     )
+    clean_account_caches(homes)
+    return result
 
 
 def save_codex_accounts(
@@ -244,6 +250,7 @@ def save_codex_accounts(
         provider="codex",
         expected=expected,
     )
+    clean_account_caches(homes)
 
 
 def create_codex_account(
@@ -331,6 +338,48 @@ def _jwt_expiration_ms(token: str) -> int | None:
     if isinstance(exp, bool) or not isinstance(exp, (int, float)):
         return None
     return int(exp * 1000)
+
+
+def account_cache_name(account: dict, title: str, workspace_id: str) -> str:
+    material = json.dumps(
+        [
+            "codex",
+            str(workspace_id or ""),
+            str(title or ""),
+            str(account.get("home") or account.get("path") or ""),
+        ],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "codex-home-" + hashlib.sha256(material).hexdigest()[:24]
+
+
+def clean_account_caches(homes_dir: Path | None = None) -> None:
+    """Delete Codex account cache files that no saved account owns."""
+    try:
+        import common
+    except Exception:
+        return
+    homes = Path(homes_dir) if homes_dir is not None else homes_dir_default()
+    accounts = cli_accounts.load_accounts(homes)
+    titles = account_titles(accounts)
+    ids = account_ids(accounts)
+    keep = {
+        account_cache_name(account, title, workspace_id)
+        for account, title, workspace_id in zip(accounts, titles, ids)
+    }
+    cache_dir = Path(common.CACHE_DIR)
+    try:
+        for pattern in ("codex-home-*.json", "codex-home-*.updating"):
+            for path in cache_dir.glob(pattern):
+                name = path.name
+                stem = name[: -len(".updating")] if name.endswith(".updating") else path.stem
+                if stem not in keep:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
 
 
 def is_ambient_home(home: Path | str) -> bool:

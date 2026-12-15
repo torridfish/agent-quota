@@ -176,7 +176,7 @@ class CodexCredentialTests(unittest.TestCase):
                     out = codex._fetch_codex_account_usages_uncached(accounts)
             self.assertIn("OpenAI API key", out[0]["_error"]["message"])
             self.assertIn("Only ChatGPT OAuth", out[0]["_error"]["message"])
-            self.assertNotIn("sk-secret", json.dumps(out))
+            self.assertNotIn("sk-secret", json.dumps(out, default=str))
 
 
 class CodexFetchTests(unittest.TestCase):
@@ -224,7 +224,7 @@ class CodexFetchTests(unittest.TestCase):
         self.assertEqual(out[0]["identity"]["plan"], "Work")
         self.assertTrue(out[0]["identity"]["account"])
         self.assertEqual(out[0]["identity"]["workspace_id"], created["id"])
-        self.assertNotIn(_oauth_auth()["tokens"]["access_token"], json.dumps(out))
+        self.assertNotIn(_oauth_auth()["tokens"]["access_token"], json.dumps(out, default=str))
 
     def test_one_failing_account_does_not_hide_healthy_account(self) -> None:
         with tempfile_dir() as tmp:
@@ -401,7 +401,7 @@ class CodexFetchTests(unittest.TestCase):
                     raise Boom("Bearer access-token-123 token=leak")
                 with mock.patch.object(codex.requests, "Session", raising_session):
                     out = codex._fetch_codex_account_usages_uncached(accounts)
-        encoded = json.dumps(out)
+        encoded = json.dumps(out, default=str)
         self.assertNotIn(_oauth_auth()["tokens"]["access_token"], encoded)
         self.assertNotIn("leak", encoded)
         self.assertIn("_error", out[0])
@@ -673,7 +673,7 @@ class CodexFindingsRegressionTests(unittest.TestCase):
         cache_text = "".join(
             path.read_text(encoding="utf-8") for path in common.CACHE_DIR.glob("codex-home-*.json")
         )
-        self.assertNotIn(token, json.dumps(out))
+        self.assertNotIn(token, json.dumps(out, default=str))
         self.assertNotIn(token, cache_text)
         self.assertNotIn("debug", out[0])
 
@@ -691,7 +691,7 @@ class CodexFindingsRegressionTests(unittest.TestCase):
                 mock.patch.object(codex.requests, "post", side_effect=AssertionError("no refresh")):
             out = codex._fetch_codex_account_usages_uncached(accounts)
         self.assertIn("_error", out[0])
-        self.assertNotIn("ambient-access", json.dumps(out))
+        self.assertNotIn("ambient-access", json.dumps(out, default=str))
         self.assertEqual((ambient / "auth.json").read_bytes(), before)
         with self.assertRaises(codex_accounts.CodexAccountError):
             codex_accounts.refresh_saved_account(
@@ -771,7 +771,7 @@ class CodexFindingsRegressionTests(unittest.TestCase):
         cache_text = "".join(
             path.read_text(encoding="utf-8") for path in common.CACHE_DIR.glob("codex-home-*.json")
         )
-        encoded = json.dumps(out) + cache_text
+        encoded = json.dumps(out, default=str) + cache_text
         self.assertNotIn("unrelated-synthetic-secret", encoded)
         self.assertEqual(out[0]["rate_limit"]["primary_window"]["used_percent"], 5)
         self.assertEqual(out[0]["plan_type"], "plus")
@@ -799,7 +799,7 @@ class CodexFindingsRegressionTests(unittest.TestCase):
         self.assertIn("_error", out[0])
         self.assertNotIn("rate_limit", out[0])
         self.assertEqual(codex._account_digest(account), "")
-        self.assertNotIn(hashlib.sha256(previous.read_bytes()).hexdigest()[:16], json.dumps(out))
+        self.assertNotIn(hashlib.sha256(previous.read_bytes()).hexdigest()[:16], json.dumps(out, default=str))
 
         # Cold identity: a fresh linked file must never expose its target hash.
         _clear_cache()
