@@ -38,6 +38,7 @@ go_accounts = importlib.import_module("go_accounts")
 claude_accounts = importlib.import_module("claude_accounts")
 codex_accounts = importlib.import_module("codex_accounts")
 gemini_accounts = importlib.import_module("gemini_accounts")
+common = importlib.import_module("common")
 
 _HOME = tempfile.TemporaryDirectory()
 # The lock directory comes from the home directory (XDG_CACHE_HOME is ignored),
@@ -48,12 +49,19 @@ _CACHE_PATCH = mock.patch.dict(
 )
 
 
+_CACHE_DIR_PATCH = mock.patch.object(
+    common, "CACHE_DIR", Path(_HOME.name) / ".cache" / "agent-quota"
+)
+
+
 def setUpModule() -> None:
     # Lock files live under ~/.cache; keep tests out of the real one.
     _CACHE_PATCH.start()
+    _CACHE_DIR_PATCH.start()
 
 
 def tearDownModule() -> None:
+    _CACHE_DIR_PATCH.stop()
     _CACHE_PATCH.stop()
     _HOME.cleanup()
 
@@ -659,6 +667,16 @@ class CliSignInTests(unittest.TestCase):
             directory,
         )
 
+    def _start(self, manager: "server.CliSignInManager", provider: str, **kwargs):
+        if not kwargs.get("account_id"):
+            store = manager.secrets
+            if provider == "claude":
+                saved = store.set_claude_accounts([{}], [])
+            else:
+                saved = store.set_codex_accounts([{}], [])
+            kwargs["account_id"] = saved[0]["workspaceId"]
+        return manager.start(provider, **kwargs)
+
     def test_env_removes_gateway_and_api_key_variables(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             manager = server.CliSignInManager(self._store(Path(tmp)))
@@ -699,7 +717,7 @@ class CliSignInTests(unittest.TestCase):
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "ANTHROPIC_BASE_URL": "https://gateway.example",
             }):
-                state = manager.start("claude")
+                state = self._start(manager, "claude")
             self.assertEqual(state["state"], "waiting")
             self.assertEqual(state["url"], "https://claude.ai/oauth/authorize?state=xyz")
             self.assertEqual(state["code"], "ABCD-1234")
@@ -737,7 +755,7 @@ class CliSignInTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }):
-                started = manager.start("claude")
+                started = self._start(manager, "claude")
                 self.assertEqual(started["state"], "running")
                 self.assertEqual(started["url"], "")
                 deadline = time.monotonic() + 3
@@ -775,7 +793,7 @@ class CliSignInTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }):
-                manager.start("claude")
+                self._start(manager, "claude")
                 time.sleep(0.2)
                 public = manager.state("claude")
                 snapshot = json.dumps(manager.snapshot())
@@ -813,7 +831,7 @@ class CliSignInTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }):
-                manager.start("codex")
+                self._start(manager, "codex")
                 time.sleep(0.2)
                 snapshot = json.dumps(manager.snapshot())
                 public = manager.state("codex")
@@ -842,7 +860,7 @@ class CliSignInTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }):
-                started = manager.start("codex")
+                started = self._start(manager, "codex")
                 self.assertEqual(started["code"], "ZXCV-9876")
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline:
@@ -875,7 +893,7 @@ class CliSignInTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }):
-                state = manager.start("codex")
+                state = self._start(manager, "codex")
             self.assertEqual(state["state"], "failed")
             self.assertIn("status 3", state["error"])
             self.assertNotIn("sk-secret-value", json.dumps(state))
@@ -888,13 +906,13 @@ class CliSignInTests(unittest.TestCase):
             bin_dir = root / "bin"
             bin_dir.mkdir()
             script = bin_dir / "codex"
-            script.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+            script.write_text("#!/bin/sh\n/bin/sleep 5\n", encoding="utf-8")
             script.chmod(0o755)
             manager = server.CliSignInManager(self._store(root / "config"))
             with mock.patch.dict(os.environ, {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }):
-                state = manager.start("codex")
+                state = self._start(manager, "codex")
                 self.assertEqual(state["state"], "running")
                 manager.cancel_if_removed("codex", [])
                 self.assertEqual(manager.state("codex")["state"], "cancelled")
@@ -4718,3 +4736,113 @@ class BatchedDisplayWriteTests(unittest.TestCase):
                 tomllib.loads(path.read_text())["display"],
                 {"warning-threshold": 20, "critical-threshold": 5},
             )
+
+
+class CliSignInRound3Tests(unittest.TestCase):
+    def _store(self, directory: Path) -> "server.SecretStore":
+        return server.SecretStore(
+            [{"id": "claude", "title": "Claude"}, {"id": "codex", "title": "Codex"}],
+            directory,
+        )
+
+    def test_real_authorize_urls_are_accepted_and_unknown_or_credential_values_rejected(self) -> None:
+        claude_url = (
+            "https://claude.ai/oauth/authorize?code=true"
+            "&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+            "&response_type=code"
+            "&redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback"
+            "&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference"
+            "&code_challenge=abc_def-123&code_challenge_method=S256&state=xyz123"
+        )
+        codex_url = (
+            "https://auth.openai.com/oauth/authorize?response_type=code"
+            "&client_id=app_EMoamEEZ73f0CkXaXp7hrann"
+            "&redirect_uri=https%3A%2F%2Fauth.openai.com%2Foauth%2Fcallback"
+            "&scope=openid+profile+email+offline_access&state=abc"
+            "&code_challenge=xyz&code_challenge_method=S256"
+            "&id_token_add_organizations=true&codex_cli_simplified_flow=true"
+            "&originator=codex_cli_rs"
+        )
+        self.assertEqual(server._clean_signin_url("claude", claude_url), claude_url)
+        self.assertEqual(server._clean_signin_url("codex", codex_url), codex_url)
+        for bad in (
+            "https://claude.ai/oauth/authorize?state=access_token%3DSECRET",
+            "https://claude.ai/oauth/authorize?code=SECRET",
+            "https://claude.ai/oauth/authorize?foo=bar",
+            "https://claude.ai/oauth/authorize#access_token=SECRET",
+            "https://claude.ai/oauth/authorize#authorization-code=SECRET",
+            "https://claude.ai/oauth/authorize?state=abc&code=SECRET",
+            "https://claude.ai/oauth/authorize?redirect_uri=https%3A%2F%2Fx%2F%3Faccess_token%3DSECRET",
+        ):
+            self.assertEqual(server._clean_signin_url("claude", bad), "", bad)
+
+    def test_device_code_regex_ignores_words_and_accepts_later_bare_code(self) -> None:
+        manager = server.CliSignInManager(self._store(Path(tempfile.mkdtemp())))
+        session = {"url": "", "code": "", "state": "running"}
+        manager._parse_line("codex", session, "Code: AUTHORIZE")
+        self.assertEqual(session["code"], "")
+        manager._parse_line("codex", session, "Code: HERE")
+        self.assertEqual(session["code"], "")
+        manager._parse_line("codex", session, "code: word")
+        self.assertEqual(session["code"], "")
+        manager._parse_line("codex", session, "Paste code here if prompted >")
+        self.assertEqual(session["code"], "")
+        manager._parse_line("codex", session, "code: abcd-1234")
+        self.assertEqual(session["code"], "")
+        manager._parse_line("codex", session, "ABCD-12345")
+        self.assertEqual(session["code"], "ABCD-12345")
+        manager._parse_line("codex", session, "EFGH-9876")
+        self.assertEqual(session["code"], "EFGH-9876")
+        manager._parse_line("codex", session, "Device code: ZXCV-9876")
+        self.assertEqual(session["code"], "ZXCV-9876")
+
+    def test_cli_resolution_falls_back_to_local_bin_under_limited_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            local_bin = home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            empty_path = root / "empty-path"
+            empty_path.mkdir()
+            script = local_bin / "claude"
+            script.write_text(
+                "#!/bin/sh\n"
+                "echo 'Open https://claude.ai/oauth/authorize?state=fallback'\n"
+                "/bin/sleep 3\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            with mock.patch.dict(os.environ, {"HOME": str(home), "PATH": "/usr/bin:/bin"}):
+                resolved = server._resolve_signin_cli("claude", manager.env_for("claude", str(root)))
+                self.assertEqual(resolved, str(script))
+                state = manager.start("claude", account_id="acct-fallback")
+                self.assertEqual(state["state"], "waiting")
+                self.assertIn(str(script), state["command"])
+                self.assertEqual(state["url"], "https://claude.ai/oauth/authorize?state=fallback")
+                manager.cancel("claude")
+
+    def test_signin_times_out_and_terminates_the_cli_with_countdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            script = bin_dir / "claude"
+            script.write_text("#!/bin/sh\n/bin/sleep 5\n", encoding="utf-8")
+            script.chmod(0o755)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }), mock.patch.object(server, "SIGNIN_TIMEOUT_SECONDS", 0.3):
+                state = manager.start("claude", account_id="acct-timeout")
+                self.assertEqual(state["state"], "running")
+                self.assertGreater(state["expiresIn"], 0)
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    state = manager.state("claude")
+                    if state["state"] in {"failed", "cancelled"}:
+                        break
+                    time.sleep(0.03)
+                self.assertEqual(state["state"], "failed")
+                self.assertIn("timed out", state["error"])
+                self.assertEqual(state["expiresIn"], 0)

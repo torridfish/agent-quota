@@ -26,18 +26,20 @@ from __future__ import annotations
 import argparse
 import atexit
 import json
+import math
 import mimetypes
 import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 import tomllib
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1307,6 +1309,7 @@ def remove_info_file(path: Path, pid: int, token: str) -> None:
             pass
 
 
+SIGNIN_TIMEOUT_SECONDS = 15 * 60.0
 SIGNIN_ENV_REMOVE = frozenset({
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
@@ -1326,11 +1329,14 @@ SIGNIN_ENV_REMOVE = frozenset({
     "CODEX_API_KEY",
 })
 _SIGNIN_URL_RE = re.compile(r"https?://[^\s<>\"']+")
-_SIGNIN_CODE_RE = re.compile(
-    r"(?i)\b(?:device\s+code|user\s+code|code)\s*[:=]?\s*"
-    r"([A-Z0-9]{4,8}(?:[- ][A-Z0-9]{4,8})?)"
+_SIGNIN_CODE_VALUE = (
+    r"(?:[A-Z]{4}-[A-Z]{4}|(?=[A-Z0-9-]*\d)[A-Z0-9]{4,}(?:-[A-Z0-9]{4,})?)"
 )
-_SIGNIN_BARE_CODE_RE = re.compile(r"^\s*([A-Z0-9]{4,8}(?:-[A-Z0-9]{4,8})?)\s*$")
+_SIGNIN_CODE_RE = re.compile(
+    r"(?i:device\s+code|user\s+code|code)"
+    r"(?:\s*\([^)]*\))?\s*[:=]?\s*(" + _SIGNIN_CODE_VALUE + r")"
+)
+_SIGNIN_BARE_CODE_RE = re.compile(r"^\s*(" + _SIGNIN_CODE_VALUE + r")\s*$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 _SIGNIN_URL_HOSTS = {
@@ -1363,29 +1369,82 @@ _SIGNIN_SENSITIVE_PARAM_PARTS = (
 )
 
 
-def _signin_param_is_sensitive(name: object) -> bool:
-    normalized = str(name or "").strip().lower().replace("-", "_")
-    if normalized in {"code", "auth", "authorization_code"}:
+_SIGNIN_ALLOWED_PARAMS = frozenset({
+    "client_id",
+    "response_type",
+    "redirect_uri",
+    "scope",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+    "code",
+    "id_token_add_organizations",
+    "codex_cli_simplified_flow",
+    "originator",
+})
+_SIGNIN_BOOL_PARAMS = frozenset({
+    "id_token_add_organizations",
+    "codex_cli_simplified_flow",
+})
+_SIGNIN_CREDENTIAL_VALUE_RE = re.compile(
+    r"(?i)(?:^|[?&#;])(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|"
+    r"authorization[_-]?code|auth|code|secret|password|passwd|api[_-]?key|"
+    r"session|cookie|credential)[=:]"
+)
+_SIGNIN_CREDENTIAL_SHAPE_RE = re.compile(
+    r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+|\bsk-[A-Za-z0-9_-]{8,}|"
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+)
+
+
+def _signin_value_has_credential(value: str) -> bool:
+    text = str(value or "")
+    if _SIGNIN_CREDENTIAL_VALUE_RE.search(text):
         return True
-    return any(part in normalized for part in _SIGNIN_SENSITIVE_PARAM_PARTS)
+    if _SIGNIN_CREDENTIAL_SHAPE_RE.search(text):
+        return True
+    if "://" in text:
+        try:
+            nested = urlsplit(text)
+        except ValueError:
+            return True
+        if nested.username is not None or nested.password is not None:
+            return True
+        for component in (nested.query, nested.fragment):
+            if component and not _signin_params_valid(component):
+                return True
+    return False
+
+
+def _signin_params_valid(component: str) -> bool:
+    if not component:
+        return True
+    pairs = parse_qsl(component, keep_blank_values=True)
+    if not pairs:
+        return False
+    for key, value in pairs:
+        normalized = str(key or "").strip().lower().replace("-", "_")
+        if normalized not in _SIGNIN_ALLOWED_PARAMS:
+            return False
+        if normalized == "code":
+            if str(value).strip().lower() not in {"true", "false"}:
+                return False
+            continue
+        if normalized == "response_type":
+            if str(value).strip().lower() != "code":
+                return False
+            continue
+        if normalized in _SIGNIN_BOOL_PARAMS:
+            if str(value).strip().lower() not in {"true", "false"}:
+                return False
+            continue
+        if _signin_value_has_credential(str(value)):
+            return False
+    return True
 
 
 def _signin_component_has_credential(component: str) -> bool:
-    if not component:
-        return False
-    for key, _value in parse_qsl(component, keep_blank_values=True):
-        if _signin_param_is_sensitive(key):
-            return True
-    for segment in re.split(r"[&;?#]", component):
-        head = re.split(r"[=:]", segment, maxsplit=1)[0]
-        if _signin_param_is_sensitive(head):
-            return True
-    if re.search(
-        r"(?i)(?:^|[&;?#])(?:code|auth|authorization[_-]?code)(?:[=:]|$)",
-        component,
-    ):
-        return True
-    return False
+    return bool(component) and not _signin_params_valid(component)
 
 
 def _redact_signin_codes(text: object, known_code: str = "") -> str:
@@ -1420,12 +1479,11 @@ def _clean_signin_url(provider: str, raw: str) -> str:
         return ""
     if any(part in path for part in _SIGNIN_SENSITIVE_PARAM_PARTS):
         return ""
-    if _signin_component_has_credential(parsed.query):
+    if not _signin_params_valid(parsed.query):
         return ""
-    if _signin_component_has_credential(parsed.fragment):
+    if not _signin_params_valid(parsed.fragment):
         return ""
     return candidate
-
 
 
 def _signin_safe_text(text: str, limit: int = 200) -> str:
@@ -1450,6 +1508,59 @@ def _signin_safe_text(text: str, limit: int = 200) -> str:
     return cleaned[:limit]
 
 
+def _signin_cli_candidates(cli: str) -> list[Path]:
+    home = Path.home()
+    candidates = [
+        home / ".local" / "bin" / cli,
+        Path("/usr/local/bin") / cli,
+        Path("/opt/homebrew/bin") / cli,
+        Path("/usr/bin") / cli,
+        Path("/snap/bin") / cli,
+        home / ".npm-global" / "bin" / cli,
+        home / ".npm" / "bin" / cli,
+        Path("/usr/local/lib/node_modules/.bin") / cli,
+        home / ".bun" / "bin" / cli,
+        home / ".volta" / "bin" / cli,
+        home / ".local" / "share" / "pnpm" / cli,
+        home / ".asdf" / "shims" / cli,
+        home / ".local" / "share" / "fnm" / "aliases" / "default" / "bin" / cli,
+        home / ".fnm" / "aliases" / "default" / "bin" / cli,
+    ]
+    for base in (
+        home / ".nvm" / "versions" / "node",
+        home / ".config" / "nvm" / "versions" / "node",
+        home / ".local" / "share" / "nvm" / "versions" / "node",
+    ):
+        try:
+            candidates.extend(sorted(base.glob("*/bin/" + cli), reverse=True))
+        except OSError:
+            pass
+    for base in (
+        home / ".local" / "share" / "fnm" / "node-versions",
+        home / ".fnm" / "node-versions",
+    ):
+        try:
+            candidates.extend(sorted(base.glob("*/installation/bin/" + cli), reverse=True))
+        except OSError:
+            pass
+    return candidates
+
+
+def _resolve_signin_cli(cli: str, env: Mapping[str, str]) -> str | None:
+    search_path = env.get("PATH", "")
+    if search_path:
+        found = shutil.which(cli, path=search_path)
+        if found:
+            return found
+    for candidate in _signin_cli_candidates(cli):
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 class CliSignInManager:
     """Runs one official CLI sign-in per provider and surfaces its URL/code.
 
@@ -1470,7 +1581,7 @@ class CliSignInManager:
         self._sessions: dict[str, dict] = {}
 
     def _public(self, session: dict) -> dict:
-        return {
+        public = {
             key: session.get(key)
             for key in (
                 "provider",
@@ -1486,6 +1597,14 @@ class CliSignInManager:
                 "returncode",
             )
         }
+        deadline = session.get("_deadline")
+        if isinstance(deadline, (int, float)) and session.get("state") in {
+            "starting", "running", "waiting"
+        }:
+            public["expiresIn"] = max(0, math.ceil(deadline - time.monotonic()))
+        else:
+            public["expiresIn"] = 0
+        return public
 
     def snapshot(self) -> dict[str, dict]:
         with self._lock:
@@ -1518,9 +1637,11 @@ class CliSignInManager:
     ) -> dict:
         if provider not in self.PROVIDERS:
             raise ValueError("provider must be claude or codex")
+        if not isinstance(account_id, str) or not account_id.strip():
+            raise ValueError("account id is required for CLI sign-in")
         self.cancel(provider)
         account = self.secrets.prepare_account(
-            provider, title=title, account_id=account_id
+            provider, title=title, account_id=account_id.strip()
         )
         home = str(account["home"])
         homes = (
@@ -1545,7 +1666,31 @@ class CliSignInManager:
         except OSError:
             pass
         cli, var, argv = self.PROVIDERS[provider]
-        command = f"{var}={shlex.quote(home)} {shlex.join(argv)}"
+        env = self.env_for(provider, home)
+        binary = _resolve_signin_cli(cli, env)
+        if binary is None:
+            session = {
+                "provider": provider,
+                "accountId": account["id"],
+                "accountTitle": account.get("title", ""),
+                "home": home,
+                "command": f"{var}={shlex.quote(home)} {shlex.join(argv)}",
+                "url": "",
+                "code": "",
+                "state": "failed",
+                "error": (
+                    f"{cli} CLI was not found on PATH or in ~/.local/bin, "
+                    "/usr/local/bin, npm/nvm global bin"
+                ),
+                "message": "",
+                "returncode": None,
+            }
+            with self._lock:
+                self._sessions[provider] = session
+            return self._public(session)
+        launch_argv = [binary, *argv[1:]]
+        command = f"{var}={shlex.quote(home)} {shlex.join(launch_argv)}"
+        deadline = time.monotonic() + SIGNIN_TIMEOUT_SECONDS
         session = {
             "provider": provider,
             "accountId": account["id"],
@@ -1558,13 +1703,13 @@ class CliSignInManager:
             "error": "",
             "message": "",
             "returncode": None,
+            "_deadline": deadline,
         }
         with self._lock:
             self._sessions[provider] = session
-        env = self.env_for(provider, home)
         try:
             process = subprocess.Popen(
-                argv,
+                launch_argv,
                 env=env,
                 cwd=home,
                 stdin=subprocess.DEVNULL,
@@ -1578,18 +1723,26 @@ class CliSignInManager:
         except FileNotFoundError:
             with self._lock:
                 session["state"] = "failed"
-                session["error"] = f"{cli} CLI was not found on PATH"
+                session["error"] = f"{cli} CLI was not found at {binary}"
             return self._public(session)
         except Exception:
             with self._lock:
                 session["state"] = "failed"
-                session["error"] = f"could not start {cli} sign-in"
+                session["error"] = f"could not start {cli} sign-in at {binary}"
             return self._public(session)
         with self._lock:
             session["_process"] = process
             session["cancelled"] = False
             if session.get("state") == "starting":
                 session["state"] = "running"
+        timer = threading.Timer(
+            SIGNIN_TIMEOUT_SECONDS,
+            self._timeout_session,
+            args=(provider, session),
+        )
+        timer.daemon = True
+        session["_timer"] = timer
+        timer.start()
         thread = threading.Thread(
             target=self._read_process,
             args=(provider, session, process),
@@ -1600,7 +1753,8 @@ class CliSignInManager:
         # Give a fast CLI (or a test double) a brief chance to emit its URL or
         # device code before the start response is built; a slow browser login
         # keeps running and is polled through the status endpoint.
-        wait_until = time.monotonic() + 0.5
+        wait_seconds = min(0.5, max(0.0, SIGNIN_TIMEOUT_SECONDS * 0.5))
+        wait_until = time.monotonic() + wait_seconds
         while time.monotonic() < wait_until:
             with self._lock:
                 if (
@@ -1629,10 +1783,11 @@ class CliSignInManager:
                 code = match.group(1).replace(" ", "-").upper()
                 if code:
                     session["code"] = code
-            elif session.get("code") in ("", None):
-                bare = _SIGNIN_BARE_CODE_RE.match(code_text.strip())
-                if bare and any(ch.isdigit() for ch in bare.group(1)):
-                    session["code"] = bare.group(1).upper()
+            bare = _SIGNIN_BARE_CODE_RE.match(code_text.strip())
+            if bare:
+                value = bare.group(1).upper()
+                if any(ch.isdigit() for ch in value) or "-" in value:
+                    session["code"] = value
             if session.get("state") not in {"done", "failed", "cancelled"}:
                 session["state"] = "waiting" if (session.get("url") or session.get("code")) else "running"
 
@@ -1657,6 +1812,12 @@ class CliSignInManager:
         except Exception:
             returncode = getattr(process, "returncode", 1)
         with self._lock:
+            timer = session.get("_timer")
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
             known_code = str(session.get("code") or "")
             session["returncode"] = returncode
             session["url"] = ""
@@ -1668,7 +1829,9 @@ class CliSignInManager:
                 session["error"] = _redact_signin_codes(
                     session["error"], known_code
                 )
-            if session.get("cancelled"):
+            if session.get("_timed_out"):
+                session["state"] = "failed"
+            elif session.get("cancelled"):
                 session["state"] = "cancelled"
             elif returncode == 0:
                 session["state"] = "done"
@@ -1681,6 +1844,38 @@ class CliSignInManager:
                     f"{self.PROVIDERS[provider][0]} sign-in exited with status "
                     f"{returncode}" + (f": {reason}" if reason else "")
                 )
+
+    def _timeout_session(self, provider: str, session: dict) -> None:
+        with self._lock:
+            if self._sessions.get(provider) is not session:
+                return
+            if session.get("state") not in {"starting", "running", "waiting"}:
+                return
+            timer = session.get("_timer")
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+            known_code = str(session.get("code") or "")
+            session["cancelled"] = True
+            session["_timed_out"] = True
+            session["url"] = ""
+            session["code"] = ""
+            session["message"] = _redact_signin_codes(
+                session.get("message") or "", known_code
+            )
+            session["state"] = "failed"
+            session["error"] = (
+                f"{self.PROVIDERS[provider][0]} CLI sign-in timed out"
+            )
+            process = session.get("_process")
+            if process is not None:
+                try:
+                    if process.poll() is None:
+                        process.terminate()
+                except Exception:
+                    pass
 
     def cancel(self, provider: str) -> dict | None:
         with self._lock:
@@ -2491,9 +2686,27 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 else:
                     raise ValueError("action must be start, cancel or status")
-                body = {"signIn": state, "signIns": self.app.signins.snapshot()}
+                try:
+                    if provider == "claude":
+                        accounts = self.app.secrets.claude_accounts()
+                    else:
+                        accounts = self.app.secrets.codex_accounts()
+                except Exception:
+                    accounts = []
+                body = {
+                    "signIn": state,
+                    "signIns": self.app.signins.snapshot(),
+                    "accounts": accounts,
+                }
+                if provider == "claude":
+                    body["claudeAccounts"] = accounts
+                else:
+                    body["codexAccounts"] = accounts
                 if isinstance(state, dict):
-                    body.update(state)
+                    body.update({
+                        key: value for key, value in state.items()
+                        if key not in body
+                    })
                 self._json(HTTPStatus.OK, body)
                 return
             if route == "/api/settings":
