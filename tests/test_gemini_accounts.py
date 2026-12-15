@@ -391,6 +391,38 @@ class GeminiAccountTests(unittest.TestCase):
         self.assertEqual(updated["key"], "rotated")
         self.assertNotIn("GEMINI_REFRESHING", self.path.read_text())
 
+    def test_unwritable_file_allows_no_rotation_and_reports_write_failure(self):
+        import gemini_accounts as store
+
+        fingerprint = key_fingerprint("refresh-token")
+        self.path.write_text(
+            "GEMINI_REFRESH_TOKEN_1=refresh-token\n"
+            f"GEMINI_ID_1={fingerprint}\nGEMINI_TITLE_1=Work\n"
+        )
+        original = self.path.read_bytes()
+        account = store.load_saved_accounts(self.path)[0]
+        with patch.object(
+            toml_edit, "atomic_write_text", side_effect=PermissionError("read-only")
+        ):
+            unchanged = store.refresh_saved_account(
+                account, lambda token: ("access-same", None),
+                self.path, deadline=time.monotonic() + 20,
+            )
+        self.assertEqual(unchanged["key"], "refresh-token")
+        self.assertEqual(unchanged["access_token"], "access-same")
+        self.assertEqual(self.path.read_bytes(), original)
+        with patch.object(
+            toml_edit, "atomic_write_text", side_effect=PermissionError("read-only")
+        ):
+            with self.assertRaises(store.GeminiAccountError) as error:
+                store.refresh_saved_account(
+                    account, lambda token: ("access-new", "rotated-token"),
+                    self.path, deadline=time.monotonic() + 20,
+                )
+        self.assertIn("could not be written", str(error.exception))
+        self.assertNotIn("rotated-token", str(error.exception))
+        self.assertEqual(self.path.read_bytes(), original)
+
     def test_unreadable_config_before_refresh_reports_read_error(self):
         import gemini_accounts as store
 

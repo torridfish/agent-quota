@@ -19,7 +19,12 @@ from go_accounts import (
     parse_conf,
     read_conf,
 )
-from toml_edit import check_secret_value, edit_secret_file, upsert_secret_value
+from toml_edit import (
+    SecretFileUnreadable,
+    check_secret_value,
+    edit_secret_file,
+    upsert_secret_value,
+)
 
 
 GEMINI_CONFIG_PATH = Path("~/.config/agent-quota/gemini.conf").expanduser()
@@ -448,12 +453,22 @@ def refresh_saved_account(
 
     try:
         edit_secret_file(path, inspect)
-    except (GeminiAccountError, TimeoutError):
-        raise
-    except Exception:
+    except SecretFileUnreadable:
         raise GeminiAccountError(
             "the Gemini credential file could not be read before the refresh"
         ) from None
+    except (GeminiAccountError, TimeoutError):
+        raise
+    except Exception:
+        if snapshot["target"] is None:
+            raise GeminiAccountError(
+                "the Gemini credential file could not be written before the refresh"
+            ) from None
+        # The file was read and the target validated, but its marker could not
+        # be written. Continue without a marker: a no-rotation refresh needs no
+        # write and succeeds, while a rotation reports the write failure below.
+        snapshot["guard_key"] = None
+        snapshot["guard_value"] = None
 
     target = snapshot["target"]
     if target is None:
@@ -469,6 +484,9 @@ def refresh_saved_account(
     guard_value = snapshot["guard_value"]
 
     def release_guard() -> None:
+        if not guard_key:
+            return
+
         def clear(text: str) -> str:
             values = parse_conf(text)
             if values.get(guard_key) != guard_value:
@@ -502,7 +520,7 @@ def refresh_saved_account(
         values = parse_conf(text)
         saved = accounts_from_values(values)
         current = _find_saved_account(saved, target)
-        drop_guard = values.get(guard_key) == guard_value
+        drop_guard = guard_key is not None and values.get(guard_key) == guard_value
         if current is None:
             return _remove_assignments(text, {guard_key}) if drop_guard else text
         if current["key"] != original_key:
@@ -528,7 +546,7 @@ def refresh_saved_account(
     except Exception:
         release_guard()
         raise GeminiAccountError(
-            "the Gemini credential file could not be updated after the refresh"
+            "the Gemini credential file could not be written after the refresh"
         ) from None
     return persisted["account"]
 
