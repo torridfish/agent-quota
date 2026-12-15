@@ -578,20 +578,31 @@ def _write_auth_json_locked(path: Path, data: dict) -> None:
     atomic_write_text(path, payload, 0o600)
 
 
-def _identity_still_valid(home: Path, account: dict) -> bool:
-    """Whether the owned directory still names the account being refreshed."""
+def _identity_snapshot(home: Path, account: dict) -> tuple[str, str] | None:
+    """The present immutable id and card id, or None when unsafe/missing."""
     try:
         _safe_auth_path(home)
     except ValueError:
-        return False
+        return None
     meta = cli_accounts.read_metadata(home)
-    claimed_id = str(account.get("id") or "")
-    if claimed_id and meta.get("id") and str(meta.get("id")) != claimed_id:
-        return False
-    claimed_card = str(account.get("card_id") or "")
-    if claimed_card and meta.get("card_id") and str(meta.get("card_id")) != claimed_card:
-        return False
-    return True
+    if not meta:
+        return None
+    stored_id = str(meta.get("id") or "").strip()
+    if not stored_id:
+        return None
+    stored_card = str(meta.get("card_id") or "").strip()
+    claimed_id = str(account.get("id") or "").strip()
+    if claimed_id and claimed_id != stored_id:
+        return None
+    claimed_card = str(account.get("card_id") or "").strip()
+    if claimed_card and claimed_card != stored_card:
+        return None
+    return stored_id, stored_card
+
+
+def _identity_still_valid(home: Path, account: dict) -> bool:
+    """Whether the owned directory still names the account being refreshed."""
+    return _identity_snapshot(home, account) is not None
 
 
 def refresh_saved_account(
@@ -627,7 +638,8 @@ def refresh_saved_account(
         raise CodexAccountError(
             "the user's own Codex sign-in is read-only; sign in again with the CLI"
         )
-    if not _identity_still_valid(home, account):
+    expected_identity = _identity_snapshot(home, account)
+    if expected_identity is None:
         return None
     result: dict = {"account": None}
 
@@ -697,7 +709,7 @@ def refresh_saved_account(
                     raise CodexAccountError(
                         "the refreshed Codex credentials could not be saved"
                     ) from None
-                if not _identity_still_valid(Path(home), account):
+                if _identity_snapshot(Path(home), account) != expected_identity:
                     return None
                 # CAS: an external CLI may rewrite auth.json without our lock.
                 try:

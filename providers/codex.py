@@ -217,6 +217,119 @@ def _usage_headers(access_token: str, account_id: str) -> dict[str, str]:
     return headers
 
 
+def _scalar(value: object) -> bool:
+    return isinstance(value, (str, int, float, bool)) or value is None
+
+
+def _clean_codex_window(value: object) -> dict:
+    if not isinstance(value, Mapping):
+        return {}
+    allowed = ("used_percent", "reset_at", "resets_at", "limit_window_seconds")
+    return {key: value[key] for key in allowed if key in value and _scalar(value[key])}
+
+
+def _clean_codex_limit(value: object) -> dict:
+    if not isinstance(value, Mapping):
+        return {}
+    allowed = (
+        "limit",
+        "used",
+        "remaining",
+        "remaining_percent",
+        "used_percent",
+        "limit_percent",
+        "reset_at",
+        "resets_at",
+        "reset_after_seconds",
+        "unit",
+        "currency",
+        "amount",
+    )
+    return {key: value[key] for key in allowed if key in value and _scalar(value[key])}
+
+
+def _clean_codex_rate_limit(value: object) -> dict:
+    if not isinstance(value, Mapping):
+        return {}
+    cleaned: dict[str, object] = {}
+    for key in ("primary_window", "secondary_window"):
+        if key in value:
+            cleaned[key] = _clean_codex_window(value[key])
+    for key in ("individual_limit", "individualLimit"):
+        if key in value:
+            cleaned[key] = _clean_codex_limit(value[key])
+    for key in ("allowed", "limit_reached", "limitReached"):
+        if key in value and _scalar(value[key]):
+            cleaned[key] = value[key]
+    return cleaned
+
+
+def _clean_codex_credits(value: object) -> dict:
+    if not isinstance(value, Mapping):
+        return {}
+    allowed = ("has_credits", "unlimited", "balance")
+    return {key: value[key] for key in allowed if key in value and _scalar(value[key])}
+
+
+def _clean_codex_spend_control(value: object) -> dict:
+    if not isinstance(value, Mapping):
+        return {}
+    cleaned: dict[str, object] = {}
+    if "reached" in value and _scalar(value["reached"]):
+        cleaned["reached"] = value["reached"]
+    for key in ("individual_limit", "individualLimit"):
+        if key in value:
+            cleaned[key] = _clean_codex_limit(value[key])
+    return cleaned
+
+
+def _clean_codex_additional_limits(value: object) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    cleaned: list[dict] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            continue
+        entry: dict[str, object] = {}
+        for key in ("limit_name", "metered_feature", "name", "id"):
+            if key in item and isinstance(item[key], str):
+                entry[key] = item[key]
+        if "rate_limit" in item:
+            entry["rate_limit"] = _clean_codex_rate_limit(item["rate_limit"])
+        cleaned.append(entry)
+    return cleaned
+
+
+def _clean_codex_usage_payload(payload: Mapping[str, object]) -> dict:
+    """Keep only the known Codex usage fields, recursively."""
+    cleaned: dict[str, object] = {}
+    for key in ("plan_type", "account_id", "accountId", "email"):
+        if key in payload and _scalar(payload[key]):
+            cleaned[key] = payload[key]
+    if "rate_limit" in payload:
+        cleaned["rate_limit"] = _clean_codex_rate_limit(payload["rate_limit"])
+    for key, value in payload.items():
+        if key == "rate_limit" or not isinstance(key, str):
+            continue
+        if key.endswith("_rate_limit") and isinstance(value, Mapping):
+            cleaned[key] = _clean_codex_rate_limit(value)
+    if "credits" in payload:
+        cleaned["credits"] = _clean_codex_credits(payload["credits"])
+    if "spend_control" in payload:
+        cleaned["spend_control"] = _clean_codex_spend_control(payload["spend_control"])
+    if "spendControl" in payload:
+        cleaned["spendControl"] = _clean_codex_spend_control(payload["spendControl"])
+    if "individual_limit" in payload:
+        cleaned["individual_limit"] = _clean_codex_limit(payload["individual_limit"])
+    if "individualLimit" in payload:
+        cleaned["individualLimit"] = _clean_codex_limit(payload["individualLimit"])
+    if "additional_rate_limits" in payload:
+        cleaned["additional_rate_limits"] = _clean_codex_additional_limits(
+            payload["additional_rate_limits"]
+        )
+    return cleaned
+
+
 def _safe_request_error(error: Exception) -> str:
     status = getattr(getattr(error, "response", None), "status_code", None)
     if isinstance(status, int):
@@ -434,21 +547,7 @@ def _fetch_codex_account_usage_uncached(
                 raise _SafeError("Codex usage returned an invalid response")
             if "error" in usage_data and not usage_data.get("rate_limit"):
                 raise _SafeError("Codex usage returned an error response")
-            allowed = {
-                "plan_type",
-                "rate_limit",
-                "credits",
-                "spend_control",
-                "additional_rate_limits",
-                "individual_limit",
-                "individualLimit",
-                "account_id",
-                "accountId",
-                "email",
-            }
-            usage_data = {
-                key: value for key, value in usage_data.items() if key in allowed
-            }
+            usage_data = _clean_codex_usage_payload(usage_data)
             usage_data = common.redact_known_secret_json(
                 usage_data,
                 auth.get("access_token"),
@@ -504,10 +603,11 @@ def _account_digest(account: dict, auth: dict | None = None) -> str:
     if auth and auth.get("digest"):
         return str(auth["digest"])
     home = Path(account.get("home") or account.get("path") or "")
-    path = home / "auth.json"
+    if not str(home):
+        return ""
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
-    except OSError:
+        return str(codex_accounts.read_auth_json(home).get("digest") or "")
+    except ValueError:
         return ""
 
 

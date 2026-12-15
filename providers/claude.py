@@ -554,11 +554,13 @@ def _account_digest_hint(account: dict, credential: dict | None = None) -> str:
     if credential and credential.get("_digest"):
         return str(credential["_digest"])
     home = Path(account.get("home") or account.get("path") or "")
-    path = home / ".credentials.json"
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
-    except OSError:
+    if not str(home):
         return ""
+    try:
+        loaded = claude_accounts.read_credentials(home)
+    except ValueError:
+        return ""
+    return str(loaded.get("_digest") or "")
 
 
 def _cache_identity(account: dict, title: str, workspace_id: str) -> dict[str, str]:
