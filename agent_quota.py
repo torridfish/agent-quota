@@ -109,7 +109,7 @@ PROVIDER_META: dict[str, ProviderMeta] = {
     ),
     "zen": ProviderMeta(
         "OpenCode Zen",
-        "OpenCode Zen prepaid balance (browser cookies)",
+        "OpenCode Zen prepaid balance (browser cookies, workspaces in zen.conf)",
         "payg",
     ),
     "openrouter": ProviderMeta(
@@ -634,6 +634,10 @@ def _plan_zai(raw: dict) -> str:
     return _format_plan_value(raw.get("level"))
 
 
+def _plan_zen(raw: dict) -> str:
+    return (raw.get("identity") or {}).get("account_title", "")
+
+
 def _plan_go(raw: dict) -> str:
     identity = raw.get("identity") or {}
     value = identity.get("plan")
@@ -856,7 +860,7 @@ def _build_providers() -> dict[str, _Provider]:
         "copilot": _plan_copilot,
         "zai": _plan_zai,
         "gemini": _plan_gemini,
-        "zen": None,
+        "zen": _plan_zen,
         "go": _plan_go,
         "openrouter": None,
         "deepseek": None,
@@ -1881,7 +1885,9 @@ def fetch_one(
     statuses: list[ProviderStatus] = []
     for raw_item in raw_items:
         item_status = ProviderStatus(key=key, name=prov.name, mode=prov.mode)
-        item_status.cache = cache_event
+        # Zen workspace workers return the cache event of their own thread.
+        event = raw_item.get("_cache_event") if isinstance(raw_item, dict) else None
+        item_status.cache = event if isinstance(event, common.CacheEvent) else cache_event
         identity = raw_item.get("identity") if isinstance(raw_item, dict) else None
         if isinstance(identity, dict):
             item_status.workspace_id = str(identity.get("workspace_id") or "")
@@ -1892,7 +1898,10 @@ def fetch_one(
             # One account failed while the others answered: keep its card and
             # show the reason instead of dropping it from the list.
             message = str(raw_error.get("message") or "fetch failed")
-            item_status.state = _classify(RuntimeError(message))
+            hint = raw_error.get("state")
+            item_status.state = (
+                hint if hint in ("auth_err", "net_err") else _classify(RuntimeError(message))
+            )
             item_status.error = redact_secrets(message.splitlines()[0])[:120]
             identity = item_status.identity or {}
             item_status.source = str(
@@ -2396,18 +2405,21 @@ def _render_payg_table(statuses: list[ProviderStatus]) -> Table:
     last_idx = len(statuses) - 1
     for s_idx, s in enumerate(statuses):
         end_section = s_idx != last_idx
+        provider = Text(s.name)
+        if s.workspace_id and s.plan:
+            provider.append(f"\n{s.plan}")
         if s.state != "ok":
             err_style = _STATE_STYLE[s.state]
             label = _STATE_LABEL[s.state]
             detail = s.error or "(no detail)"
             table.add_row(
-                s.name,
+                provider,
                 Text(f"{label} — {detail}", style=err_style),
                 end_section=end_section,
             )
             continue
         if not s.metrics:
-            table.add_row(s.name, Text("no data", style="dim"), end_section=end_section)
+            table.add_row(provider, Text("no data", style="dim"), end_section=end_section)
             continue
         # Single-metric providers (Zen today) just show the value; multi-metric
         # providers stack "<label>  <value>" lines so the label still
@@ -2416,7 +2428,7 @@ def _render_payg_table(statuses: list[ProviderStatus]) -> Table:
             quota_cell = Text(s.metrics[0].value)
         else:
             quota_cell = Text("\n".join(f"{m.label}  {m.value}" for m in s.metrics))
-        table.add_row(s.name, quota_cell, end_section=end_section)
+        table.add_row(provider, quota_cell, end_section=end_section)
     return table
 
 

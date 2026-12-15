@@ -276,7 +276,7 @@ function workspaceCard(option, data) {
  * accounts are saved in codex.conf: without them its cards come from the
  * remembered workspaces and `codex-workspaces` selects them.
  */
-export const ACCOUNT_PROVIDER_IDS = ['go', 'claude', 'codex', 'gemini'];
+export const ACCOUNT_PROVIDER_IDS = ['go', 'claude', 'codex', 'gemini', 'zen'];
 
 /**
  * The server-snapshot fields that carry each account provider's saved
@@ -288,6 +288,7 @@ const ACCOUNT_STATE_FIELDS = {
     claude: {accounts: 'claudeAccounts', error: 'claudeAccountsError'},
     gemini: {accounts: 'geminiAccounts', error: 'geminiAccountsError'},
     codex: {accounts: 'codexAccounts', error: 'codexAccountsError'},
+    zen: {accounts: 'zenWorkspaces', error: 'zenWorkspacesError'},
 };
 
 /**
@@ -1878,6 +1879,7 @@ async function saveAccounts(providerId, apiCall, accounts, expected = null) {
     try {
         return await enqueue(async () => {
             const response = await apiCall(accounts, expected);
+            const saved = response[providerId === 'zen' ? 'workspaces' : 'accounts'];
             const fields = ACCOUNT_STATE_FIELDS[providerId];
             const wasUnreadable = Boolean(state.data?.[fields.error]);
             // The accounts before the save, or null when the account file was
@@ -1885,8 +1887,14 @@ async function saveAccounts(providerId, apiCall, accounts, expected = null) {
             const previousIds = wasUnreadable ? null
                 : (state.data?.[fields.accounts] ?? [])
                     .map(account => account.workspaceId).filter(Boolean);
-            state.data[fields.accounts] = response.accounts;
+            state.data[fields.accounts] = saved;
             state.data[fields.error] = null;
+            if (Array.isArray(saved) && response.errors?.length) {
+                Object.defineProperty(saved, 'errors', {
+                    value: response.errors,
+                    enumerable: false,
+                });
+            }
             // The account list decides which of the provider's cards exist.
             state.layout = buildLayout();
             // Forget hidden entries of accounts that are gone (see
@@ -1898,7 +1906,7 @@ async function saveAccounts(providerId, apiCall, accounts, expected = null) {
             const configured = state.settings['hidden-accounts'] ?? [];
             const current = wasUnreadable ? configured
                 : prunedHiddenAccounts(providerId, previousIds, configured);
-            const ids = (response.accounts ?? []).map(account => account.workspaceId).filter(Boolean);
+            const ids = (saved ?? []).map(account => account.workspaceId).filter(Boolean);
             const pruned = prunedHiddenAccounts(providerId, ids, current);
             if (!sameValue(pruned, configured))
                 saveSetting('hidden-accounts', pruned).catch(() => {});
@@ -1914,7 +1922,7 @@ async function saveAccounts(providerId, apiCall, accounts, expected = null) {
                     saveSetting('hidden-pools', kept).catch(() => {});
             }
             succeeded = true;
-            return response.accounts;
+            return saved;
         });
     } catch (error) {
         showToast(error.message, true);
@@ -1932,6 +1940,11 @@ export async function saveGoAccounts(accounts, expected = null) {
 /** Replace the saved Claude session-key account list (see saveAccounts). */
 export async function saveClaudeAccounts(accounts, expected = null) {
     return saveAccounts('claude', api.claudeAccounts, accounts, expected);
+}
+
+/** Replace the saved Zen workspace list in zen.conf (see saveAccounts). */
+export async function saveZenWorkspaces(workspaces, expected = null) {
+    return saveAccounts('zen', api.zenWorkspaces, workspaces, expected);
 }
 
 /** Replace the saved Codex account list in codex.conf (see saveAccounts). */

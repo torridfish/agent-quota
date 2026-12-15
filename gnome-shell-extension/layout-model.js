@@ -476,6 +476,11 @@ export function migrateStoredLayout({
     const geminiAccountIds = statuses
         .filter(status => status?.key === 'gemini' && status.workspace_id)
         .map(status => String(status.workspace_id));
+    // Numbered Zen workspaces use workspace-id cards, even when a workspace
+    // failed. Without numbered entries the single browser/legacy card stays.
+    const zenAccountIds = statuses
+        .filter(status => status?.key === 'zen' && status.workspace_id)
+        .map(status => String(status.workspace_id));
     // Saved Codex accounts (codex.conf) use fingerprint card ids and replace
     // the browser workspace cards while they are active: the bare `codex`
     // entry then moves to the first account card, and without saved accounts
@@ -495,7 +500,9 @@ export function migrateStoredLayout({
         migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds),
         'claude', claudeAccountIds);
     return {
-        layout: migrateBareAccountLayoutJson(claudeBare, 'gemini', geminiAccountIds),
+        layout: migrateBareAccountLayoutJson(
+            migrateBareAccountLayoutJson(claudeBare, 'gemini', geminiAccountIds),
+            'zen', zenAccountIds),
         poolOptions: poolMigration.options,
         hiddenPools: poolMigration.hidden,
         hiddenAccounts: migrateAccountTitleHiddenEntries('go', goAccounts, hiddenAccounts),

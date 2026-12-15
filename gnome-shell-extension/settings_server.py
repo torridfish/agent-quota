@@ -88,6 +88,11 @@ from codex_accounts import (  # noqa: E402
     load_saved_accounts as load_codex_saved_accounts,
     update_codex_accounts,
 )
+from zen_workspaces import (  # noqa: E402
+    load_saved_workspaces,
+    update_zen_workspaces,
+    update_zen_workspaces_report,
+)
 
 GIO_IMPORT_ERROR: Exception | None = None
 try:
@@ -112,9 +117,12 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # hidden-accounts setting, the geminiLabels state plus /api/gemini-labels,
 # the per-card custom title in popup-layout, the pool-split layout and
 # hidden-pools settings from #61, the Claude accounts endpoint from #63,
-# the Codex accounts endpoint from #62, and the geminiAccounts state
-# plus /api/gemini-accounts endpoint.
-SERVER_VERSION = 16
+# the Codex accounts endpoint from #62, the zenWorkspaces state plus
+# /api/zen-workspaces endpoint, and the geminiAccounts state plus
+# /api/gemini-accounts endpoint.
+# Merge sequence: main 11 -> #61:13 -> #63:14 -> #62:15 -> #64:none
+# -> #65:16 -> #66:17.
+SERVER_VERSION = 17
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -625,6 +633,41 @@ class SecretStore:
                 return update_codex_accounts(entries, expected, self._codex_path())
             except SecretFileUnreadable as error:
                 raise CredentialFileError(str(error)) from error
+
+    def zen_workspaces(self) -> list[dict]:
+        """Return only the numbered Zen workspaces saved in zen.conf."""
+        if "zen" not in self.by_id:
+            return []
+        try:
+            return load_saved_workspaces(self._file("zen"))
+        except (OSError, ValueError) as error:
+            # Exception messages can include credential file contents.
+            raise CredentialFileError("Could not read Zen workspaces from zen.conf.") from error
+
+    def _set_zen_workspaces(
+        self, entries: object, expected: object, *, partial: bool
+    ) -> tuple[list[dict], list[str]]:
+        if "zen" not in self.by_id:
+            raise ValueError("zen is not a known provider")
+        with WRITE_LOCK:
+            try:
+                ensure_private_dir(self.directory)
+                update = update_zen_workspaces_report if partial else update_zen_workspaces
+                result = update(entries, expected, self._file("zen"))
+                return result if partial else (result, [])
+            except (OSError, UnicodeDecodeError) as error:
+                raise CredentialFileError("Could not update Zen workspaces in zen.conf.") from error
+
+    def set_zen_workspaces(self, entries: object, expected: object = None) -> list[dict]:
+        """Replace Zen workspaces; any invalid row refuses the whole save."""
+        saved, _errors = self._set_zen_workspaces(entries, expected, partial=False)
+        return saved
+
+    def set_zen_workspaces_report(
+        self, entries: object, expected: object = None
+    ) -> tuple[list[dict], list[str]]:
+        """Replace valid Zen rows and return per-row validation errors."""
+        return self._set_zen_workspaces(entries, expected, partial=True)
 
     def _gemini_path(self) -> Path:
         return self._file("gemini")
@@ -1502,7 +1545,7 @@ class App:
             data, problem = self._read_config()
             config_error = self._classify_config_error(data is not None or problem is not None, problem)
         try:
-            # /api/go-accounts and /api/codex-accounts write under WRITE_LOCK;
+            # Account and workspace endpoints write under WRITE_LOCK;
             # taking it here keeps this snapshot from returning the list just
             # before such a write lands.  (The page also drops reads older
             # than its own save, see store.js.)
@@ -1533,6 +1576,13 @@ class App:
         except CredentialFileError as error:
             gemini_accounts = []
             gemini_accounts_error = str(error)
+        try:
+            with WRITE_LOCK:
+                zen_workspaces = self.secrets.zen_workspaces()
+            zen_workspaces_error = None
+        except CredentialFileError as error:
+            zen_workspaces = []
+            zen_workspaces_error = str(error)
         return {
             "version": SERVER_VERSION,
             "settings": values,
@@ -1552,6 +1602,8 @@ class App:
             "codexAccountsError": codex_accounts_error,
             "geminiAccounts": gemini_accounts,
             "geminiAccountsError": gemini_accounts_error,
+            "zenWorkspaces": zen_workspaces,
+            "zenWorkspacesError": zen_workspaces_error,
             "geminiLabels": self.secrets.gemini_labels(),
             "metricOptions": metric_options(values.get("metric-options", [])),
             "topbarMetricOptions": topbar_metric_options(values.get("topbar-metric-options", [])),
@@ -1951,6 +2003,15 @@ class Handler(BaseHTTPRequestHandler):
                     payload.get("accounts"), payload.get("expected")
                 )
                 self._json(HTTPStatus.OK, {"accounts": accounts})
+                return
+            if route == "/api/zen-workspaces":
+                workspaces, errors = self.app.secrets.set_zen_workspaces_report(
+                    payload.get("workspaces"), payload.get("expected")
+                )
+                body = {"ok": True, "workspaces": workspaces}
+                if errors:
+                    body["errors"] = errors
+                self._json(HTTPStatus.OK, body)
                 return
             if route == "/api/gemini-labels":
                 labels = self.app.secrets.set_gemini_labels(payload.get("labels"))

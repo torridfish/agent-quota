@@ -13,6 +13,7 @@ import codex_accounts
 import common
 import gemini_accounts
 import go_accounts
+import zen_workspaces
 from providers import antigravity, copilot, deepseek, moonshot, openrouter, zai, zen
 
 
@@ -46,6 +47,7 @@ class IsolatedHome:
                 (codex_accounts, "CODEX_CONFIG_PATH"),
                 (gemini_accounts, "GEMINI_CONFIG_PATH"),
                 (go_accounts, "GO_CONFIG_PATH"),
+                (zen_workspaces, "ZEN_CONFIG_PATH"),
             ):
                 path = config / getattr(module, attr).name
                 stack.enter_context(mock.patch.object(module, attr, path))
