@@ -1,6 +1,7 @@
 """Tests for saved Gemini refresh tokens and settings edits."""
 
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -294,6 +295,116 @@ class GeminiAccountTests(unittest.TestCase):
         self.assertIn("GEMINI_REFRESH_TOKEN_1=duplicate\n", text)
         self.assertIn("GEMINI_REFRESH_TOKEN_2=rotated-two\n", text)
         self.assertEqual(store.workspace_ids(saved), [fingerprint, fingerprint + "#2"])
+
+    def test_duplicate_tokens_can_be_rotated_and_then_saved(self):
+        import gemini_accounts as store
+
+        self.path.write_text(
+            "GEMINI_REFRESH_TOKEN_1=duplicate\nGEMINI_TITLE_1=One\n"
+            "GEMINI_REFRESH_TOKEN_2=duplicate\nGEMINI_TITLE_2=Two\n"
+        )
+        fingerprint = key_fingerprint("duplicate")
+        for turn, title in enumerate(("First", "Second"), 1):
+            accounts = store.load_saved_accounts(self.path)
+            store.refresh_saved_account(
+                accounts[turn - 1], lambda token: (f"access-{turn}", f"rotated-token-{turn}"),
+                self.path, deadline=time.monotonic() + 20,
+            )
+            loaded = store.load_saved_accounts(self.path)
+            self.assertEqual(store.workspace_ids(loaded), [fingerprint, fingerprint + "#2"])
+        saved = store.load_saved_accounts(self.path)
+        snapshot = store.layout_accounts(saved)
+        result = store.update_gemini_accounts([
+            {"index": 1, "title": "Work One"}, {"index": 2, "title": "Work Two"},
+        ], snapshot, self.path)
+        self.assertEqual([item["title"] for item in result], ["Work One", "Work Two"])
+        self.assertEqual([item["workspaceId"] for item in result], [fingerprint, fingerprint + "#2"])
+        final = store.load_saved_accounts(self.path)
+        self.assertEqual([item["key"] for item in final], ["rotated-token-1", "rotated-token-2"])
+        self.assertEqual([item["id"] for item in final], [fingerprint, fingerprint + "#2"])
+
+    def test_concurrent_refresh_of_one_row_runs_one_exchange(self):
+        import gemini_accounts as store
+
+        self.path.write_text(
+            "GEMINI_REFRESH_TOKEN_1=refresh-token\nGEMINI_TITLE_1=Work\n"
+        )
+        account = store.load_saved_accounts(self.path)[0]
+        started = threading.Event()
+        release = threading.Event()
+        exchanges = []
+
+        def first_exchange(token):
+            exchanges.append(token)
+            started.set()
+            release.wait(5)
+            return "access-one", "rotated-one"
+
+        refresh = threading.Thread(target=store.refresh_saved_account, args=(
+            account, first_exchange, self.path), kwargs={"deadline": time.monotonic() + 20})
+        refresh.start()
+        self.assertTrue(started.wait(2))
+        second_exchanges = []
+
+        def second_exchange(token):
+            second_exchanges.append(token)
+            return "access-two", "rotated-two"
+
+        before = time.monotonic()
+        second = store.refresh_saved_account(
+            account, second_exchange, self.path, deadline=time.monotonic() + 20,
+        )
+        elapsed = time.monotonic() - before
+        try:
+            self.assertEqual(exchanges, ["refresh-token"])
+            self.assertEqual(second_exchanges, [])
+            self.assertNotIn("access_token", second)
+            self.assertLess(elapsed, 0.5)
+        finally:
+            release.set()
+            refresh.join(5)
+        self.assertFalse(refresh.is_alive())
+        final = store.load_saved_accounts(self.path)[0]
+        self.assertEqual(final["key"], "rotated-one")
+        self.assertNotIn("GEMINI_REFRESHING", self.path.read_text())
+
+    def test_failed_exchange_and_stale_guard_are_cleared(self):
+        import gemini_accounts as store
+
+        self.path.write_text(
+            "GEMINI_REFRESH_TOKEN_1=refresh-token\nGEMINI_TITLE_1=Work\n"
+        )
+        account = store.load_saved_accounts(self.path)[0]
+        with self.assertRaises(store.GeminiAccountError):
+            store.refresh_saved_account(
+                account, lambda token: (_ for _ in ()).throw(RuntimeError("boom")),
+                self.path, deadline=time.monotonic() + 20,
+            )
+        self.assertNotIn("GEMINI_REFRESHING", self.path.read_text())
+        guard = store._refresh_guard_key("refresh-token")
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{guard}={time.time() - store.REFRESH_GUARD_SECONDS - 1:.6f}\n")
+        updated = store.refresh_saved_account(
+            account, lambda token: ("access", "rotated"),
+            self.path, deadline=time.monotonic() + 20,
+        )
+        self.assertEqual(updated["key"], "rotated")
+        self.assertNotIn("GEMINI_REFRESHING", self.path.read_text())
+
+    def test_unreadable_config_before_refresh_reports_read_error(self):
+        import gemini_accounts as store
+
+        self.path.write_text("GEMINI_REFRESH_TOKEN_1=refresh-token\n")
+        account = store.load_saved_accounts(self.path)[0]
+        self.path.write_bytes(b"\xff")
+        exchanges = []
+        with self.assertRaises(store.GeminiAccountError) as error:
+            store.refresh_saved_account(
+                account, lambda token: exchanges.append(token) or ("access", "rotated"),
+                self.path, deadline=time.monotonic() + 20,
+            )
+        self.assertIn("read before the refresh", str(error.exception))
+        self.assertEqual(exchanges, [])
 
     def test_invalid_saved_id_is_ignored_and_repaired_on_refresh(self):
         import gemini_accounts as store

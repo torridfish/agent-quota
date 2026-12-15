@@ -3104,7 +3104,8 @@ class ConfigErrorReportingTests(unittest.TestCase):
     def test_gemini_save_is_not_stalled_by_an_active_token_exchange(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            store = server.SecretStore([{"id": "gemini"}], directory)
+            app = self.app(directory / "config.toml")
+            store = app.secrets = server.SecretStore([{"id": "gemini"}], directory)
             saved = store.set_gemini_accounts(
                 [{"key": "refresh-token", "title": "Work"}], []
             )
@@ -3130,13 +3131,18 @@ class ConfigErrorReportingTests(unittest.TestCase):
                     [{"index": 1, "title": "Renamed"}], saved
                 )
                 elapsed = time.monotonic() - started
+                read_started = time.monotonic()
+                state = app.state()
+                read_elapsed = time.monotonic() - read_started
             finally:
                 timer.cancel()
                 release.set()
                 refresh.join(5)
             self.assertFalse(refresh.is_alive())
             self.assertLess(elapsed, 0.3)
+            self.assertLess(read_elapsed, 0.3)
             self.assertEqual(updated[0]["title"], "Renamed")
+            self.assertEqual(state["geminiAccounts"], updated)
             final = gemini_accounts.load_saved_accounts(path)[0]
             self.assertEqual((final["key"], final["title"]), ("rotated-token", "Renamed"))
 
