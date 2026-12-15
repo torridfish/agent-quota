@@ -18,7 +18,38 @@ ZEN_CONFIG_PATH = Path("~/.config/agent-quota/zen.conf").expanduser()
 MAX_WORKSPACES = 10
 _WORKSPACE_ID = re.compile(r"wrk_[a-zA-Z0-9_-]+")
 _ID_KEY = re.compile(r"WORKSPACE_ID_([1-9][0-9]*)")
-_NUMBERED_KEY = re.compile(r"WORKSPACE_(?:ID|TITLE)_\d+")
+_NUMBERED_KEY = re.compile(r"WORKSPACE_(ID|TITLE)_(\d+)")
+_INDEX = re.compile(r"[1-9][0-9]*")
+_ID_ERROR = "workspace IDs must start with wrk_ and use only letters, digits, _ or -"
+
+
+def _title_error(error: ValueError) -> str:
+    return str(error).replace("account title", "workspace title")
+
+
+def _numbered_problems(text: str) -> list[str]:
+    """Malformed selector lines that a save would otherwise discard silently.
+
+    Titles are not selectors: a save replaces them from the submitted rows, so
+    an invalid hand-written title can be repaired or removed on the page.
+    """
+    problems: list[str] = []
+    for key, value in parse_conf(text).items():
+        match = _NUMBERED_KEY.fullmatch(key)
+        if match is None:
+            continue
+        kind, raw_index = match.groups()
+        if _INDEX.fullmatch(raw_index) is None:
+            problems.append(f"{key}: use a positive index without leading zeros")
+            continue
+        try:
+            int(raw_index)
+        except ValueError:
+            problems.append(f"{key}: index is too large")
+            continue
+        if kind == "ID" and _WORKSPACE_ID.fullmatch(value) is None:
+            problems.append(f"{key} (workspace {raw_index}): {_ID_ERROR}")
+    return problems
 
 
 def _workspaces(text: str) -> list[dict]:
@@ -77,15 +108,19 @@ def _checked_workspaces(entries: list, limit: int) -> list[dict]:
     checked = []
     seen = set()
     for index, entry in enumerate(entries, 1):
+        label = f"workspace {index}"
         if not isinstance(entry, dict):
-            raise ValueError("each workspace must be an object")
+            raise ValueError(f"{label} must be an object")
         workspace_id = entry.get("workspaceId")
         if not isinstance(workspace_id, str) or not _WORKSPACE_ID.fullmatch(workspace_id):
-            raise ValueError("invalid Zen workspace ID")
+            raise ValueError(f"{label}: {_ID_ERROR}")
         if workspace_id in seen:
-            raise ValueError("duplicate Zen workspace ID")
+            raise ValueError(f"{label}: the same workspace ID is listed twice")
         seen.add(workspace_id)
-        title = check_title(entry.get("title", ""))
+        try:
+            title = check_title(entry.get("title", ""))
+        except ValueError as error:
+            raise ValueError(f"{label}: {_title_error(error)}") from None
         checked.append({"index": index, "title": title, "workspaceId": workspace_id})
     return checked
 
@@ -107,6 +142,9 @@ def update_zen_workspaces(
         current = _workspaces(text)
         if current != expected:
             raise ValueError("Zen workspaces changed since the page loaded; reload and retry")
+        problems = _numbered_problems(text)
+        if problems:
+            raise ValueError("; ".join(problems[:3]))
         # Allow edits to a longer hand-written list without letting it grow.
         result[:] = _checked_workspaces(entries, max(MAX_WORKSPACES, len(current)))
         lines, newline = split_lines(text)
