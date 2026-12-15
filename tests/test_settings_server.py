@@ -3473,19 +3473,43 @@ class SettingsErrorHttpTests(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertEqual(app.secrets.zen_workspaces(), payload["workspaces"])
 
+    def test_zen_workspace_validation_names_the_bad_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            toml_edit, "lock_dir", return_value=Path(tmp) / "locks"
+        ):
+            store = server.SecretStore([{"id": "zen"}], Path(tmp))
+            (Path(tmp) / "zen.conf").write_text(
+                "WORKSPACE_ID_1=wrk_A\n"
+                f"WORKSPACE_TITLE_1={'x' * 41}\n"
+                "WORKSPACE_ID_2=wrk_B\n"
+            )
+            current = store.zen_workspaces()
+            status, payload = self.post(
+                mock.Mock(secrets=store),
+                "/api/zen-workspaces",
+                {"workspaces": [current[0]], "expected": current},
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("workspace 1", payload["error"])
+            self.assertIn("workspace title is longer", payload["error"])
+            self.assertNotIn("Invalid or outdated Zen workspaces", payload["error"])
+
     def test_zen_workspace_errors_do_not_echo_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
             toml_edit, "lock_dir", return_value=Path(tmp) / "locks"
         ):
             app = mock.Mock(secrets=server.SecretStore([{"id": "zen"}], Path(tmp)))
-            for error, code in ((ValueError("private-value"), 400),
-                                (server.SecretFileUnreadable("private-value"), 500)):
-                with mock.patch.object(server, "update_zen_workspaces", side_effect=error):
-                    status, payload = self.post(app, "/api/zen-workspaces", {"workspaces": [], "expected": []})
-                self.assertEqual(status, code)
-                self.assertNotIn("private-value", json.dumps(payload))
-                if code == 500:
-                    self.assertEqual(payload["code"], "credential_unreadable")
+            with mock.patch.object(
+                server,
+                "update_zen_workspaces",
+                side_effect=server.SecretFileUnreadable("private-value"),
+            ):
+                status, payload = self.post(
+                    app, "/api/zen-workspaces", {"workspaces": [], "expected": []}
+                )
+            self.assertEqual(status, 500)
+            self.assertNotIn("private-value", json.dumps(payload))
+            self.assertEqual(payload["code"], "credential_unreadable")
 
     def test_gemini_labels_route_saves_and_returns_the_labels(self) -> None:
         app = mock.Mock()

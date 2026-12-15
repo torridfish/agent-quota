@@ -643,10 +643,6 @@ class SecretStore:
                 return update_zen_workspaces(entries, expected, self._file("zen"))
             except (OSError, UnicodeDecodeError) as error:
                 raise CredentialFileError("Could not update Zen workspaces in zen.conf.") from error
-            except ValueError as error:
-                raise ValueError(
-                    "Invalid or outdated Zen workspaces. Reload and check the workspace IDs and titles."
-                ) from error
 
     def _gemini_path(self) -> Path:
         return self._file("gemini")
