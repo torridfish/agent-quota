@@ -162,6 +162,70 @@ class ZenWorkspaceConfigTests(unittest.TestCase):
                         path.read_text(encoding="utf-8"), "COOKIE=private\n"
                     )
 
+    def test_save_rejects_duplicate_workspace_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "zen.conf"
+            original = (
+                "WORKSPACE_ID_1=wrk_A\n"
+                "WORKSPACE_ID_2=wrk_A\n"
+            )
+            write_conf(path, original)
+            current = zen.load_saved_workspaces(path)
+            with self.assertRaises(ValueError) as error:
+                zen.update_zen_workspaces(
+                    [{"workspaceId": "wrk_A", "title": "Renamed"}],
+                    current,
+                    path,
+                )
+            self.assertIn("WORKSPACE_ID_2", str(error.exception))
+            self.assertIn("workspace 2", str(error.exception))
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_save_rejects_a_title_without_a_matching_workspace_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "zen.conf"
+            original = "WORKSPACE_ID_1=wrk_A\nWORKSPACE_TITLE_9=Orphan\n"
+            write_conf(path, original)
+            current = zen.load_saved_workspaces(path)
+            with self.assertRaises(ValueError) as error:
+                zen.update_zen_workspaces(
+                    [{"workspaceId": "wrk_A", "title": "Renamed"}],
+                    current,
+                    path,
+                )
+            self.assertIn("WORKSPACE_TITLE_9", str(error.exception))
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_partial_save_preserves_an_unchanged_invalid_title(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "zen.conf"
+            invalid_title = "x" * 41
+            write_conf(
+                path,
+                "WORKSPACE_ID_1=wrk_A\n"
+                f"WORKSPACE_TITLE_1={invalid_title}\n"
+                "WORKSPACE_ID_2=wrk_B\n",
+            )
+            current = zen.load_saved_workspaces(path)
+            saved, errors = zen.update_zen_workspaces_report(
+                [
+                    {"workspaceId": "wrk_A", "title": invalid_title},
+                    {"workspaceId": "wrk_B", "title": "Renamed"},
+                ],
+                current,
+                path,
+            )
+            self.assertEqual(
+                saved,
+                [
+                    {"index": 1, "workspaceId": "wrk_A", "title": invalid_title},
+                    {"index": 2, "workspaceId": "wrk_B", "title": "Renamed"},
+                ],
+            )
+            self.assertEqual(len(errors), 1)
+            self.assertIn("workspace 1", errors[0])
+            self.assertEqual(zen.load_saved_workspaces(path), saved)
+
     def test_invalid_hand_written_title_can_be_cleared(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "zen.conf"

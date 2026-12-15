@@ -24,31 +24,61 @@ _ID_ERROR = "workspace IDs must start with wrk_ and use only letters, digits, _ 
 
 
 def _title_error(error: ValueError) -> str:
-    return str(error).replace("account title", "workspace title")
+    return str(error).replace(
+        "account title", "workspace title"
+    ).replace("credential value", "workspace title")
 
 
 def _numbered_problems(text: str) -> list[str]:
-    """Malformed selector lines that a save would otherwise discard silently.
+    """Selector lines that a save must not discard silently.
 
     Titles are not selectors: a save replaces them from the submitted rows, so
-    an invalid hand-written title can be repaired or removed on the page.
+    an invalid hand-written title can be repaired or removed on the page. An
+    empty numbered value carries no data and is treated as absent.
     """
     problems: list[str] = []
+    ids: list[tuple[int, str, str]] = []
+    titles: list[tuple[int, str, str]] = []
+    valid_id_indexes: set[int] = set()
     for key, value in parse_conf(text).items():
         match = _NUMBERED_KEY.fullmatch(key)
         if match is None:
             continue
         kind, raw_index = match.groups()
         if _INDEX.fullmatch(raw_index) is None:
-            problems.append(f"{key}: use a positive index without leading zeros")
+            if value:
+                problems.append(f"{key}: use a positive index without leading zeros")
             continue
         try:
-            int(raw_index)
+            index = int(raw_index)
         except ValueError:
-            problems.append(f"{key}: index is too large")
+            if value:
+                problems.append(f"{key}: index is too large")
             continue
-        if kind == "ID" and _WORKSPACE_ID.fullmatch(value) is None:
-            problems.append(f"{key} (workspace {raw_index}): {_ID_ERROR}")
+        if not value:
+            continue
+        if kind == "ID":
+            if _WORKSPACE_ID.fullmatch(value) is None:
+                problems.append(f"{key} (workspace {index}): {_ID_ERROR}")
+            else:
+                ids.append((index, key, value))
+                valid_id_indexes.add(index)
+        else:
+            titles.append((index, key, value))
+
+    seen: dict[str, str] = {}
+    for index, key, value in sorted(ids):
+        if value in seen:
+            problems.append(
+                f"{key} (workspace {index}): workspace ID is also used by {seen[value]}"
+            )
+        else:
+            seen[value] = key
+    for index, key, _value in sorted(titles):
+        if index not in valid_id_indexes:
+            problems.append(
+                f"{key} (workspace {index}): title has no matching workspace ID"
+            )
     return problems
 
 
@@ -102,33 +132,65 @@ def workspace_titles(workspaces: list[dict]) -> list[str]:
     return [item["title"] or item["workspaceId"] for item in workspaces]
 
 
-def _checked_workspaces(entries: list, limit: int) -> list[dict]:
+def _plan_workspaces(
+    entries: list, expected: list, limit: int
+) -> tuple[list[dict], list[str]]:
+    """Valid rows to save and per-row errors.
+
+    An unchanged invalid title is preserved verbatim, so a broken hand-written
+    row does not block an edit to another row. A changed invalid title keeps
+    the previous raw title and reports the row error.
+    """
     if len(entries) > limit:
         raise ValueError(f"at most {limit} workspaces")
-    checked = []
-    seen = set()
-    for index, entry in enumerate(entries, 1):
-        label = f"workspace {index}"
+    originals = {
+        item["workspaceId"]: item
+        for item in expected
+        if isinstance(item, dict) and isinstance(item.get("workspaceId"), str)
+    }
+    checked: list[dict] = []
+    errors: list[str] = []
+    seen: set[str] = set()
+    for position, entry in enumerate(entries, 1):
+        label = f"workspace {position}"
         if not isinstance(entry, dict):
-            raise ValueError(f"{label} must be an object")
+            errors.append(f"{label} must be an object")
+            continue
         workspace_id = entry.get("workspaceId")
         if not isinstance(workspace_id, str) or not _WORKSPACE_ID.fullmatch(workspace_id):
-            raise ValueError(f"{label}: {_ID_ERROR}")
+            errors.append(f"{label}: {_ID_ERROR}")
+            continue
         if workspace_id in seen:
-            raise ValueError(f"{label}: the same workspace ID is listed twice")
+            errors.append(f"{label}: the same workspace ID is listed twice")
+            continue
         seen.add(workspace_id)
+        raw_title = entry.get("title", "")
+        original = originals.get(workspace_id)
         try:
-            title = check_title(entry.get("title", ""))
+            title = check_title(raw_title)
         except ValueError as error:
-            raise ValueError(f"{label}: {_title_error(error)}") from None
-        checked.append({"index": index, "title": title, "workspaceId": workspace_id})
-    return checked
+            errors.append(f"{label}: {_title_error(error)}")
+            if original is None:
+                continue
+            fallback = original.get("title", "")
+            title = str(fallback) if isinstance(fallback, str) else ""
+        checked.append(
+            {
+                "index": len(checked) + 1,
+                "title": title,
+                "workspaceId": workspace_id,
+            }
+        )
+    return checked, errors
 
 
-def update_zen_workspaces(
-    entries: object, expected: object, config_path: Path | None = None
-) -> list[dict]:
-    """Replace all numbered selectors if the public list still matches the page."""
+def _replace_workspaces(
+    entries: object,
+    expected: object,
+    config_path: Path | None,
+    *,
+    partial: bool,
+) -> tuple[list[dict], list[str]]:
     if not isinstance(entries, list):
         raise ValueError("workspaces must be a list")
     if not isinstance(expected, list) or any(
@@ -136,7 +198,8 @@ def update_zen_workspaces(
     ):
         raise ValueError("expected must be the workspace list the page rendered")
 
-    result: list[dict] = []
+    saved: list[dict] = []
+    row_errors: list[str] = []
 
     def edit(text: str) -> str:
         current = _workspaces(text)
@@ -146,10 +209,20 @@ def update_zen_workspaces(
         if problems:
             raise ValueError("; ".join(problems[:3]))
         # Allow edits to a longer hand-written list without letting it grow.
-        result[:] = _checked_workspaces(entries, max(MAX_WORKSPACES, len(current)))
+        checked, errors = _plan_workspaces(
+            entries, expected, max(MAX_WORKSPACES, len(current))
+        )
+        if errors and not partial:
+            raise ValueError("; ".join(errors[:3]))
+        saved[:] = checked
+        row_errors[:] = errors
         lines, newline = split_lines(text)
-        kept = [line for line in lines if not _NUMBERED_KEY.fullmatch(secret_assignment_key(line) or "")]
-        for item in result:
+        kept = [
+            line
+            for line in lines
+            if not _NUMBERED_KEY.fullmatch(secret_assignment_key(line) or "")
+        ]
+        for item in saved:
             index = item["index"]
             kept.append(f"WORKSPACE_ID_{index}={item['workspaceId']}")
             if item["title"]:
@@ -157,4 +230,21 @@ def update_zen_workspaces(
         return join_lines(kept, newline)
 
     edit_secret_file(config_path or ZEN_CONFIG_PATH, edit)
-    return result
+    return saved, row_errors
+
+
+def update_zen_workspaces_report(
+    entries: object, expected: object, config_path: Path | None = None
+) -> tuple[list[dict], list[str]]:
+    """Save valid rows and return them with per-row validation errors."""
+    return _replace_workspaces(entries, expected, config_path, partial=True)
+
+
+def update_zen_workspaces(
+    entries: object, expected: object, config_path: Path | None = None
+) -> list[dict]:
+    """Replace all numbered selectors if every submitted row is valid."""
+    saved, errors = _replace_workspaces(entries, expected, config_path, partial=False)
+    if errors:  # Defensive: non-partial saves raise before writing.
+        raise ValueError("; ".join(errors[:3]))
+    return saved
