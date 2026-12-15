@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -23,6 +24,10 @@ from curl_cffi import requests
 import claude_accounts
 import common
 from claude_accounts import (
+    ClaudeAccountError,
+    ClaudeRefreshDeferred,
+    ClaudeRefreshRejected,
+    ClaudeRefreshTransient,
     account_titles as claude_account_titles,
     load_saved_accounts,
     workspace_ids as _claude_workspace_ids,
@@ -33,6 +38,7 @@ from common import (
     get_cached_or_fetch,
     parse_window_percent,
 )
+from providers.metrics import format_plan_value
 
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -45,6 +51,14 @@ BASE_HEADERS = {
     "anthropic-beta": OAUTH_BETA,
     "User-Agent": USER_AGENT,
 }
+OAUTH_TOKEN_URL = os.environ.get(
+    "CLAUDE_CODE_OAUTH_TOKEN_URL", "https://platform.claude.com/v1/oauth/token"
+)
+OAUTH_CLIENT_ID = os.environ.get(
+    "CLAUDE_CODE_OAUTH_CLIENT_ID", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+)
+CLAUDE_REFRESH_ATTEMPTS = 3
+CLAUDE_REFRESH_GRACE_SECONDS = 2.0
 
 CACHE_TTL = 120
 ERROR_TTL = 15
@@ -70,6 +84,31 @@ class _AccountFetch:
         self.done = threading.Event()
         self.outcome: tuple[str, object] | None = None
         self.thread: threading.Thread | None = None
+
+
+class _RefreshTracker:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self._idle = threading.Event()
+        self._idle.set()
+
+    def begin(self) -> None:
+        with self._lock:
+            self._active += 1
+            self._idle.clear()
+
+    def end(self) -> None:
+        with self._lock:
+            self._active -= 1
+            if self._active <= 0:
+                self._idle.set()
+
+    def wait(self, timeout: float) -> bool:
+        return self._idle.wait(max(0.0, timeout))
+
+
+_ACTIVE_REFRESHES = _RefreshTracker()
 
 
 class _SafeError(RuntimeError):
@@ -99,6 +138,74 @@ def _budget_timeout(deadline_at: float | None, default: float = 10.0) -> float:
     if remaining < 0.001:
         raise _AccountTimeout("timed out")
     return min(default, remaining)
+
+
+def _sleep_within_budget(deadline_at: float | None, seconds: float) -> None:
+    if deadline_at is not None:
+        remaining = deadline_at - time.monotonic()
+        if remaining <= 0:
+            raise _AccountTimeout("timed out")
+        if remaining <= seconds:
+            raise _AccountTimeout("timed out before a retry")
+    time.sleep(seconds)
+
+
+def _exchange_refresh_token(
+    refresh_token: str, timeout: float = 15
+) -> tuple[str, str, float]:
+    """Exchange a Claude refresh token using the CLI OAuth endpoint."""
+    form = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": OAUTH_CLIENT_ID,
+    }
+    try:
+        try:
+            response = requests.post(
+                OAUTH_TOKEN_URL,
+                data=form,
+                timeout=timeout,
+            )
+        except TypeError:
+            # A test double for the transport may only accept JSON data.
+            response = requests.post(
+                OAUTH_TOKEN_URL,
+                json=form,
+                timeout=timeout,
+            )
+    except Exception:
+        raise ClaudeRefreshTransient(
+            "Could not reach the Claude token refresh endpoint"
+        ) from None
+    status = getattr(response, "status_code", None)
+    if status != 200:
+        code = status if isinstance(status, int) else "unknown"
+        if status in (400, 401, 403):
+            raise ClaudeRefreshRejected(
+                f"Claude token refresh failed (HTTP {code}): the refresh token "
+                "was rejected. Sign in again with the CLI."
+            )
+        raise ClaudeRefreshTransient(f"Claude token refresh failed (HTTP {code})")
+    try:
+        payload = response.json()
+    except Exception:
+        raise ClaudeAccountError(
+            "Claude token refresh returned an invalid response"
+        ) from None
+    if not isinstance(payload, dict):
+        raise ClaudeAccountError("Claude token refresh returned an invalid response")
+    access = payload.get("access_token")
+    if not isinstance(access, str) or not access.strip():
+        raise ClaudeAccountError("Claude token refresh returned no access token")
+    rotated = payload.get("refresh_token")
+    refresh = rotated.strip() if isinstance(rotated, str) and rotated.strip() else ""
+    raw_lifetime = payload.get("expires_in", 28800)
+    if isinstance(raw_lifetime, bool) or not isinstance(raw_lifetime, (int, float)):
+        raise ClaudeAccountError("Claude token refresh returned an invalid lifetime")
+    lifetime = float(raw_lifetime)
+    if lifetime <= 0:
+        raise ClaudeAccountError("Claude token refresh returned an invalid lifetime")
+    return access.strip(), refresh, lifetime
 
 
 def redact_secret(text: object, secret: str = "") -> str:
@@ -331,16 +438,33 @@ def _check_usage_payload(usage_data: object) -> dict:
     return sanitized
 
 
-def _read_profile(home: Path) -> dict:
-    path = home / ".claude.json"
-    if path.is_symlink():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
-        return {}
-    account = data.get("oauthAccount") if isinstance(data, dict) else None
-    return account if isinstance(account, dict) else {}
+def _read_profile(home: Path, *, ambient: bool = False) -> dict:
+    candidates = []
+    if ambient:
+        default_home = Path.home() / ".claude"
+        try:
+            is_default = home.resolve() == default_home.resolve()
+        except OSError:
+            is_default = str(home) == str(default_home)
+        if is_default and not os.environ.get("CLAUDE_CONFIG_DIR", "").strip():
+            candidates.append(Path.home() / ".claude.json")
+            candidates.append(home / ".claude.json")
+        else:
+            candidates.append(home / ".claude.json")
+            candidates.append(Path.home() / ".claude.json")
+    else:
+        candidates.append(home / ".claude.json")
+    for path in candidates:
+        if path.is_symlink():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        account = data.get("oauthAccount") if isinstance(data, dict) else None
+        if isinstance(account, dict) and account:
+            return account
+    return {}
 
 
 def _extract_claude_identity(raw: dict) -> dict:
@@ -358,7 +482,8 @@ def _identity(
     digest: str = "",
 ) -> dict:
     home = Path(account.get("home") or account.get("path") or "")
-    profile = _read_profile(home)
+    is_ambient = bool(account.get("ambient")) or account.get("source") == "cli" or claude_accounts.is_ambient_home(home)
+    profile = _read_profile(home, ambient=is_ambient)
     credential = credential or {}
     secrets = [
         str(credential.get("accessToken") or ""),
@@ -368,14 +493,21 @@ def _identity(
     def clean(value: object) -> str:
         return common.redact_known_secret(str(value or ""), *secrets).strip()
 
+    configured_title = str(account.get("title") or "").strip()
     subscription = str(credential.get("subscriptionType") or "").strip()
-    plan = (
+    api_plan = (
         str(profile.get("planDisplayName") or "").strip()
         or subscription
-        or "Claude"
     )
+    if configured_title:
+        display_plan = configured_title
+    elif api_plan:
+        display_plan = format_plan_value(api_plan)
+    else:
+        display_plan = "Claude"
     return {
-        "plan": clean(title if title else plan),
+        "plan": clean(display_plan),
+        "account_title": clean(configured_title),
         "team_name": clean(
             profile.get("organizationName")
             or profile.get("organizationRole")
@@ -399,6 +531,71 @@ def _account_command(account: dict) -> str:
     if account.get("ambient"):
         return "claude auth login"
     return f"CLAUDE_CONFIG_DIR={home} claude auth login"
+
+
+def _refresh_claude_account(
+    account: dict, credential: dict, deadline_at: float | None
+) -> dict:
+    command = _account_command(account)
+    home = Path(account.get("home") or account.get("path") or "")
+    if (
+        account.get("read_only")
+        or account.get("ambient")
+        or claude_accounts.is_ambient_home(home)
+    ):
+        raise _FatalClaudeAuthError(
+            "Claude sign-in expired; sign in again with the CLI "
+            f"({command})"
+        )
+    if not str(credential.get("refreshToken") or "").strip():
+        raise _FatalClaudeAuthError(
+            "Claude sign-in expired and has no refresh token; sign in again with "
+            f"the CLI ({command})"
+        )
+    snapshot = {
+        **account,
+        "access_token": str(credential.get("accessToken") or ""),
+        "refresh_token": str(credential.get("refreshToken") or ""),
+        "read_only": False,
+        "ambient": False,
+    }
+    attempts = 0
+    while True:
+        _ACTIVE_REFRESHES.begin()
+        try:
+            updated = claude_accounts.refresh_saved_account(
+                snapshot,
+                lambda token: _exchange_refresh_token(
+                    token, timeout=_budget_timeout(deadline_at, 15.0)
+                ),
+                deadline=deadline_at,
+            )
+        except ClaudeRefreshTransient as error:
+            if attempts >= CLAUDE_REFRESH_ATTEMPTS - 1:
+                raise _FatalClaudeAuthError(
+                    f"{error}. Sign in again with the CLI ({command})."
+                ) from None
+            attempts += 1
+            _sleep_within_budget(deadline_at, attempts)
+            continue
+        except ClaudeRefreshDeferred as error:
+            raise _AccountTimeout(str(error)) from None
+        except ClaudeAccountError as error:
+            message = str(error)
+            if "sign in again" not in message:
+                message = f"{message}. Sign in again with the CLI ({command})"
+            raise _FatalClaudeAuthError(message) from None
+        except Exception:
+            raise _FatalClaudeAuthError("Claude token refresh failed") from None
+        finally:
+            _ACTIVE_REFRESHES.end()
+        break
+    if updated is None:
+        raise _FatalClaudeAuthError(
+            "The Claude account changed or was removed while its token was "
+            "being refreshed."
+        )
+    return updated
 
 
 def _fetch_claude_account_usage(
@@ -428,13 +625,27 @@ def _fetch_claude_account_usage(
             f"({_account_command(account)})"
         )
     access_token = access_token.strip()
+    refreshed = False
     expires_at = credential.get("expiresAt")
     if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
-        if 0 < expires_at <= time.time() * 1000:
-            raise _FatalClaudeAuthError(
-                "Claude sign-in expired; sign in again with the CLI "
-                f"({_account_command(account)})"
-            )
+        if 0 < expires_at <= time.time() * 1000 + 60_000:
+            if (
+                account.get("read_only")
+                or account.get("ambient")
+                or claude_accounts.is_ambient_home(home)
+            ):
+                raise _FatalClaudeAuthError(
+                    "Claude sign-in expired; sign in again with the CLI "
+                    f"({_account_command(account)})"
+                )
+            credential = _refresh_claude_account(account, credential, deadline_at)
+            refreshed = True
+            access_token = str(credential.get("accessToken") or "").strip()
+            if not access_token:
+                raise _FatalClaudeAuthError(
+                    "Claude token refresh returned no usable access token; sign in "
+                    f"again with the CLI ({_account_command(account)})"
+                )
     scopes = credential.get("scopes")
     if isinstance(scopes, str):
         scopes = scopes.split()
@@ -445,57 +656,87 @@ def _fetch_claude_account_usage(
             "Claude sign-in is missing the user:profile scope; sign in again "
             f"with the CLI ({_account_command(account)})"
         )
-    digest = str(credential.get("_digest") or "")
-    headers = {
-        **BASE_HEADERS,
-        "Authorization": f"Bearer {access_token}",
-    }
-    try:
-        http = requests.Session()
-    except Exception:
-        raise _SafeError("Claude usage request failed (network error)") from None
-    try:
-        response = http.get(
-            USAGE_URL,
-            headers=headers,
-            timeout=_budget_timeout(deadline_at),
-        )
-    except _AccountTimeout:
-        raise
-    except Exception as error:
-        status = getattr(getattr(error, "response", None), "status_code", None)
-        if isinstance(status, int):
-            raise _SafeError(f"HTTP {status} from Claude usage endpoint") from None
-        name = type(error).__name__.lower()
-        if "timeout" in name:
-            raise _SafeError("Claude usage request timed out") from None
-        raise _SafeError("Claude usage request failed (network error)") from None
-    status = getattr(response, "status_code", None)
-    if status == 401:
-        raise _FatalClaudeAuthError(
-            "401 Unauthorized from Claude usage endpoint; sign in again with "
-            f"the CLI ({_account_command(account)})"
-        )
-    if status == 403:
-        raise _FatalClaudeAuthError(
-            "403 Forbidden from Claude usage endpoint; the sign-in may lack "
-            "the user:profile scope or is not allowed; sign in again with the "
-            f"CLI ({_account_command(account)})"
-        )
-    if status == 429:
-        raise _SafeError("429 Rate limited by Claude usage endpoint")
-    if status != 200:
-        code = status if isinstance(status, int) else "unknown"
-        raise _SafeError(f"HTTP {code} from Claude usage endpoint")
-    try:
-        payload = response.json()
-    except Exception:
-        raise _SafeError("Claude usage returned an invalid response") from None
-    payload = _check_usage_payload(payload)
-    payload = _clean_claude_payload(payload)
-    secrets = [access_token, str(credential.get("refreshToken") or "")]
-    payload = common.redact_known_secret_json(payload, *secrets)
-    return payload, credential
+    while True:
+        digest = str(credential.get("_digest") or "")
+        headers = {
+            **BASE_HEADERS,
+            "Authorization": f"Bearer {access_token}",
+        }
+        try:
+            http = requests.Session()
+        except Exception:
+            raise _SafeError("Claude usage request failed (network error)") from None
+        try:
+            response = http.get(
+                USAGE_URL,
+                headers=headers,
+                timeout=_budget_timeout(deadline_at),
+            )
+        except _AccountTimeout:
+            raise
+        except Exception as error:
+            status = getattr(getattr(error, "response", None), "status_code", None)
+            if isinstance(status, int):
+                raise _SafeError(f"HTTP {status} from Claude usage endpoint") from None
+            name = type(error).__name__.lower()
+            if "timeout" in name:
+                raise _SafeError("Claude usage request timed out") from None
+            raise _SafeError("Claude usage request failed (network error)") from None
+        status = getattr(response, "status_code", None)
+        if status == 401:
+            if (
+                account.get("read_only")
+                or account.get("ambient")
+                or claude_accounts.is_ambient_home(home)
+            ):
+                raise _FatalClaudeAuthError(
+                    "401 Unauthorized from Claude usage endpoint; sign in again with "
+                    f"the CLI ({_account_command(account)})"
+                )
+            if refreshed:
+                raise _FatalClaudeAuthError(
+                    "401 Unauthorized after a token refresh: the new access token "
+                    "was rejected too. Sign in again with the CLI "
+                    f"({_account_command(account)})"
+                )
+            if not str(credential.get("refreshToken") or "").strip():
+                raise _FatalClaudeAuthError(
+                    "401 Unauthorized from Claude usage endpoint: no refresh token "
+                    "is saved. Sign in again with the CLI "
+                    f"({_account_command(account)})"
+                )
+            credential = _refresh_claude_account(account, credential, deadline_at)
+            refreshed = True
+            access_token = str(credential.get("accessToken") or "").strip()
+            if not access_token:
+                raise _FatalClaudeAuthError(
+                    "Claude token refresh returned no usable access token; sign in "
+                    f"again with the CLI ({_account_command(account)})"
+                )
+            continue
+        if status == 403:
+            raise _FatalClaudeAuthError(
+                "403 Forbidden from Claude usage endpoint; the sign-in may lack "
+                "the user:profile scope or is not allowed; sign in again with the "
+                f"CLI ({_account_command(account)})"
+            )
+        if status == 429:
+            raise _SafeError("429 Rate limited by Claude usage endpoint")
+        if status != 200:
+            code = status if isinstance(status, int) else "unknown"
+            raise _SafeError(f"HTTP {code} from Claude usage endpoint")
+        try:
+            payload = response.json()
+        except Exception:
+            raise _SafeError("Claude usage returned an invalid response") from None
+        payload = _check_usage_payload(payload)
+        payload = _clean_claude_payload(payload)
+        secrets = [
+            access_token,
+            str(credential.get("refreshToken") or ""),
+        ]
+        payload = common.redact_known_secret_json(payload, *secrets)
+        return payload, credential
 
 
 def _fetch_session_account_usage(
@@ -571,7 +812,7 @@ def _cache_identity(account: dict, title: str, workspace_id: str) -> dict[str, s
         credential = None
     return {
         "workspaceId": workspace_id,
-        "title": str(title or ""),
+        "title": str(account.get("title") or "").strip(),
         "digest": str((credential or {}).get("_digest") or ""),
     }
 
@@ -584,7 +825,12 @@ def _cache_matches(data: object, expected: list[tuple[str, str, str]]) -> bool:
         identity = item.get("identity") if isinstance(item, dict) else None
         if not isinstance(identity, dict):
             return False
-        if identity.get("plan") != title:
+        item_title = (
+            identity.get("account_title")
+            if "account_title" in identity
+            else identity.get("plan")
+        )
+        if str(item_title or "") != str(title or ""):
             return False
         if str(identity.get("workspace_id") or "") != workspace_id:
             return False
@@ -719,6 +965,7 @@ def _fetch_session_usages_uncached(
         remaining = max(0.0, deadline_at - time.monotonic())
         if fetch.done.wait(remaining) and fetch.outcome is not None:
             outcomes[index] = fetch.outcome
+    _ACTIVE_REFRESHES.wait(CLAUDE_REFRESH_GRACE_SECONDS)
 
     usages: list[dict] = []
     for index, (account, title, workspace_id) in enumerate(entries):
@@ -742,17 +989,26 @@ def _fetch_session_usages_uncached(
 
 
 def _account_cache_name(account: dict, title: str, workspace_id: str) -> str:
-    identity = _cache_identity(account, title, workspace_id)
-    material = json.dumps(
-        [
-            "claude",
-            identity["workspaceId"],
-            identity["title"],
-            account.get("home") or account.get("path") or "",
-        ],
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return "claude-home-" + hashlib.sha256(material).hexdigest()[:24]
+    return claude_accounts.account_cache_name(account, title, workspace_id)
+
+
+def _clean_account_caches(accounts: list[dict], titles: list[str], workspace_ids: list[str]) -> None:
+    keep = {
+        _account_cache_name(account, title, workspace_id)
+        for account, title, workspace_id in zip(accounts, titles, workspace_ids)
+    }
+    try:
+        for pattern in ("claude-home-*.json", "claude-home-*.updating"):
+            for path in common.CACHE_DIR.glob(pattern):
+                name = path.name
+                stem = name[: -len(".updating")] if name.endswith(".updating") else path.stem
+                if stem not in keep:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
 
 
 def _get_session_usages(accounts: list[dict]) -> list[dict]:
@@ -767,6 +1023,7 @@ def _get_session_usages(accounts: list[dict]) -> list[dict]:
     wait_until = time.monotonic() + deadline_seconds / 2
     titles = claude_account_titles(accounts)
     workspace_ids = _claude_workspace_ids(accounts)
+    _clean_account_caches(accounts, titles, workspace_ids)
     entries = list(zip(accounts, titles, workspace_ids))
     results: list[object] = [None] * len(entries)
 
@@ -785,7 +1042,11 @@ def _get_session_usages(accounts: list[dict]) -> list[dict]:
             fetched_identity[:] = [
                 {
                     "workspaceId": str((item.get("identity") or {}).get("workspace_id") or ""),
-                    "title": str((item.get("identity") or {}).get("plan") or ""),
+                    "title": str(
+                        (item.get("identity") or {}).get("account_title")
+                        if "account_title" in (item.get("identity") or {})
+                        else (item.get("identity") or {}).get("plan") or ""
+                    ),
                     "digest": str((item.get("identity") or {}).get("credential_digest") or ""),
                 }
                 for item in data
@@ -810,12 +1071,19 @@ def _get_session_usages(accounts: list[dict]) -> list[dict]:
                     policy_ttl=CACHE_TTL,
                     wait_timeout=max(0.0, wait_until - time.monotonic()),
                 )
-            results[index] = data[0] if isinstance(data, list) and data else _error_item(
-                "Claude usage returned an invalid response",
-                account,
-                title,
-                workspace_id,
-            )
+            if isinstance(data, list) and data:
+                item = data[0]
+                events = common.take_cache_events()
+                if isinstance(item, dict) and events:
+                    item = {**item, "_cache_event": events[-1]}
+                results[index] = item
+            else:
+                results[index] = _error_item(
+                    "Claude usage returned an invalid response",
+                    account,
+                    title,
+                    workspace_id,
+                )
         except Exception as error:
             results[index] = _error_item(error, account, title, workspace_id)
 

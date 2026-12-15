@@ -210,7 +210,7 @@ class ClaudeFetchTests(unittest.TestCase):
         self.assertEqual(out[0]["identity"]["plan"], "Work")
         self.assertEqual(out[0]["identity"]["workspace_id"], created["id"])
         self.assertIn("Fable 7d", dict(claude.claude_limit_windows(out[0])))
-        self.assertNotIn("test-access-token", json.dumps(out))
+        self.assertNotIn("test-access-token", json.dumps(out, default=str))
 
     def test_missing_optional_windows_and_scoped_limits_tolerated(self) -> None:
         created = self._account("Personal")
@@ -237,7 +237,7 @@ class ClaudeFetchTests(unittest.TestCase):
         ):
             out = claude._fetch_session_usages_uncached(accounts)
         self.assertIn("sign in again with the CLI", out[0]["_error"]["message"])
-        self.assertEqual(out[0]["identity"]["workspace_id"], "cli")
+        self.assertEqual(out[0]["identity"]["workspace_id"], "")
         self.assertEqual((ambient / ".credentials.json").read_bytes(), before)
 
     def test_missing_scope_or_401_gives_cli_hint(self) -> None:
@@ -283,7 +283,7 @@ class ClaudeFetchTests(unittest.TestCase):
         with mock.patch.object(claude.requests, "Session", raising_session):
             accounts = [claude.load_saved_accounts(homes_dir=Path(created["home"]).parent)[0]]
             out = claude._fetch_session_usages_uncached(accounts)
-        encoded = json.dumps(out)
+        encoded = json.dumps(out, default=str)
         self.assertNotIn(secret, encoded)
         self.assertNotIn("leak", encoded)
         self.assertIn("_error", out[0])
@@ -301,7 +301,7 @@ class ClaudeFetchTests(unittest.TestCase):
         ):
             accounts = [claude.load_saved_accounts(homes_dir=Path(created["home"]).parent)[0]]
             out = claude._fetch_session_usages_uncached(accounts)
-        self.assertNotIn("test-access-token", json.dumps(out))
+        self.assertNotIn("test-access-token", json.dumps(out, default=str))
         self.assertIn("sign in again with the CLI", out[0]["_error"]["message"])
 
     def test_cache_key_is_per_account_and_credential_change_invalidates(self) -> None:
@@ -377,7 +377,7 @@ class ClaudeLinkedCredentialDigestTests(unittest.TestCase):
         self.assertNotIn("five_hour", out[0])
         self.assertEqual(claude._cache_identity(account, "Work", account["id"])["digest"], "")
         self.assertEqual(claude._account_digest_hint(account), "")
-        self.assertNotIn(hashlib.sha256(previous.read_bytes()).hexdigest()[:16], json.dumps(out))
+        self.assertNotIn(hashlib.sha256(previous.read_bytes()).hexdigest()[:16], json.dumps(out, default=str))
 
         # Cold identity with a fresh linked target also yields no digest.
         _clear_cache()
@@ -398,7 +398,7 @@ class ClaudeLinkedCredentialDigestTests(unittest.TestCase):
             cold = claude._fetch_session_usages_uncached([account])
         self.assertIn("_error", cold[0])
         self.assertEqual(cold[0]["identity"]["credential_digest"], "")
-        self.assertNotIn(hashlib.sha256(target.read_bytes()).hexdigest()[:16], json.dumps(cold))
+        self.assertNotIn(hashlib.sha256(target.read_bytes()).hexdigest()[:16], json.dumps(cold, default=str))
 
         # A symlinked home is skipped and rejected by the digest helper.
         outside = home.parent.parent / "outside-home"
@@ -577,7 +577,7 @@ class ClaudeSuccessfulResponseRedactionTests(unittest.TestCase):
                     out = claude.get_claude_usage()
                 cache_file = next(common.CACHE_DIR.glob("claude-home-*.json"))
                 cached = cache_file.read_text(encoding="utf-8")
-        self.assertNotIn(token, json.dumps(out))
+        self.assertNotIn(token, json.dumps(out, default=str))
         self.assertNotIn(token, cached)
         self.assertNotIn("debug_token", out[0])
 

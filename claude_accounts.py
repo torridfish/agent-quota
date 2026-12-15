@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+import secrets
 import time
 from pathlib import Path
 
 import cli_accounts
+import toml_edit
 from cli_accounts import (
     MAX_ACCOUNTS,
     account_ids as _account_ids,
@@ -30,6 +33,7 @@ from cli_accounts import (
     layout_accounts as _layout_accounts,
 )
 from go_accounts import check_title, key_fingerprint
+from toml_edit import atomic_write_text, check_secret_value, file_lock
 
 
 CLAUDE_CONFIG_PATH = Path("~/.config/agent-quota/claude.conf").expanduser()
@@ -57,10 +61,33 @@ def homes_dir_default() -> Path:
 
 
 def ambient_dir_default() -> Path:
+    override = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
     path = Path(AMBIENT_CLAUDE_DIR)
     if path == _DEFAULT_AMBIENT_CLAUDE_DIR:
         return Path.home() / ".claude"
     return path
+
+REFRESH_RESERVE_SECONDS = 16.0
+REFRESH_GUARD_SECONDS = 30.0
+
+
+class ClaudeAccountError(Exception):
+    """A controlled, user-facing Claude credential error."""
+
+
+class ClaudeRefreshDeferred(ClaudeAccountError):
+    """The refresh was not started because the deadline was too near or busy."""
+
+
+class ClaudeRefreshTransient(ClaudeAccountError):
+    """The OAuth exchange failed transiently."""
+
+
+class ClaudeRefreshRejected(ClaudeAccountError):
+    """The OAuth exchange definitively rejected the refresh token."""
+
 
 # Legacy claude.conf spellings, kept only for one-release migration parsing.
 ACCOUNT_KEY_RE = re.compile(r"^CLAUDE_SESSION_KEY(?:_([1-9]\d*))?$")
@@ -126,9 +153,13 @@ def account_titles(accounts: list[dict]) -> list[str]:
 def workspace_ids(accounts: list[dict]) -> list[str]:
     """Immutable layout card ids from each account directory.
 
-    A single ambient user CLI account (``~/.claude``, read-only) keeps the
-    historical bare workspace id so its existing layout card stays valid.
+    A single ambient user CLI account (``~/.claude``, read-only) maps to the
+    empty workspace id, which is the historical bare provider card id.
     """
+    if len(accounts) == 1 and (
+        accounts[0].get("ambient") or accounts[0].get("source") == "cli"
+    ):
+        return [""]
     ids: list[str] = []
     seen: set[str] = set()
     for account in accounts:
@@ -182,6 +213,7 @@ def update_claude_accounts(
         legacy_parser=accounts_from_values,
         provider="claude",
     )
+    clean_account_caches(homes)
     return result
 
 
@@ -203,6 +235,7 @@ def save_claude_accounts(
         provider="claude",
         expected=expected,
     )
+    clean_account_caches(homes)
 
 
 def create_claude_account(
@@ -292,6 +325,321 @@ def _safe_credentials_path(home: Path | str) -> Path:
             except OSError:
                 pass
     return path
+
+
+def account_cache_name(account: dict, title: str, workspace_id: str) -> str:
+    material = json.dumps(
+        [
+            "claude",
+            str(workspace_id or ""),
+            str(title or ""),
+            str(account.get("home") or account.get("path") or ""),
+        ],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "claude-home-" + hashlib.sha256(material).hexdigest()[:24]
+
+
+def clean_account_caches(homes_dir: Path | None = None) -> None:
+    """Delete Claude account cache files that no saved account owns."""
+    try:
+        import common
+    except Exception:
+        return
+    homes = Path(homes_dir) if homes_dir is not None else homes_dir_default()
+    accounts = cli_accounts.load_accounts(homes)
+    titles = account_titles(accounts)
+    ids = workspace_ids(accounts)
+    keep = {
+        account_cache_name(account, title, workspace_id)
+        for account, title, workspace_id in zip(accounts, titles, ids)
+    }
+    cache_dir = Path(common.CACHE_DIR)
+    try:
+        for pattern in ("claude-home-*.json", "claude-home-*.updating"):
+            for path in cache_dir.glob(pattern):
+                name = path.name
+                if name.endswith(".updating"):
+                    stem = name[: -len(".updating")]
+                else:
+                    stem = path.stem
+                if stem not in keep:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
+def is_ambient_home(home: Path | str) -> bool:
+    try:
+        return Path(home).resolve() == ambient_dir_default().resolve()
+    except OSError:
+        return str(home) == str(ambient_dir_default())
+
+
+def _identity_snapshot(home: Path, account: dict) -> tuple[str, str] | None:
+    try:
+        _safe_credentials_path(home)
+    except ValueError:
+        return None
+    meta = cli_accounts.read_metadata(home)
+    if not meta:
+        return None
+    stored_id = str(meta.get("id") or "").strip()
+    if not stored_id:
+        return None
+    stored_card = str(meta.get("card_id") or "").strip()
+    claimed_id = str(account.get("id") or "").strip()
+    if claimed_id and claimed_id != stored_id:
+        return None
+    claimed_card = str(account.get("card_id") or "").strip()
+    if claimed_card and claimed_card != stored_card:
+        return None
+    return stored_id, stored_card
+
+
+def _reservations_dir() -> Path:
+    directory = toml_edit.lock_dir().parent / "refresh-reservations"
+    if directory.is_symlink():
+        raise ClaudeAccountError("the Claude refresh reservation directory is a symbolic link")
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    return directory
+
+
+def _reservation_path(refresh_token: str) -> Path:
+    return _reservations_dir() / f"claude-{key_fingerprint(refresh_token)}.json"
+
+
+def _pid_alive(pid: object) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _reservation_active(path: Path) -> bool:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    try:
+        started = float(data.get("started", 0))
+    except (TypeError, ValueError):
+        return False
+    if time.time() - started > REFRESH_GUARD_SECONDS:
+        return False
+    return _pid_alive(data.get("pid"))
+
+
+def _acquire_reservation(refresh_token: str) -> tuple[Path, str]:
+    path = _reservation_path(refresh_token)
+    owner = secrets.token_hex(8)
+    with file_lock(path):
+        if path.is_symlink():
+            raise ClaudeAccountError("the Claude refresh reservation is a symbolic link")
+        if path.exists():
+            if _reservation_active(path):
+                raise ClaudeRefreshDeferred(
+                    "Claude token refresh is already in progress for this token"
+                )
+            try:
+                path.unlink()
+            except OSError:
+                raise ClaudeAccountError(
+                    "the Claude refresh reservation could not be cleared"
+                ) from None
+        try:
+            atomic_write_text(
+                path,
+                json.dumps(
+                    {"pid": os.getpid(), "started": time.time(), "owner": owner},
+                    sort_keys=True,
+                )
+                + "\n",
+                0o600,
+            )
+        except OSError:
+            raise ClaudeAccountError(
+                "the Claude refresh reservation could not be saved"
+            ) from None
+    return path, owner
+
+
+def _release_reservation(path: Path, owner: str) -> None:
+    try:
+        with file_lock(path):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                return
+            if isinstance(data, dict) and data.get("owner") == owner:
+                path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def refresh_saved_account(
+    account: dict, exchange, *, deadline: float | None = None
+) -> dict | None:
+    """Refresh one owned Claude directory's OAuth credential safely.
+
+    ``exchange(refresh_token)`` returns ``(access_token, refresh_token_or_blank,
+    expires_in_seconds)``.  The exchange runs after a shared refresh-token
+    reservation is acquired and while the credentials file lock is held, so
+    two owner directories cannot spend one refresh token concurrently.  The
+    rotated credential is written only when the immutable account metadata and
+    the credential file bytes still match the snapshot that started it.
+    """
+    home = Path(account.get("home") or account.get("path") or "")
+    try:
+        path = _safe_credentials_path(home)
+    except ValueError as error:
+        raise ClaudeAccountError(str(error)) from None
+    if account.get("read_only") or account.get("ambient") or is_ambient_home(home):
+        raise ClaudeAccountError(
+            "the user's own Claude sign-in is read-only; sign in again with the CLI"
+        )
+    expected_identity = _identity_snapshot(home, account)
+    if expected_identity is None:
+        return None
+    result: dict = {"account": None}
+    try:
+        with file_lock(path):
+            try:
+                raw_bytes = path.read_bytes()
+            except FileNotFoundError:
+                return None
+            except OSError:
+                raise ClaudeAccountError(
+                    "the Claude credential file could not be read for refresh"
+                ) from None
+            try:
+                data = json.loads(raw_bytes.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                raise ClaudeAccountError(
+                    "the Claude credential file is invalid JSON"
+                ) from None
+            if not isinstance(data, dict):
+                raise ClaudeAccountError("the Claude credential file is invalid")
+            current = read_credentials(home)
+            requested_access = str(
+                account.get("access_token") or account.get("accessToken") or ""
+            )
+            requested_refresh = str(
+                account.get("refresh_token") or account.get("refreshToken") or ""
+            )
+            current_access = str(current.get("accessToken") or "")
+            current_refresh = str(current.get("refreshToken") or "")
+            if requested_refresh and current_refresh != requested_refresh:
+                result["account"] = current
+                return current
+            if requested_access and current_access != requested_access and not requested_refresh:
+                result["account"] = current
+                return current
+            if not current_refresh:
+                raise ClaudeAccountError(
+                    "Claude credential has no refresh token; sign in again with the CLI"
+                )
+            if deadline is not None and deadline - time.monotonic() < REFRESH_RESERVE_SECONDS:
+                raise ClaudeRefreshDeferred(
+                    "Claude account refresh was deferred because the fetch deadline was reached"
+                )
+            reservation_path, reservation_owner = _acquire_reservation(current_refresh)
+            try:
+                try:
+                    exchanged = exchange(current_refresh)
+                    if isinstance(exchanged, (tuple, list)) and len(exchanged) == 2:
+                        new_access, new_refresh = exchanged
+                        expires_in = 28800.0
+                    else:
+                        new_access, new_refresh, expires_in = exchanged
+                except ClaudeAccountError:
+                    raise
+                except Exception:
+                    raise ClaudeAccountError("Claude token refresh failed") from None
+                if not isinstance(new_access, str) or not new_access.strip():
+                    raise ClaudeAccountError(
+                        "Claude token refresh returned no access token"
+                    )
+                new_access = new_access.strip()
+                new_refresh_value = (
+                    new_refresh.strip()
+                    if isinstance(new_refresh, str) and new_refresh.strip()
+                    else current_refresh
+                )
+                if isinstance(expires_in, bool) or not isinstance(
+                    expires_in, (int, float)
+                ) or not math.isfinite(float(expires_in)) or expires_in <= 0:
+                    raise ClaudeAccountError(
+                        "Claude token refresh returned an invalid lifetime"
+                    )
+                try:
+                    check_secret_value(new_access)
+                    check_secret_value(new_refresh_value)
+                except ValueError:
+                    raise ClaudeAccountError(
+                        "the refreshed Claude credentials could not be saved"
+                    ) from None
+                if _identity_snapshot(Path(home), account) != expected_identity:
+                    return None
+                try:
+                    if path.read_bytes() != raw_bytes:
+                        try:
+                            latest = read_credentials(home)
+                        except ValueError:
+                            latest = current
+                        result["account"] = latest
+                        return latest
+                except OSError:
+                    return None
+                oauth = data.get("claudeAiOauth")
+                if not isinstance(oauth, dict):
+                    raise ClaudeAccountError(
+                        "the Claude credential file has no Claude OAuth sign-in"
+                    )
+                oauth = dict(oauth)
+                oauth["accessToken"] = new_access
+                oauth["refreshToken"] = new_refresh_value
+                oauth["expiresAt"] = int(
+                    time.time() * 1000 + float(expires_in) * 1000
+                )
+                data["claudeAiOauth"] = oauth
+                try:
+                    atomic_write_text(
+                        path,
+                        json.dumps(data, indent=2) + "\n",
+                        0o600,
+                    )
+                except OSError:
+                    raise ClaudeAccountError(
+                        "the Claude credential file could not be written after the refresh"
+                    ) from None
+                updated = read_credentials(home)
+                result["account"] = updated
+            finally:
+                _release_reservation(reservation_path, reservation_owner)
+    except ClaudeAccountError:
+        raise
+    except (OSError, ValueError):
+        raise ClaudeAccountError(
+            "the Claude credential file could not be updated after the refresh"
+        ) from None
+    return result["account"]
 
 
 def read_credentials(home: Path | str) -> dict:
