@@ -1,5 +1,6 @@
 """Claude per-account CLI config directories: migration, fetch, caching, safety."""
 
+import hashlib
 import json
 import os
 import tempfile
@@ -337,6 +338,86 @@ class ClaudeFetchTests(unittest.TestCase):
             _write_creds(Path(a["home"]), accessToken="new-token")
             changed = claude._cache_identity(accounts[0], titles[0], ids[0])
             self.assertNotEqual(changed["digest"], identity["digest"])
+
+
+class ClaudeLinkedCredentialDigestTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _clear_cache()
+        import shutil
+        for target in (
+            claude_accounts.CLAUDE_HOMES_DIR,
+            claude_accounts.CLAUDE_CONFIG_PATH,
+            claude_accounts.AMBIENT_CLAUDE_DIR,
+        ):
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            elif target.exists():
+                target.unlink(missing_ok=True)
+
+    def test_linked_credential_cannot_reuse_warm_cache_or_expose_digest(self) -> None:
+        created = claude_accounts.create_claude_account("Work")
+        home = Path(created["home"])
+        _write_creds(home)
+        account = claude_accounts.load_saved_accounts()[0]
+        with mock.patch.object(
+            claude.requests, "Session",
+            lambda: FakeSession(lambda url, headers: FakeResponse(200, {"five_hour": {"utilization": 32}})),
+        ):
+            warm = claude.get_claude_usage()
+        self.assertEqual(warm[0]["five_hour"]["utilization"], 32)
+        previous = home.parent.parent / "previous-creds.json"
+        previous.write_bytes((home / ".credentials.json").read_bytes())
+        (home / ".credentials.json").unlink()
+        (home / ".credentials.json").symlink_to(previous)
+        with mock.patch.object(
+            claude.requests, "Session", side_effect=AssertionError("must not use HTTP")
+        ):
+            out = claude.get_claude_usage()
+        self.assertIn("_error", out[0])
+        self.assertNotIn("five_hour", out[0])
+        self.assertEqual(claude._cache_identity(account, "Work", account["id"])["digest"], "")
+        self.assertEqual(claude._account_digest_hint(account), "")
+        self.assertNotIn(hashlib.sha256(previous.read_bytes()).hexdigest()[:16], json.dumps(out))
+
+        # Cold identity with a fresh linked target also yields no digest.
+        _clear_cache()
+        target = home.parent.parent / "unique-creds.json"
+        target.write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "unique-target-token",
+            "refreshToken": "unique-target-refresh",
+            "expiresAt": int(time.time() * 1000) + 3600000,
+            "scopes": ["user:profile"],
+        }}), encoding="utf-8")
+        (home / ".credentials.json").unlink()
+        (home / ".credentials.json").symlink_to(target)
+        self.assertEqual(claude._cache_identity(account, "Work", account["id"])["digest"], "")
+        self.assertEqual(claude._account_digest_hint(account), "")
+        with mock.patch.object(
+            claude.requests, "Session", side_effect=AssertionError("must not use HTTP")
+        ):
+            cold = claude._fetch_session_usages_uncached([account])
+        self.assertIn("_error", cold[0])
+        self.assertEqual(cold[0]["identity"]["credential_digest"], "")
+        self.assertNotIn(hashlib.sha256(target.read_bytes()).hexdigest()[:16], json.dumps(cold))
+
+        # A symlinked home is skipped and rejected by the digest helper.
+        outside = home.parent.parent / "outside-home"
+        outside.mkdir()
+        _write_creds(outside)
+        linked_home = claude_accounts.CLAUDE_HOMES_DIR / "linked-home"
+        linked_home.symlink_to(outside, target_is_directory=True)
+        self.assertNotIn(
+            "linked-home", [item["id"] for item in claude_accounts.load_saved_accounts()]
+        )
+        linked_account = {"id": "linked-home", "home": str(linked_home), "path": str(linked_home), "title": "Linked"}
+        self.assertEqual(claude._cache_identity(linked_account, "Linked", "linked-home")["digest"], "")
+        self.assertEqual(claude._account_digest_hint(linked_account), "")
+        with mock.patch.object(
+            claude.requests, "Session", side_effect=AssertionError("must not use HTTP")
+        ):
+            failed = claude._fetch_session_usages_uncached([linked_account])
+        self.assertIn("_error", failed[0])
+        self.assertEqual(failed[0]["identity"]["credential_digest"], "")
 
 
 class ClaudeStatusTests(unittest.TestCase):

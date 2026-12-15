@@ -1,6 +1,7 @@
 """Codex per-account CLI config directories: migration, auth modes, refresh, safety."""
 
 import base64
+import hashlib
 import json
 import multiprocessing
 import os
@@ -710,6 +711,130 @@ class CodexFindingsRegressionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symbolic link"):
             codex_accounts.cli_accounts.write_metadata(homes / "linked", {"title": "x"}, root=homes)
         self.assertFalse((ambient / "account.json").exists())
+
+    def test_refresh_refuses_when_metadata_is_removed_during_exchange(self) -> None:
+        accounts = self._make_accounts(1, access="old-access", refresh="shared-refresh")
+        account = dict(accounts[0], access_token="old-access", refresh_token="shared-refresh")
+        home = Path(account["home"])
+        before = (home / "auth.json").read_bytes()
+
+        def exchange(token):
+            (home / "account.json").unlink()
+            return "fresh", "rotated"
+
+        result = codex_accounts.refresh_saved_account(account, exchange)
+        self.assertIsNone(result)
+        self.assertEqual((home / "auth.json").read_bytes(), before)
+
+    def test_nested_unrecognized_response_fields_are_dropped_from_cache(self) -> None:
+        accounts = self._make_accounts(1, access="active-access", refresh="active-refresh")
+        payload = {
+            "plan_type": "plus",
+            "email": "user@example.com",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 5,
+                    "limit_window_seconds": 18000,
+                    "debug": "unrelated-synthetic-secret",
+                },
+                "secondary_window": {
+                    "used_percent": 6,
+                    "limit_window_seconds": 604800,
+                    "debug": "unrelated-synthetic-secret-2",
+                },
+                "debug": "unrelated-synthetic-secret-3",
+            },
+            "credits": {"has_credits": True, "balance": "3", "debug": "unrelated-synthetic-secret-4"},
+            "spend_control": {
+                "individual_limit": {
+                    "limit": "10", "remaining": "5", "remaining_percent": 50,
+                    "debug": "unrelated-synthetic-secret-5",
+                },
+                "debug": "unrelated-synthetic-secret-6",
+            },
+            "additional_rate_limits": [{
+                "limit_name": "Codex",
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 1,
+                        "debug": "unrelated-synthetic-secret-7",
+                    }
+                },
+                "debug": "unrelated-synthetic-secret-8",
+            }],
+        }
+        with mock.patch.object(
+            codex.requests, "Session",
+            lambda: FakeSession(lambda url, headers: FakeResponse(200, payload)),
+        ):
+            out = codex.get_codex_account_usages(accounts)
+        cache_text = "".join(
+            path.read_text(encoding="utf-8") for path in common.CACHE_DIR.glob("codex-home-*.json")
+        )
+        encoded = json.dumps(out) + cache_text
+        self.assertNotIn("unrelated-synthetic-secret", encoded)
+        self.assertEqual(out[0]["rate_limit"]["primary_window"]["used_percent"], 5)
+        self.assertEqual(out[0]["plan_type"], "plus")
+
+    def test_linked_credential_and_home_are_rejected_for_cache_identity(self) -> None:
+        accounts = self._make_accounts(1, access="cached-access", refresh="cached-refresh")
+        account = accounts[0]
+        home = Path(account["home"])
+        with mock.patch.object(
+            codex.requests, "Session",
+            lambda: FakeSession(lambda url, headers: FakeResponse(
+                200, {"plan_type": "plus", "rate_limit": {"primary_window": {"used_percent": 32}}}
+            )),
+        ):
+            warm = codex.get_codex_account_usages(accounts)
+        self.assertEqual(warm[0]["rate_limit"]["primary_window"]["used_percent"], 32)
+        previous = home.parent.parent / "previous-auth.json"
+        previous.write_bytes((home / "auth.json").read_bytes())
+        (home / "auth.json").unlink()
+        (home / "auth.json").symlink_to(previous)
+        with mock.patch.object(
+            codex.requests, "Session", side_effect=AssertionError("must not use HTTP")
+        ):
+            out = codex.get_codex_account_usages(accounts)
+        self.assertIn("_error", out[0])
+        self.assertNotIn("rate_limit", out[0])
+        self.assertEqual(codex._account_digest(account), "")
+        self.assertNotIn(hashlib.sha256(previous.read_bytes()).hexdigest()[:16], json.dumps(out))
+
+        # Cold identity: a fresh linked file must never expose its target hash.
+        _clear_cache()
+        target = home.parent.parent / "unique-target.json"
+        target.write_text(json.dumps(_oauth_auth(access="unique-target-token", refresh="unique-target-refresh")), encoding="utf-8")
+        (home / "auth.json").unlink()
+        (home / "auth.json").symlink_to(target)
+        self.assertEqual(codex._account_digest(account), "")
+        with mock.patch.object(
+            codex.requests, "Session", side_effect=AssertionError("must not use HTTP")
+        ):
+            cold = codex._fetch_codex_account_usages_uncached([account])
+        self.assertIn("_error", cold[0])
+        self.assertEqual(cold[0]["identity"]["credential_digest"], "")
+        self.assertNotIn(
+            hashlib.sha256(target.read_bytes()).hexdigest()[:16], json.dumps(cold)
+        )
+
+        # A symlinked home is skipped and cannot contribute an identity digest.
+        outside = home.parent.parent / "outside-home"
+        outside.mkdir()
+        _write_auth(outside, _oauth_auth(access="outside-token", refresh="outside-refresh"))
+        linked_home = codex_accounts.CODEX_HOMES_DIR / "linked-home"
+        linked_home.symlink_to(outside, target_is_directory=True)
+        self.assertNotIn(
+            "linked-home", [item["id"] for item in codex_accounts.load_saved_accounts()]
+        )
+        linked_account = {"id": "linked-home", "home": str(linked_home), "path": str(linked_home), "title": "Linked"}
+        self.assertEqual(codex._account_digest(linked_account), "")
+        with mock.patch.object(
+            codex.requests, "Session", side_effect=AssertionError("must not use HTTP")
+        ):
+            failed = codex._fetch_codex_account_usages_uncached([linked_account])
+        self.assertIn("_error", failed[0])
+        self.assertEqual(failed[0]["identity"]["credential_digest"], "")
 
     def test_past_deadline_and_retry_budget(self) -> None:
         accounts = self._make_accounts(1, access="old-access", refresh="refresh-token")
