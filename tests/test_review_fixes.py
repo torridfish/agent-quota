@@ -17,6 +17,12 @@ from providers.zen import (
     get_zen_balance,
     load_zen_config,
 )
+from tests.isolated_home import IsolatedHome
+
+
+_HOME = IsolatedHome()
+setUpModule = _HOME.start
+tearDownModule = _HOME.stop
 
 
 class ClaudeWindowTests(unittest.TestCase):

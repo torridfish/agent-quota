@@ -6,6 +6,12 @@ from unittest import mock
 import providers.go as go
 import go_accounts
 from agent_quota import Metric, _Provider, fetch_one
+from tests.isolated_home import IsolatedHome
+
+
+_HOME = IsolatedHome()
+setUpModule = _HOME.start
+tearDownModule = _HOME.stop
 
 
 def write_conf(path: Path, text: str) -> None:
