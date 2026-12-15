@@ -12,6 +12,12 @@ from unittest import mock
 import providers.claude as claude
 import providers.codex as codex
 import providers.zen as zen
+from tests.isolated_home import IsolatedHome
+
+
+_HOME = IsolatedHome()
+setUpModule = _HOME.start
+tearDownModule = _HOME.stop
 
 
 def warm_cache(store: dict):

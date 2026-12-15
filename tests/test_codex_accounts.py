@@ -12,6 +12,12 @@ from unittest import mock
 import codex_accounts
 import providers.codex as codex
 from agent_quota import Metric, _Provider, _user_codex, fetch_one
+from tests.isolated_home import IsolatedHome
+
+
+_HOME = IsolatedHome()
+setUpModule = _HOME.start
+tearDownModule = _HOME.stop
 
 
 def write_conf(path: Path, text: str) -> None:

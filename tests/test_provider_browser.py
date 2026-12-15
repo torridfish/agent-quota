@@ -14,6 +14,12 @@ from unittest import mock
 
 import agent_quota
 from agent_quota import _Provider, _parse_provider_browsers
+from tests.isolated_home import IsolatedHome
+
+
+_HOME = IsolatedHome()
+setUpModule = _HOME.start
+tearDownModule = _HOME.stop
 
 
 def fake_providers(seen: dict) -> dict[str, _Provider]:
