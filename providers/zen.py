@@ -59,8 +59,10 @@ CONFIG_PATH = zen_workspaces.ZEN_CONFIG_PATH
 WORKSPACE_FETCH_DEADLINE = 20.0
 MAX_CONCURRENT_WORKSPACES = 4
 MAX_ERROR_LENGTH = 200
-# Limit requests across watch rounds, including workers still in a blocking call.
+# Limit network requests across watch rounds, including workers still in a
+# blocking call. Cache reads happen before a request slot is acquired.
 _IN_FLIGHT: dict[str, Future] = {}
+_REQUEST_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_WORKSPACES)
 _SLOTS = threading.Condition()
 
 
@@ -344,10 +346,10 @@ class _ConsoleSession:
                         cookies, _ = load_cookies(ZEN_DOMAIN, self.browsers)
                     except Exception as exc:
                         raise RuntimeError(f"Failed to read cookies: {exc}") from exc
-                    orgs = _list_orgs(cookies, self.deadline)
                     self.secrets = tuple(
                         value for value in cookies.values() if isinstance(value, str)
                     )
+                    orgs = _list_orgs(cookies, self.deadline)
                     self._session.set_result((cookies, set(orgs)))
                 except Exception as exc:
                     self._session.set_exception(exc)
@@ -366,9 +368,15 @@ def _run_workspace(
     session: _ConsoleSession, name: str, identity: dict, result: Future
 ) -> None:
     def fetch() -> dict:
-        balance = session.balance(identity["workspace_id"])
-        _request_timeout(session.deadline)
-        return {"balance": round(balance, 2), "currency": "USD", "identity": identity}
+        remaining = session.deadline - time.monotonic()
+        if remaining <= 0 or not _REQUEST_SLOTS.acquire(timeout=remaining):
+            raise TimeoutError("Zen workspace timed out")
+        try:
+            balance = session.balance(identity["workspace_id"])
+            _request_timeout(session.deadline)
+            return {"balance": round(balance, 2), "currency": "USD", "identity": identity}
+        finally:
+            _REQUEST_SLOTS.release()
 
     try:
         data = get_cached_or_fetch(
@@ -406,10 +414,6 @@ def _workspace_balances(workspaces: list[dict], browsers: list[str] | None) -> l
         scope = json.dumps([workspace_id, title, browsers or []]).encode()
         name = "zen-workspace-" + hashlib.sha256(scope).hexdigest()[:24]
         with _SLOTS:
-            _SLOTS.wait_for(
-                lambda: name in _IN_FLIGHT or len(_IN_FLIGHT) < MAX_CONCURRENT_WORKSPACES,
-                timeout=max(0, deadline - time.monotonic()),
-            )
             future = _IN_FLIGHT.get(name)
             if future is None and time.monotonic() < deadline:
                 candidate = Future()

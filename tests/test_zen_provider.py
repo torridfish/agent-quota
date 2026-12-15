@@ -141,6 +141,19 @@ class ZenProviderTests(unittest.TestCase):
             self.assertIsNone(card.cache)
         self.assertEqual([a.workspace_id, b.workspace_id], ["wrk_a", "wrk_b"])
 
+    def test_workspace_list_failure_redacts_session_cookie(self):
+        def get(url, **kwargs):
+            if url.endswith("/orgs"):
+                raise RuntimeError(
+                    "HTTP 503 service temporarily unavailable private-cookie"
+                )
+            return self.get(url, **kwargs)
+        self.request.side_effect = get
+        a, b = self.fetch()
+        for card in (a, b):
+            self.assertIn("HTTP 503 service temporarily unavailable", card.error)
+            self.assertNotIn("private-cookie", card.error)
+
     def test_request_failure_keeps_safe_reason_and_hides_session_cookie(self):
         def get(url, **kwargs):
             if kwargs["headers"].get("x-org-id") == "wrk_a":
@@ -200,6 +213,35 @@ class ZenProviderTests(unittest.TestCase):
         finally:
             release.set()
             done.wait(1)
+
+    def test_fresh_cache_does_not_wait_behind_slow_workspace_requests(self):
+        self.balances = {f"wrk_{i}": (i + 1) * 100 for i in range(5)}
+        self.config.write_text("".join(
+            f"WORKSPACE_ID_{index}={workspace}\n"
+            for index, workspace in enumerate(self.balances, 1)
+        ))
+        initial = self.fetch()
+        for card in initial[:4]:
+            card.cache.path.unlink()
+        release = threading.Event()
+        slow = set(list(self.balances)[:4])
+
+        def get(url, **kwargs):
+            if kwargs["headers"].get("x-org-id") in slow:
+                release.wait(2)
+            return self.get(url, **kwargs)
+
+        self.request.side_effect = get
+        try:
+            statuses = agent_quota.fetch_all(
+                {"zen": self.provider}, ["chrome"], timeout=1.0
+            )
+        finally:
+            release.set()
+        self.assertEqual([status.workspace_id for status in statuses], list(self.balances))
+        self.assertEqual([status.state for status in statuses], ["net_err"] * 4 + ["ok"])
+        self.assertEqual(statuses[-1].metrics[0].value, "$5.00")
+        self.assertGreater(statuses[-1].cache.mtime, 0)
 
     def test_parallelism_is_bounded_and_results_keep_configuration_order(self):
         self.balances = {f"wrk_{i}": i for i in range(10)}
