@@ -9,6 +9,7 @@ import {
     saveGoAccounts,
     saveSecret,
     saveSetting,
+    saveZenWorkspaces,
     showToast,
     state,
     toggleAccount,
@@ -31,7 +32,7 @@ import {
 
 // Which provider cards are expanded survives re-renders (e.g. after a save).
 const openIds = new Set();
-// An account write (go.conf or codex.conf) is in flight. Module scope so a
+// A shared account editor write is in flight. Module scope so a
 // re-render cannot reset it and let a second request carry a stale expected list.
 let accountsBusy = false;
 // The same guard for the Claude account editor, kept separate so a write in
@@ -67,6 +68,13 @@ function connectionSummary(provider) {
         if (count)
             return {text: `${count} account${count === 1 ? '' : 's'} from go.conf`, tone: ''};
         return {text: 'Single key from opencode auth.json', tone: 'muted'};
+    }
+    if (provider.id === 'zen') {
+        if (state.data.zenWorkspacesError)
+            return {text: 'zen.conf could not be read', tone: 'warn'};
+        const count = state.data.zenWorkspaces?.length ?? 0;
+        if (count)
+            return {text: `${count} workspace${count === 1 ? '' : 's'} from zen.conf`, tone: ''};
     }
     if (provider.id === 'claude') {
         if (state.data.claudeAccountsError)
@@ -222,10 +230,25 @@ function browserEditor(provider) {
         }));
 }
 
-// Per-provider copy for the account editors (OpenCode Go keys in go.conf,
-// Codex access tokens in codex.conf).
 const ACCOUNT_EDITOR = {
+    zen: {
+        field: 'zenWorkspaces',
+        save: saveZenWorkspaces,
+        title: 'OpenCode Zen workspaces',
+        file: 'zen.conf',
+        savedLine: count => `${count} workspace${count === 1 ? '' : 's'} saved in zen.conf. Clear the list to use WORKSPACE_ID or the default browser workspace.`,
+        emptyLine: 'Zen uses WORKSPACE_ID from zen.conf or the default browser workspace.',
+        emptyAction: 'Clear workspaces',
+        cleared: 'Saved Zen workspaces removed.',
+        rowDesc: 'Leave the title blank to show the workspace ID.',
+        keyPlaceholder: 'wrk_...',
+        added: 'Zen workspace added.',
+        addDesc: 'While signed in, open https://opencode.ai/console/api/orgs and copy the workspace ID (wrk_...).',
+        keyLabel: 'Workspace ID',
+    },
     go: {
+        field: 'goAccounts',
+        save: saveGoAccounts,
         title: 'OpenCode Go accounts',
         file: 'go.conf',
         savedLine: count => `${count} key${count === 1 ? '' : 's'} saved in ~/.config/agent-quota/go.conf.`,
@@ -239,6 +262,8 @@ const ACCOUNT_EDITOR = {
         keyLabel: 'API key',
     },
     codex: {
+        field: 'codexAccounts',
+        save: saveCodexAccounts,
         title: 'Codex accounts',
         file: 'codex.conf',
         savedLine: count => `${count} account${count === 1 ? '' : 's'} saved in ~/.config/agent-quota/codex.conf.`,
@@ -255,24 +280,24 @@ const ACCOUNT_EDITOR = {
 
 function accountsEditor(providerId) {
     const copy = ACCOUNT_EDITOR[providerId];
-    const errorField = providerId === 'go' ? 'goAccountsError' : 'codexAccountsError';
-    const accountsField = providerId === 'go' ? 'goAccounts' : 'codexAccounts';
-    const save = providerId === 'go' ? saveGoAccounts : saveCodexAccounts;
-    const accounts = state.data[accountsField] ?? [];
+    const zen = providerId === 'zen';
+    const {save, field} = copy;
+    const error = state.data[`${field}Error`];
+    const accounts = error ? [] : state.data[field] ?? [];
     // The page's view of the list, sent with every write so a stale tab cannot
-    // edit a different account after the indexes were renumbered.  Codex also
-    // sends the immutable workspaceId, so the CLI cannot replace an account
-    // while keeping its index and title; the Go endpoint compares the older
-    // index-and-title shape only.
-    const withId = providerId === 'codex';
+    // edit a different account after the indexes were renumbered. Codex and
+    // Zen also send the workspace ID to detect replacements with the same title.
+    const withId = providerId === 'codex' || zen;
     const expected = () => accounts.map(account => ({
         index: account.index,
         title: account.title,
         ...(withId && account.workspaceId ? {workspaceId: account.workspaceId} : {}),
     }));
-    // Titles here are the resolved ones, so saving a row makes its default
-    // explicit; that keeps the title stable when another account is removed.
-    const keptEntries = list => list.map(account => ({index: account.index, title: account.title}));
+    // Zen keeps literal titles and public IDs. Go and Codex reference stored
+    // credentials by index and keep the resolved titles stable across removals.
+    const keptEntries = list => list.map(account => zen
+        ? {workspaceId: account.workspaceId, title: account.title}
+        : {index: account.index, title: account.title});
     // One write at a time: a second request would carry the expected list from
     // before the first one landed and be refused as stale.
     const mark = (node, baseDisabled = false) => {
@@ -296,6 +321,12 @@ function accountsEditor(providerId) {
             setBusy(false);
         }
     };
+    // A partial Zen save applies valid rows and returns row errors. Show the
+    // first error instead of the generic success message in that case.
+    const announce = (result, message) => {
+        const warning = result?.errors?.[0];
+        showToast(warning || message, Boolean(warning));
+    };
 
     // Which account cards the popup shows (`hidden-accounts`).  The switch
     // only appears with two or more accounts: the last shown account cannot
@@ -310,13 +341,13 @@ function accountsEditor(providerId) {
             // Resolved at click time so quick successive toggles compose.
             const saving = toggleAccount(providerId, account.workspaceId, active);
             if (saving === null) {
-                showToast('Keep at least one account visible.', true);
+                showToast(zen ? 'Keep at least one workspace visible.' : 'Keep at least one account visible.', true);
                 rerender();
                 return;
             }
             await saving.catch(() => {});
             rerender();
-        }, 'Show', {title: `Show ${account.title} in the popup`});
+        }, 'Show', {title: `Show ${account.title || account.workspaceId} in the popup`});
         // Disabled with the other account controls while a write is in flight.
         mark(control.querySelector('input'));
         return control;
@@ -327,20 +358,21 @@ function accountsEditor(providerId) {
             type: 'text',
             value: account.title,
             maxlength: 40,
-            'aria-label': `Title for ${copy.title.replace(/ accounts$/, '')} account ${account.index}`,
+            placeholder: zen ? account.workspaceId : null,
+            'aria-label': zen ? `Title for ${account.workspaceId}` : `Title for ${copy.title.replace(/ accounts$/, '')} account ${account.index}`,
         });
         const rename = mark(button('Rename', {
             className: 'button',
             onClick: () => once(async () => {
                 const title = input.value.trim();
-                if (!title) {
+                if (!zen && !title) {
                     showToast('Enter a title first.', true);
                     return;
                 }
                 try {
-                    await save(keptEntries(accounts).map(entry =>
-                        entry.index === account.index ? {...entry, title} : entry), expected());
-                    showToast(`Account ${account.index} renamed to ${title}.`);
+                    const result = await save(keptEntries(accounts.map(entry =>
+                        entry === account ? {...entry, title} : entry)), expected());
+                    announce(result, zen ? 'Workspace title saved.' : `Account ${account.index} renamed to ${title}.`);
                     rerender();
                 } catch (_error) {
                     // save already surfaced the error.
@@ -353,7 +385,7 @@ function accountsEditor(providerId) {
         });
         return h('div', {class: 'row sub-row'},
             h('div', {class: 'row-copy'},
-                h('div', {class: 'row-title', text: `Account ${account.index}`}),
+                h('div', {class: 'row-title', text: zen ? account.workspaceId : `Account ${account.index}`}),
                 h('div', {class: 'row-desc', text: copy.rowDesc})),
             h('div', {class: 'secret-controls'},
                 visibility(account),
@@ -363,9 +395,9 @@ function accountsEditor(providerId) {
                     className: 'button danger',
                     onClick: () => once(async () => {
                         try {
-                            await save(keptEntries(accounts)
-                                .filter(entry => entry.index !== account.index), expected());
-                            showToast(`Account ${account.index} removed.`);
+                            const result = await save(
+                                keptEntries(accounts.filter(entry => entry !== account)), expected());
+                            announce(result, zen ? 'Workspace removed.' : `Account ${account.index} removed.`);
                             rerender();
                         } catch (_error) {
                             // save already surfaced the error.
@@ -375,9 +407,9 @@ function accountsEditor(providerId) {
     });
 
     const keyInput = h('input', {
-        type: 'password',
+        type: zen ? 'text' : 'password',
         placeholder: copy.keyPlaceholder,
-        autocomplete: 'new-password',
+        autocomplete: zen ? 'off' : 'new-password',
         spellcheck: false,
         'aria-label': copy.keyLabel,
     });
@@ -397,27 +429,33 @@ function accountsEditor(providerId) {
         placeholder: 'Title (optional)',
         maxlength: 40,
     });
-    const add = mark(button('Add account', {
+    const add = mark(button(zen ? 'Add workspace' : 'Add account', {
         className: 'button primary',
         onClick: () => once(async () => {
             const key = keyInput.value.trim();
+            if (zen && !/^wrk_[A-Za-z0-9_-]+$/.test(key)) {
+                showToast('Enter a workspace ID that starts with wrk_.', true);
+                return;
+            }
             if (!key) {
                 showToast(`Paste an ${copy.keyLabel.toLowerCase()} first.`, true);
                 return;
             }
             const title = titleInput.value.trim();
-            const entry = title ? {key, title} : {key};
+            const entry = zen ? {workspaceId: key, title} : {key};
+            if (!zen && title)
+                entry.title = title;
             if (refreshInput?.value.trim())
                 entry.refresh_token = refreshInput.value.trim();
             try {
-                await save([...keptEntries(accounts), entry], expected());
-                showToast(copy.added);
+                const result = await save([...keptEntries(accounts), entry], expected());
+                announce(result, copy.added);
                 rerender();
             } catch (_error) {
                 // save already surfaced the error.
             }
         }),
-    }), Boolean(state.data[errorField]));
+    }), Boolean(error));
     for (const node of [keyInput, refreshInput, titleInput]) {
         node?.addEventListener('keydown', event => {
             if (event.key === 'Enter')
@@ -425,9 +463,8 @@ function accountsEditor(providerId) {
         });
     }
 
-    const error = state.data[errorField];
     const errorRow = error
-        ? row('Account file', error, statusPill('Error', 'warn'))
+        ? row(zen ? 'Workspace file' : 'Account file', error, statusPill('Error', 'warn'))
         : null;
     const count = accounts.length;
     return h('div', {class: 'workspace-group'},
@@ -444,8 +481,8 @@ function accountsEditor(providerId) {
                         className: 'button ghost',
                         onClick: () => once(async () => {
                             try {
-                                await save([], expected());
-                                showToast(copy.cleared);
+                                const result = await save([], expected());
+                                announce(result, copy.cleared);
                                 rerender();
                             } catch (_error) {
                                 // save already surfaced the error.
@@ -457,7 +494,7 @@ function accountsEditor(providerId) {
         accountRows,
         h('div', {class: 'row sub-row'},
             h('div', {class: 'row-copy'},
-                h('div', {class: 'row-title', text: 'Add an account'}),
+                h('div', {class: 'row-title', text: zen ? 'Add a workspace' : 'Add an account'}),
                 h('div', {class: 'row-desc', text: copy.addDesc})),
             h('div', {class: 'secret-controls'}, keyInput, refreshInput, titleInput, add)));
 }
@@ -743,7 +780,7 @@ function providerBody(provider) {
         parts.push(browser);
     if (provider.secret)
         parts.push(secretEditor(provider));
-    if (provider.id === 'go' || provider.id === 'codex')
+    if (provider.id === 'go' || provider.id === 'codex' || provider.id === 'zen')
         parts.push(accountsEditor(provider.id));
     if (provider.id === 'claude')
         parts.push(claudeAccountsEditor());

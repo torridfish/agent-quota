@@ -1046,7 +1046,7 @@ test('the popup hides account cards and migrates the bare go entry to the first 
         /migrateBareAccountLayoutJson\([\s\S]*?'claude', claudeAccountIds\)/);
     assert.doesNotMatch(layoutModelSource, /migrateAccountTitleLayoutJson\([^)]*'claude'/);
     // Account ids are fixed over every account before the hidden ones go.
-    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude', 'codex'])");
+    const ids = render.indexOf("this._accountLayoutIds = accountLayoutIdMap(statuses, ['go', 'claude', 'codex', 'zen'])");
     assert.ok(ids >= 0 && ids < hidden);
     // Pool-split statuses are expanded before ids are assigned, then the
     // shared pool mapping overrides their ids (the ids the layout page builds).

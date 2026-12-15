@@ -60,6 +60,12 @@ class GnomePackageTests(unittest.TestCase):
         # Sanity: the walk actually reached the extracted helpers.
         self.assertTrue({"reset-display.js", "layout-model.js", "meter-layout.js"} <= seen)
 
+    def test_zen_workspaces_is_packaged(self) -> None:
+        self.assertIn("zen_workspaces.py", _zip_additions())
+        self.assertRegex(INSTALLER.read_text(), r'cp [^\n]*"\$\{repo_dir\}/zen_workspaces\.py"')
+        self.assertTrue((REPO / "zen_workspaces.py").is_file())
+        self.assertIn('"zen_workspaces.py"', (REPO / "pyproject.toml").read_text())
+
     def test_web_settings_and_server_are_packaged(self) -> None:
         packaged = PACK_DEFAULTS | _zip_additions()
         self.assertIn("settings_server.py", packaged)
