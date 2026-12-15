@@ -139,38 +139,78 @@ def _claude_limit_label(limit: Mapping[str, object], fallback: str) -> str:
     return fallback.replace("_", " ").title()
 
 
+_CLAUDE_FLAT_KEYS = {
+    "five_hour",
+    "seven_day",
+    "seven_day_oauth_apps",
+    "seven_day_opus",
+    "seven_day_sonnet",
+    "seven_day_routines",
+    "seven_day_claude_routines",
+    "seven_day_cowork",
+    "seven_day_breakdown",
+}
+
+
+def _window_value(limit: Mapping[str, object]) -> float | None:
+    key = "percent" if "percent" in limit else "utilization"
+    return finite_float(limit.get(key))
+
+
+def _window_equivalent(left: Mapping[str, object], right: Mapping[str, object]) -> bool:
+    if _window_value(left) != _window_value(right):
+        return False
+    left_reset = left.get("resets_at")
+    right_reset = right.get("resets_at")
+    if left_reset and right_reset and str(left_reset) != str(right_reset):
+        return False
+    return True
+
+
+def _flat_window_label(key: str) -> str | None:
+    if key == "five_hour":
+        return "5h"
+    if key == "seven_day":
+        return "7d"
+    if key.startswith("seven_day_"):
+        return f"{key.removeprefix('seven_day_').replace('_', ' ').title()} 7d"
+    return None
+
+
 def claude_limit_windows(
     usage: Mapping[str, object],
 ) -> list[tuple[str, Mapping[str, object]]]:
-    """Return every usage bar supplied by Claude, including future limit types.
+    """Return every usage bar supplied by Claude, merging flat and scoped sets.
 
-    The OAuth usage response may omit legacy flat windows, ``limits``,
-    scoped weekly limits, credits or extra usage; only fields that are present
-    become windows.
+    The OAuth usage response can carry the five-hour and seven-day windows as
+    flat objects, as scoped entries in ``limits``, or both.  Both sets are
+    decoded independently and equivalent entries are emitted once.  Missing
+    credits, extra usage or either window set is tolerated.
     """
-    limits = usage.get("limits")
     candidates: list[tuple[str, Mapping[str, object]]] = []
+
+    def add_candidate(label: str, limit: Mapping[str, object]) -> None:
+        for existing_label, existing in candidates:
+            if existing_label == label and _window_equivalent(existing, limit):
+                return
+        candidates.append((label, limit))
+
+    for key, value in usage.items():
+        label = _flat_window_label(key)
+        if label is None or not isinstance(value, Mapping):
+            continue
+        if "utilization" not in value:
+            continue
+        add_candidate(label, value)
+    limits = usage.get("limits")
     if isinstance(limits, list):
         for item in limits:
             if not isinstance(item, Mapping):
                 continue
             if "percent" not in item and "utilization" not in item:
                 continue
-            candidates.append(
-                (_claude_limit_label(item, str(item.get("kind") or "Limit")), item)
-            )
-    if not candidates:
-        legacy_labels = {"five_hour": "5h", "seven_day": "7d"}
-        for key, value in usage.items():
-            if not isinstance(value, Mapping) or "utilization" not in value:
-                continue
-            if key in legacy_labels:
-                label = legacy_labels[key]
-            elif key.startswith("seven_day_"):
-                label = f"{key.removeprefix('seven_day_').replace('_', ' ').title()} 7d"
-            else:
-                continue
-            candidates.append((label, value))
+            label = _claude_limit_label(item, str(item.get("kind") or "Limit"))
+            add_candidate(label, item)
     labels: dict[str, int] = {}
     windows: list[tuple[str, Mapping[str, object]]] = []
     for label, limit in candidates:
@@ -193,6 +233,61 @@ def claude_limit_windows(
             for label, limit in windows
         ]
     return windows
+
+
+def _clean_flat_window(value: Mapping[str, object]) -> dict:
+    return {
+        key: value[key]
+        for key in ("utilization", "resets_at")
+        if key in value
+    }
+
+
+def _clean_limit_item(item: Mapping[str, object]) -> dict:
+    cleaned = {
+        key: item[key]
+        for key in ("kind", "group", "percent", "utilization", "resets_at", "is_active")
+        if key in item
+    }
+    scope = item.get("scope")
+    if isinstance(scope, Mapping):
+        model = scope.get("model")
+        if isinstance(model, Mapping):
+            cleaned["scope"] = {
+                "model": {
+                    key: model[key]
+                    for key in ("id", "display_name")
+                    if key in model
+                }
+            }
+    return cleaned
+
+
+def _clean_claude_payload(payload: Mapping[str, object]) -> dict:
+    """Keep only the response fields this provider parses."""
+    cleaned: dict[str, object] = {}
+    for key, value in payload.items():
+        if key in _CLAUDE_FLAT_KEYS and isinstance(value, Mapping):
+            cleaned[key] = _clean_flat_window(value)
+        elif key == "limits" and isinstance(value, list):
+            cleaned["limits"] = [
+                _clean_limit_item(item)
+                for item in value
+                if isinstance(item, Mapping)
+            ]
+        elif key == "extra_usage" and isinstance(value, Mapping):
+            cleaned[key] = {
+                field: value[field]
+                for field in ("is_enabled", "monthly_limit", "used_credits", "utilization", "currency")
+                if field in value
+            }
+        elif key == "credits" and isinstance(value, Mapping):
+            cleaned[key] = {
+                field: value[field]
+                for field in ("has_credits", "unlimited", "balance")
+                if field in value
+            }
+    return cleaned
 
 
 def _valid_limit_value(limit: Mapping[str, object]) -> bool:
@@ -237,8 +332,11 @@ def _check_usage_payload(usage_data: object) -> dict:
 
 
 def _read_profile(home: Path) -> dict:
+    path = home / ".claude.json"
+    if path.is_symlink():
+        return {}
     try:
-        data = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         return {}
     account = data.get("oauthAccount") if isinstance(data, dict) else None
@@ -262,6 +360,14 @@ def _identity(
     home = Path(account.get("home") or account.get("path") or "")
     profile = _read_profile(home)
     credential = credential or {}
+    secrets = [
+        str(credential.get("accessToken") or ""),
+        str(credential.get("refreshToken") or ""),
+    ]
+
+    def clean(value: object) -> str:
+        return common.redact_known_secret(str(value or ""), *secrets).strip()
+
     subscription = str(credential.get("subscriptionType") or "").strip()
     plan = (
         str(profile.get("planDisplayName") or "").strip()
@@ -269,17 +375,17 @@ def _identity(
         or "Claude"
     )
     return {
-        "plan": title if title else plan,
-        "team_name": str(
+        "plan": clean(title if title else plan),
+        "team_name": clean(
             profile.get("organizationName")
             or profile.get("organizationRole")
             or ""
-        ).strip(),
-        "user_name": str(
+        ),
+        "user_name": clean(
             profile.get("emailAddress") or profile.get("displayName") or ""
-        ).strip(),
-        "account_name": str(profile.get("emailAddress") or "").strip(),
-        "account_id": str(profile.get("accountUuid") or "").strip(),
+        ),
+        "account_name": clean(profile.get("emailAddress") or ""),
+        "account_id": clean(profile.get("accountUuid") or ""),
         "workspace_id": workspace_id,
         "credential_digest": digest,
         "key_fingerprint": digest,
@@ -386,8 +492,9 @@ def _fetch_claude_account_usage(
     except Exception:
         raise _SafeError("Claude usage returned an invalid response") from None
     payload = _check_usage_payload(payload)
-    # Never cache unknown secret-bearing fields from a malformed response; only
-    # the usage payload's own public fields are kept.
+    payload = _clean_claude_payload(payload)
+    secrets = [access_token, str(credential.get("refreshToken") or "")]
+    payload = common.redact_known_secret_json(payload, *secrets)
     return payload, credential
 
 
@@ -480,7 +587,7 @@ def _cache_matches(data: object, expected: list[tuple[str, str, str]]) -> bool:
         if str(identity.get("workspace_id") or "") != workspace_id:
             return False
         item_digest = str(identity.get("credential_digest") or "")
-        if digest and item_digest != digest:
+        if item_digest != digest:
             return False
     return True
 

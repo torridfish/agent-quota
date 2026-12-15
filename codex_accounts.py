@@ -19,14 +19,16 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import cli_accounts
+import toml_edit
 from cli_accounts import MAX_ACCOUNTS, account_ids as _account_ids, account_titles as _account_titles
 from go_accounts import check_title, key_fingerprint
-from toml_edit import atomic_write_text, check_secret_value, file_lock
+from toml_edit import atomic_write_text, check_secret_value, file_lock, lock_dir
 
 
 CODEX_CONFIG_PATH = Path("~/.config/agent-quota/codex.conf").expanduser()
@@ -70,6 +72,9 @@ OAUTH_CLIENT_ID = os.environ.get(
 # absolute deadline; a refresh that cannot fit is deferred before the
 # single-use refresh token is spent.
 REFRESH_RESERVE_SECONDS = 16.0
+# An abandoned cross-directory refresh reservation can be taken over after this
+# age; an exchange can take up to 15 s plus a write margin.
+REFRESH_GUARD_SECONDS = 30.0
 
 # Legacy codex.conf spellings, kept only for one-release migration parsing.
 ACCESS_TOKEN_RE = re.compile(r"^CODEX_ACCESS_TOKEN(?:_([1-9]\d*))?$")
@@ -268,8 +273,9 @@ def create_codex_account(
             new_id = account_id
         else:
             new_id = cli_accounts.new_account_id({account["id"] for account in current})
-        home = homes / new_id
+        home = cli_accounts.owned_home_path(homes, new_id)
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cli_accounts.validate_owned_home(homes, home)
         cli_accounts.write_metadata(
             home,
             {
@@ -278,6 +284,7 @@ def create_codex_account(
                 "order": cli_accounts._next_order(current),
                 "created": int(time.time()),
             },
+            root=homes,
         )
     return {"id": new_id, "home": str(home), "path": str(home), "title": checked_title}
 
@@ -334,6 +341,139 @@ def is_ambient_home(home: Path | str) -> bool:
         return str(home) == str(ambient_dir_default())
 
 
+def _safe_auth_path(home: Path | str) -> Path:
+    home_path = Path(home)
+    if not str(home_path) or str(home_path) == ".":
+        raise ValueError("Codex account has no config directory")
+    if home_path.is_symlink():
+        raise ValueError("Codex account directory is a symbolic link")
+    ambient = ambient_dir_default()
+    try:
+        resolved_home = home_path.resolve()
+        ambient_resolved = ambient.resolve()
+    except OSError:
+        raise ValueError("Codex account directory could not be resolved") from None
+    path = home_path / "auth.json"
+    if path.is_symlink():
+        raise ValueError("Codex auth.json is a symbolic link")
+    try:
+        resolved_path = path.resolve()
+    except OSError:
+        raise ValueError("Codex auth.json could not be resolved") from None
+    if resolved_path.parent != resolved_home or resolved_path.name != "auth.json":
+        raise ValueError("Codex auth.json escapes its account directory")
+    if resolved_home != ambient_resolved:
+        ambient_cred = ambient / "auth.json"
+        try:
+            ambient_resolved_cred = ambient_cred.resolve()
+        except OSError:
+            ambient_resolved_cred = ambient_cred
+        if resolved_path == ambient_resolved_cred:
+            raise ValueError("Codex auth.json points to the user's own sign-in")
+        if ambient_resolved in resolved_home.parents:
+            raise ValueError("Codex account directory is inside the user's own sign-in")
+        if ambient_cred.exists() and path.exists():
+            try:
+                if os.path.samefile(path, ambient_cred):
+                    raise ValueError("Codex auth.json is the user's own sign-in")
+            except OSError:
+                pass
+    return path
+
+
+def _reservations_dir() -> Path:
+    directory = toml_edit.lock_dir().parent / "refresh-reservations"
+    if directory.is_symlink():
+        raise CodexAccountError("the Codex refresh reservation directory is a symbolic link")
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    return directory
+
+
+def _reservation_path(refresh_token: str) -> Path:
+    return _reservations_dir() / f"{key_fingerprint(refresh_token)}.json"
+
+
+def _pid_alive(pid: object) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _reservation_active(path: Path) -> bool:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    try:
+        started = float(data.get("started", 0))
+    except (TypeError, ValueError):
+        return False
+    if time.time() - started > REFRESH_GUARD_SECONDS:
+        return False
+    return _pid_alive(data.get("pid"))
+
+
+def _acquire_reservation(refresh_token: str) -> tuple[Path, str]:
+    path = _reservation_path(refresh_token)
+    owner = secrets.token_hex(8)
+    with file_lock(path):
+        if path.is_symlink():
+            raise CodexAccountError("the Codex refresh reservation is a symbolic link")
+        if path.exists():
+            if _reservation_active(path):
+                raise CodexRefreshDeferred(
+                    "Codex token refresh is already in progress for this token"
+                )
+            try:
+                path.unlink()
+            except OSError:
+                raise CodexAccountError(
+                    "the Codex refresh reservation could not be cleared"
+                ) from None
+        try:
+            atomic_write_text(
+                path,
+                json.dumps(
+                    {"pid": os.getpid(), "started": time.time(), "owner": owner},
+                    sort_keys=True,
+                )
+                + "\n",
+                0o600,
+            )
+        except OSError:
+            raise CodexAccountError(
+                "the Codex refresh reservation could not be saved"
+            ) from None
+    return path, owner
+
+
+def _release_reservation(path: Path, owner: str) -> None:
+    try:
+        with file_lock(path):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                return
+            if isinstance(data, dict) and data.get("owner") == owner:
+                path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def read_auth_json(home: Path | str) -> dict:
     """Read ``<home>/auth.json`` and classify its credential mode.
 
@@ -342,7 +482,7 @@ def read_auth_json(home: Path | str) -> dict:
     digest of the file used for cache identity.  Every error message is
     controlled and never contains credential material.
     """
-    path = Path(home) / "auth.json"
+    path = _safe_auth_path(home)
     try:
         raw_bytes = path.read_bytes()
     except FileNotFoundError:
@@ -438,6 +578,22 @@ def _write_auth_json_locked(path: Path, data: dict) -> None:
     atomic_write_text(path, payload, 0o600)
 
 
+def _identity_still_valid(home: Path, account: dict) -> bool:
+    """Whether the owned directory still names the account being refreshed."""
+    try:
+        _safe_auth_path(home)
+    except ValueError:
+        return False
+    meta = cli_accounts.read_metadata(home)
+    claimed_id = str(account.get("id") or "")
+    if claimed_id and meta.get("id") and str(meta.get("id")) != claimed_id:
+        return False
+    claimed_card = str(account.get("card_id") or "")
+    if claimed_card and meta.get("card_id") and str(meta.get("card_id")) != claimed_card:
+        return False
+    return True
+
+
 def refresh_saved_account(
     account: dict,
     exchange,
@@ -446,14 +602,15 @@ def refresh_saved_account(
     deadline: float | None = None,
     ambiguous_ids: set[str] | None = None,
 ) -> dict | None:
-    """Refresh one owned Codex directory's OAuth token under the file lock.
+    """Refresh one owned Codex directory's OAuth token under shared locks.
 
-    ``exchange(refresh_token)`` returns ``(access_token, refresh_token_or_None)``
-    and runs while the auth.json lock is held, so CLI and GNOME processes can
-    never exchange the same single-use refresh token concurrently.  The new
-    tokens are written only when auth.json still holds the credential snapshot
-    that asked for the refresh (CAS); another writer's rotation is returned
-    instead of overwritten.  Never called for the user's own ``~/.codex``.
+    The network exchange runs only after a token-fingerprint reservation is
+    written under a separate cross-directory lock, so two directories holding
+    the same single-use refresh token cannot exchange it at the same time.  A
+    second caller defers while that reservation is active, and an abandoned
+    reservation can be reclaimed after ``REFRESH_GUARD_SECONDS`` or when its
+    process is gone.  The rotation is persisted only when the immutable account
+    id and the auth.json bytes still match the snapshot that started it.
     """
     del ambiguous_ids
     home = Path(account.get("home") or account.get("path") or "")
@@ -462,11 +619,16 @@ def refresh_saved_account(
         home = candidate if candidate.is_dir() else candidate.parent
         if home.name == "codex-homes" and account.get("id"):
             home = home / str(account["id"])
+    try:
+        path = _safe_auth_path(home)
+    except ValueError as error:
+        raise CodexAccountError(str(error)) from None
     if account.get("read_only") or account.get("ambient") or is_ambient_home(home):
         raise CodexAccountError(
             "the user's own Codex sign-in is read-only; sign in again with the CLI"
         )
-    path = home / "auth.json"
+    if not _identity_still_valid(home, account):
+        return None
     result: dict = {"account": None}
 
     def read_snapshot() -> tuple[bytes, dict] | None:
@@ -495,9 +657,6 @@ def refresh_saved_account(
                 raise CodexAccountError(
                     "Codex auth.json is not a ChatGPT OAuth sign-in"
                 )
-            # Compare against the credential the caller requested from.  A
-            # concurrent process that already rotated it wins: return its
-            # tokens without spending the (now stale) refresh token again.
             requested_access = str(account.get("access_token") or account.get("key") or "")
             requested_refresh = str(account.get("refresh_token") or "")
             if requested_refresh and current["refresh_token"] != requested_refresh:
@@ -515,54 +674,60 @@ def refresh_saved_account(
                 raise CodexRefreshDeferred(
                     "Codex account refresh was deferred because the fetch deadline was reached"
                 )
+            reservation_path, reservation_owner = _acquire_reservation(refresh_token)
             try:
-                new_access, new_refresh = exchange(refresh_token)
-            except CodexAccountError:
-                raise
-            except Exception:
-                raise CodexAccountError("Codex token refresh failed") from None
-            if not isinstance(new_access, str) or not new_access.strip():
-                raise CodexAccountError("Codex token refresh returned no access token")
-            new_access = new_access.strip()
-            new_refresh_value = (
-                new_refresh.strip()
-                if isinstance(new_refresh, str) and new_refresh.strip()
-                else refresh_token
-            )
-            try:
-                check_secret_value(new_access)
-                check_secret_value(new_refresh_value)
-            except ValueError:
-                raise CodexAccountError(
-                    "the refreshed Codex credentials could not be saved"
-                ) from None
-            # CAS: an external CLI may rewrite auth.json without our lock.
-            try:
-                if path.read_bytes() != raw_bytes:
-                    try:
-                        latest = read_auth_json(home)
-                    except ValueError:
-                        latest = current
-                    result["account"] = latest
-                    return latest
-            except OSError:
-                return None
-            tokens = data.get("tokens")
-            if not isinstance(tokens, dict):
-                tokens = {}
-            key_name = "access_token" if "access_token" in tokens else "accessToken"
-            refresh_key = (
-                "refresh_token" if "refresh_token" in tokens else "refreshToken"
-            )
-            tokens[key_name] = new_access
-            tokens[refresh_key] = new_refresh_value
-            data["tokens"] = tokens
-            data["last_refresh"] = datetime.now(timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
-            _write_auth_json_locked(path, data)
-            updated = read_auth_json(home)
-            result["account"] = updated
+                try:
+                    new_access, new_refresh = exchange(refresh_token)
+                except CodexAccountError:
+                    raise
+                except Exception:
+                    raise CodexAccountError("Codex token refresh failed") from None
+                if not isinstance(new_access, str) or not new_access.strip():
+                    raise CodexAccountError("Codex token refresh returned no access token")
+                new_access = new_access.strip()
+                new_refresh_value = (
+                    new_refresh.strip()
+                    if isinstance(new_refresh, str) and new_refresh.strip()
+                    else refresh_token
+                )
+                try:
+                    check_secret_value(new_access)
+                    check_secret_value(new_refresh_value)
+                except ValueError:
+                    raise CodexAccountError(
+                        "the refreshed Codex credentials could not be saved"
+                    ) from None
+                if not _identity_still_valid(Path(home), account):
+                    return None
+                # CAS: an external CLI may rewrite auth.json without our lock.
+                try:
+                    if path.read_bytes() != raw_bytes:
+                        try:
+                            latest = read_auth_json(home)
+                        except ValueError:
+                            latest = current
+                        result["account"] = latest
+                        return latest
+                except OSError:
+                    return None
+                tokens = data.get("tokens")
+                if not isinstance(tokens, dict):
+                    tokens = {}
+                key_name = "access_token" if "access_token" in tokens else "accessToken"
+                refresh_key = (
+                    "refresh_token" if "refresh_token" in tokens else "refreshToken"
+                )
+                tokens[key_name] = new_access
+                tokens[refresh_key] = new_refresh_value
+                data["tokens"] = tokens
+                data["last_refresh"] = datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+                _write_auth_json_locked(path, data)
+                updated = read_auth_json(home)
+                result["account"] = updated
+            finally:
+                _release_reservation(reservation_path, reservation_owner)
     except CodexAccountError:
         raise
     except (OSError, ValueError):

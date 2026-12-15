@@ -1,13 +1,14 @@
 """Gemini (Antigravity) usage fetcher.
 
-Gets the quota from the official Antigravity CLI::
+With no saved accounts, get the quota from the official Antigravity CLI::
 
     agy -p /usage --output-format json
 
 The command runs the ``/usage`` slash command in headless print mode. It does
 not start a model turn (``num_turns`` is 0), so it does not use quota. The
-Antigravity terms permit headless use of the unmodified CLI. This module does
-not read the CLI's OAuth token and does not call Google endpoints directly.
+provider never reads the CLI's OAuth token. Saved accounts use separate
+refresh tokens in gemini.conf and either the user's Google OAuth client or
+the client credentials embedded in the installed agy binary.
 
 The JSON result carries the quota pools in ``command.data.groups``, for
 example ``Gemini Models`` and ``Claude and GPT models``. Each group can have a
@@ -29,26 +30,36 @@ from __future__ import annotations
 import argparse
 import codecs
 import functools
+import hashlib
 import json
 import os
+import platform
 import re
 import selectors
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
+from concurrent.futures import Future, wait
 from pathlib import Path
 
+from curl_cffi import requests
+
+import common
+import gemini_accounts
 from common import finite_float, format_eta, get_cached_or_fetch
-from toml_edit import read_secret_lines
+from go_accounts import key_fingerprint, read_conf
+from toml_edit import atomic_write_text, read_secret_lines
 
 
 # ==================== Configuration ====================
 
 # Plan and user labels that the user writes; see load_gemini_config.
-CONFIG_PATH = Path("~/.config/agent-quota/gemini.conf").expanduser()
+CONFIG_PATH = gemini_accounts.GEMINI_CONFIG_PATH
+PROJECT_ID_PATH = Path("~/.gemini/antigravity-cli/cache/default_project_id.txt").expanduser()
 CONFIG_KEYS = ("GEMINI_PLAN", "GEMINI_USER")
 
 CACHE_TTL = 120
@@ -90,8 +101,7 @@ def load_gemini_config(config_path: Path | None = None) -> dict:
     """Read the plan and user labels from ``gemini.conf``.
 
     The file is optional. A missing, blank, unreadable or unknown entry
-    leaves the key ``None``. Old keys in the file, such as the OAuth client
-    credentials that earlier versions read, are ignored.
+    leaves the key ``None``. OAuth credentials are never included here.
     """
     path = config_path or CONFIG_PATH
     config: dict = {key: None for key in CONFIG_KEYS}
@@ -518,8 +528,12 @@ def _reset_at(raw: object) -> str:
     return text
 
 
-def _parse_usage(data: dict) -> list[dict]:
-    """Extract per-group normalized buckets from ``command.data``."""
+def _parse_usage(data: dict, *, summary: bool = False) -> list[dict]:
+    """Normalize the same quota groups from CLI JSON or a Cloud Code summary."""
+    name_key = "displayName" if summary else "name"
+    id_key = "bucketId" if summary else "id"
+    fraction_key = "remainingFraction" if summary else "remaining_fraction"
+    reset_key = "resetTime" if summary else "reset_time"
     groups: list[dict] = []
     raw_groups = data.get("groups")
     if not isinstance(raw_groups, list):
@@ -527,7 +541,7 @@ def _parse_usage(data: dict) -> list[dict]:
     for raw_group in raw_groups:
         if not isinstance(raw_group, dict):
             continue
-        name = str(raw_group.get("name") or "Quota")
+        name = str(raw_group.get(name_key) or "Quota")
         if _is_argon_quota(name):
             continue
         buckets: list[dict] = []
@@ -536,12 +550,12 @@ def _parse_usage(data: dict) -> list[dict]:
             for raw_bucket in raw_buckets:
                 if not isinstance(raw_bucket, dict):
                     continue
-                bucket_id = str(raw_bucket.get("id") or "")
-                display_name = str(raw_bucket.get("name") or "")
+                bucket_id = str(raw_bucket.get(id_key) or "")
+                display_name = str(raw_bucket.get(name_key) or "")
                 window = str(raw_bucket.get("window") or "")
                 if _is_argon_quota(bucket_id, display_name, window):
                     continue
-                fraction = raw_bucket.get("remaining_fraction")
+                fraction = raw_bucket.get(fraction_key)
                 # A bool is not a fraction, and NaN would pass the clamp
                 # below as 1.0 (a full gauge for bad data).
                 if fraction is None or isinstance(fraction, bool):
@@ -555,7 +569,7 @@ def _parse_usage(data: dict) -> list[dict]:
                         "bucket_id": bucket_id,
                         "display_name": display_name,
                         "window": window,
-                        "reset_at": _reset_at(raw_bucket.get("reset_time")),
+                        "reset_at": _reset_at(raw_bucket.get(reset_key)),
                         "usage_percent": round((1.0 - remaining) * 100.0, 2),
                     }
                 )
@@ -626,6 +640,628 @@ def gemini_usage_windows(usage: dict) -> list[tuple[str, dict]]:
     return [(label, bucket) for _, label, bucket in sortable]
 
 
+# ==================== Saved OAuth accounts ====================
+
+_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_QUOTA_HOSTS = (
+    "https://daily-cloudcode-pa.googleapis.com",
+    "https://cloudcode-pa.googleapis.com",
+)
+_QUOTA_METHOD = "/v1internal:retrieveUserQuotaSummary"
+_MODELS_METHOD = "/v1internal:fetchAvailableModels"
+_CODE_ASSIST_METHOD = "/v1internal:loadCodeAssist"
+REQUEST_TIMEOUT = 15.0
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+# Client identity and user agent expected by the CLI's Cloud Code endpoints.
+_AGY_UA_FALLBACK_VERSION = "1.4.5"
+_AGY_UA_CLIENT = "1004422050"
+_AGY_UA_TIMEOUT = 8
+_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?")
+_ARCH_ALIASES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+_CLIENT_ID_SUFFIX = b".apps.googleusercontent.com"
+_CLIENT_ID_RE = re.compile(rb"[0-9]{10,}-[0-9a-zA-Z_]{32}\.apps\.googleusercontent\.com")
+_CLIENT_SECRET_PREFIX = b"GOCSPX-"
+_CLIENT_SECRET_RE = re.compile(rb"GOCSPX-[0-9a-zA-Z_-]{28}")
+ACCOUNT_FETCH_DEADLINE = 24.0
+# A refresh only starts when the full 15-second exchange and its write margin
+# fit before the account deadline. The outer provider deadline keeps a margin
+# for a short grace wait for exchanges already running.
+DEADLINE_OUTER_MARGIN = 4.0
+REFRESH_GRACE_SECONDS = 2.0
+MAX_CONCURRENT_ACCOUNT_FETCHES = 4
+_ACCOUNT_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_ACCOUNT_FETCHES)
+_ACCOUNT_FETCHES: dict[str, Future] = {}
+_ACCOUNT_LOCK = threading.Lock()
+
+
+class _RefreshTracker:
+    """Count active token exchanges so timeout results wait for persistence."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self._idle = threading.Event()
+        self._idle.set()
+
+    def begin(self) -> None:
+        with self._lock:
+            self._active += 1
+            self._idle.clear()
+
+    def end(self) -> None:
+        with self._lock:
+            self._active -= 1
+            if self._active <= 0:
+                self._idle.set()
+
+    def wait(self, timeout: float) -> bool:
+        return self._idle.wait(max(0.0, timeout))
+
+
+_REFRESH_TRACKER = _RefreshTracker()
+
+
+class _AccountError(gemini_accounts.GeminiAccountError):
+    """A controlled error that is safe to cache and show on the card."""
+
+
+class _ForbiddenError(_AccountError):
+    """The account has no license for this endpoint."""
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    # curl converts fractions of a millisecond to zero (no timeout).
+    if remaining < 0.001:
+        raise TimeoutError
+    return remaining
+
+
+def _post(
+    url: str, deadline: float, service: str = "Gemini", *,
+    read_deadline: float | None = None, **kwargs,
+) -> dict:
+    response = requests.post(
+        url, timeout=min(REQUEST_TIMEOUT, _remaining(deadline)),
+        allow_redirects=False, stream=True, impersonate="chrome", **kwargs,
+    )
+    check_deadline = deadline if read_deadline is None else read_deadline
+    try:
+        status = response.status_code
+        _remaining(check_deadline)
+        if status == 401 and url != _TOKEN_URL:
+            raise PermissionError
+        if status == 403 and url != _TOKEN_URL:
+            raise _ForbiddenError(common.http_error_message(status, service))
+        if status != 200:
+            if url == _TOKEN_URL and status in (400, 401, 403):
+                raise _AccountError("Google rejected the refresh token or OAuth client.")
+            raise _AccountError(common.http_error_message(status, service))
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=65536):
+            _remaining(check_deadline)
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise _AccountError("Invalid response from Google.")
+            total += len(chunk)
+            if total > _MAX_RESPONSE_BYTES:
+                raise _AccountError("Google response exceeded the size limit.")
+            chunks.append(bytes(chunk))
+        _remaining(check_deadline)
+        body = b"".join(chunks)
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        raise _AccountError("Invalid response from Google.") from None
+    if not isinstance(payload, dict) or "error" in payload:
+        raise _AccountError("Invalid response from Google.")
+    return payload
+
+
+@functools.lru_cache(maxsize=1)
+def _agy_version() -> str:
+    """Version reported by ``agy --version`` (offline, cached)."""
+    binary = _agy_binary()
+    if not binary:
+        return _AGY_UA_FALLBACK_VERSION
+    try:
+        proc = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True,
+            timeout=_AGY_UA_TIMEOUT, check=False,
+        )
+        match = _VERSION_RE.search(proc.stdout or "")
+        if match:
+            return match.group(0)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return _AGY_UA_FALLBACK_VERSION
+
+
+def _agy_user_agent() -> str:
+    """The client identity the Cloud Code quota endpoints accept."""
+    os_type = {"darwin": "darwin", "win32": "windows"}.get(sys.platform, sys.platform)
+    machine = platform.machine().lower()
+    arch = _ARCH_ALIASES.get(machine, machine or "amd64")
+    return (
+        f"antigravity/cli/{_agy_version()} (aidev_client; os_type={os_type}; "
+        f"arch={arch}; cl={_AGY_UA_CLIENT}; auth_method=consumer)"
+    )
+
+
+def _quota_headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}", "User-Agent": _agy_user_agent()}
+
+
+def _extract_agy_credentials_from_bytes(data: bytes) -> list[tuple[str, str]]:
+    """Extract candidate OAuth client pairs embedded in the agy binary."""
+    ids: list[str] = []
+    pos = 0
+    while (idx := data.find(_CLIENT_ID_SUFFIX, pos)) != -1:
+        window = data[max(0, idx - 64):idx + len(_CLIENT_ID_SUFFIX)]
+        for match in _CLIENT_ID_RE.finditer(window):
+            cid = match.group(0).decode("ascii")
+            if cid not in ids:
+                ids.append(cid)
+        pos = idx + len(_CLIENT_ID_SUFFIX)
+    secrets: list[str] = []
+    pos = 0
+    while (idx := data.find(_CLIENT_SECRET_PREFIX, pos)) != -1:
+        match = _CLIENT_SECRET_RE.match(data, idx, idx + 35)
+        if match:
+            secret = match.group(0).decode("ascii")
+            if secret not in secrets:
+                secrets.append(secret)
+        pos = idx + len(_CLIENT_SECRET_PREFIX)
+    if not ids or not secrets:
+        return []
+    ordered_ids = [cid for cid in ids if len(cid) == 73] + [cid for cid in ids if len(cid) != 73]
+    candidates: list[tuple[str, str]] = []
+    for pair in list(zip(ordered_ids, secrets)) + [
+        (cid, secret) for cid in ordered_ids for secret in secrets
+    ]:
+        if pair not in candidates:
+            candidates.append(pair)
+    return candidates
+
+
+@functools.lru_cache(maxsize=1)
+def _agy_binary_credentials() -> list[tuple[str, str]]:
+    """Read OAuth client credentials embedded in the installed agy binary."""
+    binary = _agy_binary()
+    if not binary:
+        return []
+    try:
+        return _extract_agy_credentials_from_bytes(Path(binary).read_bytes())
+    except OSError:
+        return []
+
+
+def _client_credential_candidates(client: dict) -> list[tuple[str, str]]:
+    """Configured credentials, or the agy binary fallback when both are absent."""
+    client_id = str(client.get("client_id") or "")
+    client_secret = str(client.get("client_secret") or "")
+    if client_id and client_secret:
+        return [(client_id, client_secret)]
+    if not client_id and not client_secret:
+        from_binary = _agy_binary_credentials()
+        if from_binary:
+            return list(from_binary)
+    missing = [
+        key for key, value in (
+            ("GEMINI_CLIENT_ID", client_id), ("GEMINI_CLIENT_SECRET", client_secret)
+        ) if not value
+    ]
+    raise _AccountError(
+        "Set GEMINI_CLIENT_ID and GEMINI_CLIENT_SECRET in gemini.conf to refresh tokens. "
+        f"Missing: {', '.join(missing)}."
+    )
+
+
+def _credentials_digest(key: str, client: dict) -> str:
+    """Bind cache and in-flight work to the token and configured client."""
+    return hashlib.sha256("\0".join([
+        key, str(client.get("client_id") or ""), str(client.get("client_secret") or "")
+    ]).encode()).hexdigest()
+
+
+def _refresh_access_token(
+    refresh_token: str, client: dict, deadline: float, secrets: list[str], token_info: dict
+) -> tuple[str, str | None]:
+    candidates = _client_credential_candidates(client)
+    last_error: Exception | None = None
+    for client_id, client_secret in candidates:
+        secrets.extend([client_id, client_secret])
+        started = time.monotonic()
+        exchange_timeout = min(REQUEST_TIMEOUT, _remaining(deadline))
+        # A response that arrives just after the account deadline can still
+        # contain a rotated token. Reserve guards the normal case; this extra
+        # read window and the provider grace wait finish a slow exchange that
+        # already started, without accepting an unbounded response.
+        read_deadline = started + exchange_timeout + 1.0
+        try:
+            payload = _post(_TOKEN_URL, deadline, read_deadline=read_deadline, json={
+                "client_id": client_id, "client_secret": client_secret,
+                "refresh_token": refresh_token, "grant_type": "refresh_token",
+            })
+        except TimeoutError:
+            raise
+        except _AccountError as error:
+            last_error = error
+            continue
+        except Exception:
+            last_error = _AccountError("Google token request failed.")
+            continue
+        access = payload.get("access_token")
+        if not isinstance(access, str) or not access or not access.isprintable():
+            raise _AccountError("Google returned no usable access token.")
+        rotated = payload.get("refresh_token")
+        if rotated in (None, ""):
+            rotated = None
+        elif not isinstance(rotated, str) or not rotated.strip() or not rotated.isprintable():
+            raise _AccountError("Google returned an invalid refresh token.")
+        else:
+            rotated = rotated.strip()
+        lifetime = finite_float(payload.get("expires_in"))
+        token_info["expires_in"] = lifetime if lifetime and lifetime > 0 else 3600.0
+        return access, rotated
+    if isinstance(last_error, _AccountError):
+        raise last_error
+    raise _AccountError("Google token request failed.")
+
+
+def _cached_access_token(path: Path, digest: str) -> str | None:
+    if path.is_symlink() or not common._tighten_cache_mode(path):
+        return None
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(cached, dict) and cached.get("digest") == digest:
+            token = cached.get("access_token")
+            expires = finite_float(cached.get("expires_at"))
+            if isinstance(token, str) and token and expires and expires > time.time() + 60:
+                return token
+    except (ValueError, OSError):
+        pass
+    return None
+
+
+def _write_token_cache(path: Path, digest: str, token: str, lifetime: float) -> None:
+    if lifetime <= 60 or path.is_symlink():
+        return
+    data = {"access_token": token, "expires_at": time.time() + lifetime, "digest": digest}
+    try:
+        atomic_write_text(path, json.dumps(data), 0o600)
+    except OSError:
+        # The token is still usable for the current request.
+        pass
+
+
+def _cache_account_id(account: dict) -> str:
+    workspace = account.get("workspace_id")
+    if isinstance(workspace, str) and workspace:
+        return workspace
+    return gemini_accounts.account_id(account)
+
+
+def _access_token(
+    account: dict, client: dict, deadline: float, *, refresh: bool, secrets: list[str]
+) -> str:
+    while True:
+        if time.monotonic() >= deadline - 0.001:
+            raise TimeoutError
+        stable_id = _cache_account_id(account)
+        path = common.CACHE_DIR / f"gemini-token-{stable_id}.json"
+        digest = _credentials_digest(account["key"], client)
+        if not refresh:
+            cached = _cached_access_token(path, digest)
+            if cached:
+                return cached
+
+        def exchange(token: str) -> tuple[str, str | None]:
+            token_info: dict = {}
+            access, rotated = _refresh_access_token(token, client, deadline, secrets, token_info)
+            # Cache by the new token's digest before the locked CAS write, so
+            # another waiter can use it once the saved token rotates.
+            new_key = rotated or token
+            new_path = common.CACHE_DIR / f"gemini-token-{stable_id}.json"
+            lifetime = finite_float(token_info.get("expires_in")) or 0.0
+            _write_token_cache(new_path, _credentials_digest(new_key, client), access, lifetime)
+            return access, rotated
+
+        _REFRESH_TRACKER.begin()
+        try:
+            result = gemini_accounts.refresh_saved_account(
+                account, exchange, CONFIG_PATH, deadline=deadline
+            )
+        finally:
+            _REFRESH_TRACKER.end()
+        if result is None:
+            raise _AccountError("Gemini account was removed or replaced while refreshing.")
+        account.update({key: result[key] for key in ("key", "id", "index", "title") if key in result})
+        secrets.append(account["key"])
+        access = result.get("access_token")
+        if not isinstance(access, str) or not access:
+            # Another caller is exchanging this token or already rotated it.
+            # Poll the short-lived marker/cache only inside the account deadline.
+            remaining = deadline - time.monotonic()
+            if remaining < 0.001:
+                raise TimeoutError
+            time.sleep(min(0.05, remaining - 0.001))
+            refresh = False
+            continue
+        secrets.append(access)
+        return access
+
+
+def _read_project_id() -> str:
+    try:
+        return PROJECT_ID_PATH.read_text(encoding="utf-8").strip() or " "
+    except OSError:
+        return " "
+
+
+def _fetch_code_assist(access_token: str, deadline: float) -> dict:
+    body = {"metadata": {
+        "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI",
+    }}
+    for host in _QUOTA_HOSTS:
+        try:
+            payload = _post(host + _CODE_ASSIST_METHOD, deadline,
+                            headers=_quota_headers(access_token), json=body)
+        except TimeoutError:
+            raise
+        except Exception:
+            continue
+        project = payload.get("cloudaicompanionProject")
+        if isinstance(project, str) and project.strip():
+            return {"project": project}
+    return {}
+
+
+def _fetch_quota_summary(access_token: str, project: str, deadline: float) -> dict:
+    last_error: Exception | None = None
+    for host in _QUOTA_HOSTS:
+        try:
+            return _post(host + _QUOTA_METHOD, deadline,
+                         headers=_quota_headers(access_token), json={"project": project})
+        except TimeoutError:
+            raise
+        except (PermissionError, _ForbiddenError):
+            raise
+        except Exception as error:
+            last_error = error
+    if isinstance(last_error, _AccountError):
+        raise last_error
+    raise _AccountError("Gemini quota request failed on both hosts.")
+
+
+def _fetch_model_fractions(access_token: str, project: str, deadline: float) -> dict | None:
+    for host in _QUOTA_HOSTS:
+        try:
+            payload = _post(host + _MODELS_METHOD, deadline,
+                            headers=_quota_headers(access_token), json={"project": project})
+        except TimeoutError:
+            raise
+        except Exception:
+            continue
+        models = payload.get("models")
+        if isinstance(models, dict) and models:
+            return models
+    return None
+
+
+def _worst_gemini_bucket(models: dict) -> dict | None:
+    worst: dict | None = None
+    for model_id, entry in models.items():
+        model_name = str(model_id)
+        if "gemini" not in model_name.lower() or _is_argon_quota(model_name):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        quota = entry.get("quotaInfo")
+        if not isinstance(quota, dict):
+            continue
+        raw = quota.get("remainingFraction")
+        if raw is None or isinstance(raw, bool):
+            continue
+        fraction = finite_float(raw)
+        if fraction is None:
+            continue
+        fraction = max(0.0, min(1.0, fraction))
+        if worst is None or fraction < worst["fraction"]:
+            worst = {"fraction": fraction, "reset_at": str(quota.get("resetTime") or "")}
+    if worst is None:
+        return None
+    return {
+        "bucket_id": "gemini-5h", "display_name": "Five Hour Limit Remaining",
+        "window": "5h", "reset_at": worst["reset_at"],
+        "usage_percent": round((1.0 - worst["fraction"]) * 100.0, 2),
+    }
+
+
+def _ensure_gemini_pool(
+    groups: list, access_token: str, project: str, fetch_model_fractions=None,
+    *, deadline: float | None = None,
+) -> list:
+    if deadline is None:
+        deadline = time.monotonic() + REQUEST_TIMEOUT
+    if fetch_model_fractions is None:
+        fetch_model_fractions = lambda token, proj: _fetch_model_fractions(token, proj, deadline)
+
+    def is_gemini_group(group: object) -> bool:
+        return isinstance(group, dict) and _known_quota_pool(str(group.get("name") or "")) == "Gemini"
+
+    for group in groups:
+        if not is_gemini_group(group):
+            continue
+        for bucket in group.get("buckets") or []:
+            if isinstance(bucket, dict) and _window_label(bucket) == "5h":
+                return groups
+    models = fetch_model_fractions(access_token, project)
+    if not models:
+        return groups
+    bucket = _worst_gemini_bucket(models)
+    if bucket is None:
+        return groups
+    for group in groups:
+        if is_gemini_group(group):
+            group.setdefault("buckets", []).append(bucket)
+            return groups
+    groups.append({"name": "Gemini Models", "buckets": [bucket]})
+    return groups
+
+
+def _account_groups(account: dict, client: dict, deadline: float) -> list[dict]:
+    secrets = [account["key"]]
+    if client.get("client_id"):
+        secrets.append(str(client["client_id"]))
+    if client.get("client_secret"):
+        secrets.append(str(client["client_secret"]))
+    for refresh in (False, True):
+        token = _access_token(account, client, deadline, refresh=refresh, secrets=secrets)
+        assist = _fetch_code_assist(token, deadline)
+        project = str(assist.get("project") or "") or _read_project_id()
+        try:
+            summary = _fetch_quota_summary(token, project, deadline)
+        except PermissionError:
+            continue  # Retry a rejected access token once with a fresh token.
+        groups = _parse_usage(summary, summary=True)
+        groups = _ensure_gemini_pool(groups, token, project, deadline=deadline)
+        if not any(group["buckets"] for group in groups):
+            raise _AccountError("Google returned no usable quota buckets.")
+        return common.redact_known_secret_json(groups, *secrets, token)
+    raise _AccountError("Google rejected the access token.")
+
+
+def _start_account(account: dict, client: dict, deadline: float) -> Future:
+    """Share in-flight requests across watch cycles and bound active requests."""
+    digest = hashlib.sha256((
+        _credentials_digest(account["key"], client) + "\0"
+        + str(account.get("workspace_id") or "")
+    ).encode()).hexdigest()
+
+    def run():
+        result = {"_error": {"message": "Gemini request failed."}}
+        try:
+            if not _ACCOUNT_SLOTS.acquire(timeout=_remaining(deadline)):
+                raise TimeoutError
+            try:
+                _remaining(deadline)
+                result = {"groups": _account_groups(account, client, deadline)}
+            finally:
+                _ACCOUNT_SLOTS.release()
+        except (TimeoutError, gemini_accounts.GeminiRefreshDeferred):
+            result = {"_error": {"message": "Gemini account timed out."}}
+        except gemini_accounts.GeminiAccountError as error:
+            result = {"_error": {"message": str(error)}}
+        except BaseException:
+            # Transport exceptions can contain request headers and form data.
+            pass
+        finally:
+            with _ACCOUNT_LOCK:
+                future.set_result(result)
+                if _ACCOUNT_FETCHES.get(digest) is future:
+                    del _ACCOUNT_FETCHES[digest]
+
+    with _ACCOUNT_LOCK:
+        if digest in _ACCOUNT_FETCHES:
+            return _ACCOUNT_FETCHES[digest]
+        future = Future()
+        _ACCOUNT_FETCHES[digest] = future
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError:
+            future.set_result({"_error": {"message": "Could not start Gemini request."}})
+            del _ACCOUNT_FETCHES[digest]
+        return future
+
+
+def _clean_token_cache(allowed: set[str]) -> None:
+    """Remove access tokens of accounts that are no longer configured."""
+    try:
+        for path in common.CACHE_DIR.glob("gemini-token-*.json"):
+            if path.name.removeprefix("gemini-token-").removesuffix(".json") not in allowed:
+                path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _saved_usages(accounts: list[dict], values: dict) -> list[dict]:
+    client = {"client_id": str(values.get("GEMINI_CLIENT_ID") or ""),
+              "client_secret": str(values.get("GEMINI_CLIENT_SECRET") or "")}
+    ids = gemini_accounts.workspace_ids(accounts)
+    token_material = [
+        hashlib.sha256(str(account["key"]).encode()).hexdigest() for account in accounts
+    ]
+    client_digest = hashlib.sha256("\0".join([
+        *ids, *token_material, client["client_id"], client["client_secret"],
+    ]).encode()).hexdigest()
+    budget = ACCOUNT_FETCH_DEADLINE
+    outer = common.ACTIVE_PROVIDER_TIMEOUT
+    outer_seconds = (
+        float(outer) if isinstance(outer, (int, float))
+        and not isinstance(outer, bool) and outer > 0 else None
+    )
+    if outer_seconds is not None:
+        # Leave room for a full token exchange in the normal outer budget,
+        # while small budgets keep the stricter half-budget rule.
+        budget = min(budget, max(outer_seconds / 2, outer_seconds - DEADLINE_OUTER_MARGIN))
+    deadline = time.monotonic() + budget
+    grace = REFRESH_GRACE_SECONDS
+    if outer_seconds is not None:
+        grace = min(grace, outer_seconds * 0.2)
+    # Keep one quota cache event for all cards. Titles are applied after the
+    # cache read so renames are visible immediately, including on errors.
+
+    def fetch():
+        snapshots = []
+        for account, workspace in zip(accounts, ids):
+            snapshot = dict(account)
+            snapshot["workspace_id"] = workspace
+            snapshots.append(snapshot)
+        futures = [_start_account(snapshot, client, deadline) for snapshot in snapshots]
+        wait(futures, timeout=max(0, deadline - time.monotonic()))
+        # Do not return timeout cards while a started exchange is still
+        # finishing. Reserve normally keeps it before the deadline; this short
+        # wait covers the response write and stays inside the outer deadline.
+        _REFRESH_TRACKER.wait(grace)
+        return {
+            workspace: future.result() if future.done() else {"_error": {"message": "Gemini account timed out."}}
+            for workspace, future in zip(ids, futures)
+        }
+
+    def ttl_for(data):
+        if not isinstance(data, dict) or set(data) != {"_accounts", "_client"}:
+            return 0
+        if data["_client"] != client_digest:
+            return 0
+        entries = data["_accounts"]
+        if not isinstance(entries, dict) or entries.keys() != set(ids):
+            return 0
+        if not all(isinstance(item, dict) for item in entries.values()):
+            return 0
+        return 15 if any("_error" in item for item in entries.values()) else CACHE_TTL
+
+    data = get_cached_or_fetch(
+        "gemini-accounts",
+        lambda: {"_client": client_digest, "_accounts": fetch()},
+        ttl=CACHE_TTL, ttl_for=ttl_for, wait_timeout=min(4.0, budget / 2),
+    )
+    entries = data["_accounts"]
+    # Removed accounts must not leave their access tokens in the cache.
+    _clean_token_cache(set(ids))
+    return [
+        {**entries[workspace], "identity": {
+            "account": True, "account_title": title, "plan": title, "source": "oauth",
+            "workspace_id": workspace, "key_fingerprint": workspace,
+        }}
+        for account, title, workspace in zip(accounts, gemini_accounts.account_titles(accounts), ids)
+    ]
+
+
 # ==================== Fetching ====================
 
 
@@ -637,9 +1273,23 @@ def _fetch_gemini_usage_uncached() -> dict:
     return {"groups": groups}
 
 
-def get_gemini_usage(browsers: list[str] | None = None) -> dict:
-    # ``browsers`` is accepted for call-site compatibility; this provider
-    # uses the agy CLI and never browser cookies.
+def get_gemini_usage(browsers: list[str] | None = None) -> dict | list[dict]:
+    # Read client credentials and accounts from one snapshot. A missing file
+    # keeps the agy fallback. An unreadable file is an error and must not wipe
+    # saved account cards or their token caches.
+    try:
+        values = read_conf(CONFIG_PATH)
+    except FileNotFoundError:
+        values = {}
+    except (OSError, UnicodeDecodeError):
+        raise RuntimeError(
+            "gemini.conf could not be read; check its permissions or encoding."
+        ) from None
+    accounts = gemini_accounts.accounts_from_values(values)
+    if accounts:
+        return _saved_usages(accounts, values)
+    _clean_token_cache(set())
+
     usage = get_cached_or_fetch("gemini", _fetch_gemini_usage_uncached, ttl=CACHE_TTL)
     # The labels are read on every call, so an edit of gemini.conf shows at
     # once and is never hidden by the cached quota.
@@ -649,7 +1299,11 @@ def get_gemini_usage(browsers: list[str] | None = None) -> dict:
 # ==================== Standalone CLI ====================
 
 
-def print_cli(usage: dict) -> None:
+def print_cli(usage: dict | list[dict]) -> None:
+    if isinstance(usage, list):
+        for item in usage:
+            print_cli(item)
+        return
     identity = usage.get("identity") if isinstance(usage, dict) else None
     if isinstance(identity, dict):
         if identity.get("plan"):
@@ -657,6 +1311,9 @@ def print_cli(usage: dict) -> None:
         if identity.get("email"):
             print(f"User              : {identity['email']}")
 
+    if "_error" in usage:
+        print(usage["_error"]["message"], file=sys.stderr)
+        return
     for label, w in gemini_usage_windows(usage):
         used = float(w["usage_percent"])
         remaining = max(0.0, 100.0 - used)

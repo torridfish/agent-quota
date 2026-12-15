@@ -7,6 +7,7 @@ import {
     saveChange,
     saveClaudeAccounts,
     saveCodexAccounts,
+    saveGeminiAccounts,
     saveGeminiLabels,
     saveGoAccounts,
     saveSecret,
@@ -15,6 +16,7 @@ import {
     showToast,
     startCliSignIn,
     state,
+    subscribe,
     toggleAccount,
     toggleWorkspace,
 } from './store.js';
@@ -33,6 +35,13 @@ import {
     uiIcon,
 } from './ui.js';
 
+// Server sign-in state can gain a URL or device code while the CLI waits.
+subscribe('cli-signin', () => {
+    const content = document.getElementById('content');
+    if (content && state.data)
+        renderProviders(content);
+});
+
 // Which provider cards are expanded survives re-renders (e.g. after a save).
 const openIds = new Set();
 // A shared account editor write is in flight. Module scope so a
@@ -41,6 +50,8 @@ let accountsBusy = false;
 // The same guard for the Claude account editor, kept separate so a write in
 // one provider's editor cannot block the other's.
 let claudeAccountsBusy = false;
+// Lock each token editor across renders during its own save.
+const busyAccountEditors = new Set();
 
 const REFRESH_PRESETS = [
     [30, '30 seconds'],
@@ -71,6 +82,13 @@ function connectionSummary(provider) {
         if (count)
             return {text: `${count} account${count === 1 ? '' : 's'} from go.conf`, tone: ''};
         return {text: 'Single key from opencode auth.json', tone: 'muted'};
+    }
+    if (provider.id === 'gemini') {
+        if (state.data.geminiAccountsError)
+            return {text: 'gemini.conf could not be read', tone: 'warn'};
+        const count = state.data.geminiAccounts?.length ?? 0;
+        if (count)
+            return {text: `${count} account${count === 1 ? '' : 's'} from gemini.conf`, tone: ''};
     }
     if (provider.id === 'zen') {
         if (state.data.zenWorkspacesError)
@@ -280,15 +298,13 @@ const ACCOUNT_EDITOR = {
     },
 };
 
-let cliPollTimer = 0;
-let cliPollProvider = '';
+const cliPollTimers = new Map();
 
 function scheduleCliPoll(providerId) {
-    if (cliPollTimer)
+    if (cliPollTimers.has(providerId))
         return;
-    cliPollProvider = providerId;
     const tick = async () => {
-        cliPollTimer = 0;
+        cliPollTimers.delete(providerId);
         const active = state.data?.cliSignIns?.[providerId];
         if (!active || !['starting', 'running', 'waiting'].includes(active.state))
             return;
@@ -298,16 +314,15 @@ function scheduleCliPoll(providerId) {
             // A failed poll leaves the last known state; the user can retry.
         }
         const next = state.data?.cliSignIns?.[providerId];
+        rerender();
         if (next && ['starting', 'running', 'waiting'].includes(next.state)) {
-            cliPollTimer = window.setTimeout(tick, 1500);
-        } else {
-            rerender();
+            cliPollTimers.set(providerId, window.setTimeout(tick, 1500));
         }
     };
-    cliPollTimer = window.setTimeout(tick, 800);
+    cliPollTimers.set(providerId, window.setTimeout(tick, 800));
 }
 
-function cliSignInPanel(providerId) {
+export function cliSignInPanel(providerId) {
     const title = providerId === 'claude' ? 'Claude' : 'Codex';
     const signIn = state.data.cliSignIns?.[providerId] ?? null;
     const envVar = providerId === 'claude' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME';
@@ -321,11 +336,12 @@ function cliSignInPanel(providerId) {
             showToast(`Could not copy ${label.toLowerCase()}.`, true);
         }
     };
-    const start = button('Start CLI sign-in', {
+    const start = button(signIn?.accountId ? 'Restart CLI sign-in' : 'Start CLI sign-in', {
         className: 'button primary',
         onClick: async () => {
             try {
-                await startCliSignIn(providerId);
+                const options = signIn?.accountId ? {accountId: signIn.accountId} : {};
+                await startCliSignIn(providerId, options);
                 scheduleCliPoll(providerId);
                 rerender();
             } catch (_error) {
@@ -499,12 +515,28 @@ function accountsEditor(providerId) {
             if (event.key === 'Enter')
                 rename.click();
         });
+        const retry = cliDirectory
+            ? mark(button('Sign in', {
+                className: 'button',
+                title: 'Start CLI sign-in for this account',
+                onClick: () => once(async () => {
+                    try {
+                        await startCliSignIn('codex', {accountId: account.workspaceId}).catch(() => {});
+                        scheduleCliPoll('codex');
+                        rerender();
+                    } catch (_error) {
+                        // startCliSignIn already surfaced the error.
+                    }
+                }),
+            }))
+            : null;
         return h('div', {class: 'row sub-row'},
             h('div', {class: 'row-copy'},
                 h('div', {class: 'row-title', text: zen ? account.workspaceId : `Account ${account.index}`}),
                 h('div', {class: 'row-desc', text: copy.rowDesc})),
             h('div', {class: 'secret-controls'},
                 visibility(account),
+                retry,
                 input,
                 rename,
                 mark(button('Remove', {
@@ -544,10 +576,11 @@ function accountsEditor(providerId) {
                     const result = await save([...keptEntries(accounts), title ? {title} : {}], expected());
                     const created = Array.isArray(result) ? result[result.length - 1] : null;
                     announce(result, copy.added);
-                    rerender();
-                    if (created?.workspaceId)
+                    if (created?.workspaceId) {
                         await startCliSignIn('codex', {accountId: created.workspaceId}).catch(() => {});
-                    scheduleCliPoll('codex');
+                        scheduleCliPoll('codex');
+                    }
+                    rerender();
                 } catch (_error) {
                     // save already surfaced the error.
                 }
@@ -712,12 +745,26 @@ function claudeAccountsEditor() {
             if (event.key === 'Enter')
                 rename.click();
         });
+        const retry = mark(button('Sign in', {
+            className: 'button',
+            title: 'Start CLI sign-in for this account',
+            onClick: () => once(async () => {
+                try {
+                    await startCliSignIn('claude', {accountId: account.workspaceId}).catch(() => {});
+                    scheduleCliPoll('claude');
+                    rerender();
+                } catch (_error) {
+                    // startCliSignIn already surfaced the error.
+                }
+            }),
+        }));
         return h('div', {class: 'row sub-row'},
             h('div', {class: 'row-copy'},
                 h('div', {class: 'row-title', text: `Account ${account.index}`}),
                 h('div', {class: 'row-desc', text: 'Claude CLI config directory (CLAUDE_CONFIG_DIR). The title is shown on its popup card.'})),
             h('div', {class: 'secret-controls'},
                 visibility(account),
+                retry,
                 input,
                 rename,
                 mark(button('Remove', {
@@ -751,10 +798,11 @@ function claudeAccountsEditor() {
                 ], expected());
                 const created = Array.isArray(result) ? result[result.length - 1] : null;
                 showToast('Claude account directory added. Complete the CLI sign-in.');
-                rerender();
-                if (created?.workspaceId)
+                if (created?.workspaceId) {
                     await startCliSignIn('claude', {accountId: created.workspaceId}).catch(() => {});
-                scheduleCliPoll('claude');
+                    scheduleCliPoll('claude');
+                }
+                rerender();
             } catch (_error) {
                 // saveClaudeAccounts already surfaced the error.
             }
@@ -800,6 +848,211 @@ function claudeAccountsEditor() {
                 h('div', {class: 'row-desc',
                     text: 'Add a directory, then sign in with CLAUDE_CONFIG_DIR=<dir> claude auth login in its own config directory.'})),
             h('div', {class: 'secret-controls'}, titleInput, add)));
+}
+
+function geminiAccountsEditor() {
+    return tokenAccountsEditor({
+        id: 'gemini', name: 'Gemini', credential: 'refresh token',
+        accounts: state.data.geminiAccounts ?? [], error: state.data.geminiAccountsError,
+        save: (entries, expected) => saveGeminiAccounts(entries, expected),
+        fallback: 'agy',
+        instructions: 'Set GEMINI_CLIENT_ID and GEMINI_CLIENT_SECRET in ~/.config/agent-quota/gemini.conf. Use your own OAuth client with those credentials to obtain a refresh token for each account. Paste each token manually to add its card.',
+    });
+}
+
+function tokenAccountsEditor({id, name, credential, accounts, error, save, fallback, instructions}) {
+    // The page's view of the list, sent with every write so a stale tab cannot
+    // edit a different account after the indexes were renumbered.  The
+    // workspaceId is the account's fingerprint, so a replaced credential
+    // (same index and title) is still detected as a different account.
+    const expected = () => accounts.map(account => ({
+        index: account.index,
+        title: account.title,
+        workspaceId: account.workspaceId,
+    }));
+    // Titles here are the resolved ones, so saving a row makes its default
+    // explicit; that keeps the title stable when another account is removed.
+    const keptEntries = list => list.map(account => ({index: account.index, title: account.title}));
+    // One write at a time: a second request would carry the expected list from
+    // before the first one landed and be refused as stale.
+    const mark = node => {
+        node.dataset.tokenAccountControl = id;
+        node.dataset.baseDisabled = error ? '1' : '0';
+        node.disabled = Boolean(error) || busyAccountEditors.has(id);
+        return node;
+    };
+    const setBusy = value => {
+        if (value)
+            busyAccountEditors.add(id);
+        else
+            busyAccountEditors.delete(id);
+        for (const control of document.querySelectorAll(`[data-token-account-control="${id}"]`))
+            control.disabled = value || control.dataset.baseDisabled === '1';
+    };
+    const once = async action => {
+        if (error || busyAccountEditors.has(id))
+            return;
+        setBusy(true);
+        try {
+            await action();
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    // Which account cards the popup shows (`hidden-accounts`).  The switch
+    // only appears with two or more accounts: the last shown account cannot
+    // be hidden (turn the provider off instead).
+    const shownIds = new Set(shownAccountIds(
+        id, accounts.map(account => account.workspaceId).filter(Boolean),
+        state.settings['hidden-accounts'] ?? []));
+    const visibility = account => {
+        if (accounts.length < 2 || !account.workspaceId)
+            return null;
+        const control = switchControl(shownIds.has(account.workspaceId), async active => {
+            // Resolved at click time so quick successive toggles compose.
+            const saving = toggleAccount(id, account.workspaceId, active);
+            if (saving === null) {
+                showToast('Keep at least one account visible.', true);
+                rerender();
+                return;
+            }
+            await saving.catch(() => {});
+            rerender();
+        }, 'Show', {title: `Show ${account.title} in the popup`});
+        // Disabled with the other account controls while a write is in flight.
+        mark(control.querySelector('input'));
+        return control;
+    };
+
+    const accountRows = accounts.map(account => {
+        const input = h('input', {
+            type: 'text',
+            value: account.title,
+            maxlength: 40,
+            'aria-label': `Title for ${name} account ${account.index}`,
+        });
+        const rename = mark(button('Rename', {
+            className: 'button',
+            onClick: () => once(async () => {
+                const title = input.value.trim();
+                if (!title) {
+                    showToast('Enter a title first.', true);
+                    return;
+                }
+                try {
+                    await save(keptEntries(accounts).map(entry =>
+                        entry.index === account.index ? {...entry, title} : entry), expected());
+                    showToast(`Account ${account.index} renamed to ${title}.`);
+                    rerender();
+                } catch (_error) {
+                    // The store already surfaced the error.
+                }
+            }),
+        }));
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter')
+                rename.click();
+        });
+        return h('div', {class: 'row sub-row'},
+            h('div', {class: 'row-copy'},
+                h('div', {class: 'row-title', text: `Account ${account.index}`}),
+                h('div', {class: 'row-desc', text: `Saved ${credential}. The title is shown on its popup card.`})),
+            h('div', {class: 'secret-controls'},
+                visibility(account),
+                input,
+                rename,
+                mark(button('Remove', {
+                    className: 'button danger',
+                    onClick: () => once(async () => {
+                        try {
+                            await save(keptEntries(accounts)
+                                .filter(entry => entry.index !== account.index), expected());
+                            showToast(`Account ${account.index} removed.`);
+                            rerender();
+                        } catch (_error) {
+                            // The store already surfaced the error.
+                        }
+                    }),
+                }))));
+    });
+
+    const keyInput = h('input', {
+        type: 'password',
+        placeholder: `Paste ${credential}`,
+        autocomplete: 'new-password',
+        spellcheck: false,
+    });
+    const titleInput = h('input', {
+        type: 'text',
+        placeholder: 'Title (optional)',
+        maxlength: 40,
+    });
+    const add = mark(button('Add account', {
+        className: 'button primary',
+        onClick: () => once(async () => {
+            const key = keyInput.value.trim();
+            if (!key) {
+                showToast(`Paste a ${credential} first.`, true);
+                return;
+            }
+            const title = titleInput.value.trim();
+            try {
+                await save([
+                    ...keptEntries(accounts),
+                    title ? {key, title} : {key},
+                ], expected());
+                showToast(`${name} account added.`);
+                rerender();
+            } catch (_error) {
+                // The store already surfaced the error.
+            }
+        }),
+    }));
+    keyInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter')
+            add.click();
+    });
+    titleInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter')
+            add.click();
+    });
+
+    const errorRow = error
+        ? row('Account file', error, statusPill('Error', 'warn'))
+        : null;
+    const count = accounts.length;
+    return h('div', {class: 'workspace-group'},
+        row(`${name} accounts`,
+            error
+                ? `${id}.conf could not be read. Fix its permissions or contents, then reload.`
+                : count
+                    ? `${count} ${credential}${count === 1 ? '' : 's'} saved in ~/.config/agent-quota/${id}.conf.`
+                    : `No ${credential}s saved. Using ${fallback === 'agy' ? 'agy' : 'the signed-in browser account'}.`,
+            error
+                ? null
+                : count
+                    ? mark(button(`Use ${fallback} only`, {
+                        className: 'button ghost',
+                        onClick: () => once(async () => {
+                            try {
+                                await save([], expected());
+                                showToast(`Saved ${name} accounts removed.`);
+                                rerender();
+                            } catch (_error) {
+                                // The store already surfaced the error.
+                            }
+                        }),
+                    }))
+                : null),
+        errorRow,
+        accountRows,
+        h('div', {class: 'row sub-row'},
+            h('div', {class: 'row-copy'},
+                h('div', {class: 'row-title', text: 'Add an account'}),
+                h('div', {class: 'row-desc',
+                    text: instructions})),
+            h('div', {class: 'secret-controls'}, keyInput, titleInput, add)));
 }
 
 function geminiLabelsEditor() {
@@ -887,14 +1140,18 @@ function providerBody(provider) {
         parts.push(browser);
     if (provider.secret)
         parts.push(secretEditor(provider));
-    if (provider.id === 'claude' || provider.id === 'codex')
+    if (provider.id === 'claude' || provider.id === 'codex') {
+        const active = state.data.cliSignIns?.[provider.id];
+        if (active && ['starting', 'running', 'waiting'].includes(active.state))
+            scheduleCliPoll(provider.id);
         parts.push(cliSignInPanel(provider.id));
+    }
     if (provider.id === 'go' || provider.id === 'codex' || provider.id === 'zen')
         parts.push(accountsEditor(provider.id));
     if (provider.id === 'claude')
         parts.push(claudeAccountsEditor());
     if (provider.id === 'gemini')
-        parts.push(geminiLabelsEditor());
+        parts.push(geminiAccountsEditor(), geminiLabelsEditor());
     if (provider.id === 'codex') {
         // Saved Codex CLI accounts replace the workspace cards of the
         // ambient sign-in; the workspace editor returns once they are gone.

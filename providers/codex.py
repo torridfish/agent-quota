@@ -434,6 +434,27 @@ def _fetch_codex_account_usage_uncached(
                 raise _SafeError("Codex usage returned an invalid response")
             if "error" in usage_data and not usage_data.get("rate_limit"):
                 raise _SafeError("Codex usage returned an error response")
+            allowed = {
+                "plan_type",
+                "rate_limit",
+                "credits",
+                "spend_control",
+                "additional_rate_limits",
+                "individual_limit",
+                "individualLimit",
+                "account_id",
+                "accountId",
+                "email",
+            }
+            usage_data = {
+                key: value for key, value in usage_data.items() if key in allowed
+            }
+            usage_data = common.redact_known_secret_json(
+                usage_data,
+                auth.get("access_token"),
+                auth.get("refresh_token"),
+                auth.get("id_token"),
+            )
             return usage_data, auth
         except _DeadlineReached:
             raise
@@ -801,17 +822,12 @@ def get_codex_account_usages(accounts: list[dict]) -> list[dict]:
         fetched_identity: list[tuple[str, str, str]] = []
 
         def fetch() -> list[dict]:
-            if not _ACCOUNT_SLOTS.acquire(timeout=max(0.0, deadline_at - time.monotonic())):
-                raise _DeadlineReached("Codex account fetch deadline reached")
-            try:
-                data = _fetch_codex_account_usages_uncached(
-                    [account],
-                    deadline_at=deadline_at,
-                    deadline_seconds=ACCOUNTS_DEADLINE_SECONDS,
-                    refreshing=tracker,
-                )
-            finally:
-                _ACCOUNT_SLOTS.release()
+            data = _fetch_codex_account_usages_uncached(
+                [account],
+                deadline_at=deadline_at,
+                deadline_seconds=ACCOUNTS_DEADLINE_SECONDS,
+                refreshing=tracker,
+            )
             fetched_identity[:] = [_expected_from_item(item) for item in data]
             return data
 

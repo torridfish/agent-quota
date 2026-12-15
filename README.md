@@ -109,7 +109,7 @@ The backend is desktop-independent; the GNOME extension is one frontend among se
 | **OpenAI Codex** | One CLI config directory per account (`codex-homes`, `CODEX_HOME`) | Standard-seat 5-hour/7-day windows; workspace credit allowance when spend controls expose it; legacy usage-based seats show credits only |
 | **GitHub Copilot** | GitHub PAT or browser cookies | Monthly included Copilot quota and remaining allowance |
 | **Z.ai** | API token (web JWT or GLM Coding Plan key) | Quota windows and remaining allowance |
-| **Gemini (Antigravity)** | `agy -p /usage` | 5-hour and 7-day windows for Gemini, C/C, and other supported pools |
+| **Gemini (Antigravity)** | `agy -p /usage` (or saved OAuth accounts) | 5-hour and 7-day windows for Gemini, C/C, and other supported pools |
 | **OpenCode Go** | `opencode auth login`, or several API keys in `go.conf` | 5-hour, 7-day, and 30-day windows per account |
 | **OpenCode Zen** | Browser cookies, or several workspace IDs in `zen.conf` | Workspace credit balance per workspace |
 | **OpenRouter** | Management API key | Credit balance |
@@ -126,7 +126,7 @@ Pay-as-you-go balances are secondary to subscription windows, but remain first-c
 | Codex | Sign in with the official Codex CLI in each account directory: `CODEX_HOME=~/.config/agent-quota/codex-homes/<id> codex login`. The account in `~/.codex` is read only (see below). |
 | Copilot | Put a GitHub PAT with **Plan (read)** permission in `~/.config/agent-quota/copilot.conf`, or be logged into github.com for org-managed Copilot. |
 | Z.ai | Put a web JWT or GLM Coding Plan API key in `~/.config/agent-quota/zai.conf`. |
-| Gemini (Antigravity) | Install the `agy` CLI and run `agy` once to sign in. Optionally, write the plan and user labels in `~/.config/agent-quota/gemini.conf` (see below). |
+| Gemini (Antigravity) | Install the `agy` CLI and run `agy` once to sign in. Optionally, write the plan and user labels or saved OAuth accounts in `~/.config/agent-quota/gemini.conf` (see below). |
 | OpenCode Go | Run `opencode auth login` once; the key is read from `~/.local/share/opencode/auth.json`. For several accounts, add keys to `~/.config/agent-quota/go.conf` (see below). |
 | OpenCode Zen | Be logged into [opencode.ai](https://opencode.ai/zen). For several workspaces, add IDs to `~/.config/agent-quota/zen.conf` (see below). |
 | OpenRouter | Put a management key in `~/.config/agent-quota/openrouter.conf`. |
@@ -206,7 +206,7 @@ The balance endpoint does not report a currency, so the host is used to infer it
 
 ### Gemini (Antigravity)
 
-The quota comes from the official CLI: agent-quota runs `agy -p /usage --output-format json` and reads the quota pools from the JSON result. This slash command does not start a model turn, so it does not use quota. agent-quota does not read the `agy` OAuth token and does not call Google endpoints directly. If the result shows a model turn or comes from a command other than `/usage`, agent-quota shows an error and does not use the output. When `agy` is not on `PATH`, agent-quota also looks in `~/.local/bin/agy` and `/usr/local/bin/agy`. Before it asks for the quota, agent-quota runs `agy login --status`, which does not open a browser. agent-quota runs `/usage` only when this check reports that `agy` is signed in, because a signed-out `/usage` opens a browser login on every refresh. If `agy` is not signed in, agent-quota shows that you must run `agy login`. If the check fails (for example, an old `agy` that does not have `--status`), agent-quota shows an error. The check and `/usage` together have 25 seconds; after that, agent-quota stops `agy` and the processes that it started.
+With no saved accounts, the quota comes from the official CLI: agent-quota runs `agy -p /usage --output-format json` and reads the quota pools from the JSON result. This slash command does not start a model turn, so it does not use quota. In this mode, agent-quota does not read the `agy` OAuth token and does not call Google endpoints directly. If the result shows a model turn or comes from a command other than `/usage`, agent-quota shows an error and does not use the output. When `agy` is not on `PATH`, agent-quota also looks in `~/.local/bin/agy` and `/usr/local/bin/agy`. Before it asks for the quota, agent-quota runs `agy login --status`, which does not open a browser. agent-quota runs `/usage` only when this check reports that `agy` is signed in, because a signed-out `/usage` opens a browser login on every refresh. If `agy` is not signed in, agent-quota shows that you must run `agy login`. If the check fails (for example, an old `agy` that does not have `--status`), agent-quota shows an error. The check and `/usage` together have 25 seconds; after that, agent-quota stops `agy` and the processes that it started.
 
 Antigravity shares quota across model families. Supported pools, including `Gemini` and `C/C`, can report 5-hour and 7-day windows. Usage within a pool is proportional to token cost.
 
@@ -218,7 +218,41 @@ GEMINI_PLAN=Pro
 GEMINI_USER=you@example.com
 ```
 
-Both keys are optional. When a key is not set, agent-quota shows the same default as for any provider without a plan or user. agent-quota reads the file on every refresh, so a change shows at once. Earlier versions read `GEMINI_CLIENT_ID` and `GEMINI_CLIENT_SECRET` from this file. agent-quota now ignores them, and you can delete them.
+Both keys are optional. When a key is not set, agent-quota shows the same default as for any provider without a plan or user. agent-quota reads the file on every refresh, so a change shows at once. These two labels apply to the `agy` card. Saved accounts use their titles instead. The file also holds the OAuth client and refresh tokens for saved accounts, described below.
+
+### Gemini accounts
+
+`agy` holds one sign-in. To show more than one Gemini account, add refresh tokens to `~/.config/agent-quota/gemini.conf`:
+
+```ini
+GEMINI_CLIENT_ID=your-client-id
+GEMINI_CLIENT_SECRET=your-client-secret
+GEMINI_REFRESH_TOKEN_1=refresh-token-for-work
+GEMINI_TITLE_1=Work
+GEMINI_REFRESH_TOKEN_2=refresh-token-for-home
+GEMINI_TITLE_2=Home
+```
+
+`GEMINI_TITLE_<n>` is optional and must be unique. Without a title, the first free name from `Gemini`, `Gemini 2`, and later names is used. `GEMINI_ID_<n>` is the optional immutable card id. The tool writes it on the next save or token refresh, using the fingerprint of the current refresh token so an existing layout keeps its card. It never changes on its own, so a refresh-token rotation, a replaced token that keeps the id, or a rename does not move the card. Delete the line and the next save derives a new id from the current token. The GNOME settings page adds, renames, hides, and removes up to 10 accounts. A hand-written file can hold more. The first save removes stale spellings such as `GEMINI_REFRESH_TOKEN_0`. `GEMINI_PLAN` and `GEMINI_USER` still apply to the `agy` card.
+
+With no refresh tokens, the provider keeps the `agy` behavior above. With one or more refresh tokens, the provider stops using `agy` and reads quota through Google OAuth and the Cloud Code API. Each account becomes one card with the identity `gemini:<stable id>` and its title in the `plan` field. A rename and automatic refresh-token rotation keep the card ID, position, gauge settings, hidden state, and account-scoped hidden pools. With two or more accounts, the **Show** switch on each account row (**Providers → Gemini**) hides or shows its card. The layout page and pool split also keep per-account cards. Saved accounts use `~/.cache/agent-quota/gemini-accounts.json`. Each access token is cached separately with mode 0600 in `~/.cache/agent-quota/gemini-token-<stable id>.json`. Errors are retried after 15 seconds, and an error card keeps the account title and id. Account requests run concurrently with four shared slots and a per-account deadline, so a slow or rejected account does not hide the other cards. Token exchanges run concurrently outside the credential-file lock, so a slow exchange does not block other accounts or a settings save. A short-lived `GEMINI_REFRESHING_<fingerprint>` marker prevents two processes from exchanging the same refresh token at the same time; a marker older than 30 seconds expires. A rotated refresh token returned by Google is written back to `gemini.conf` in a short locked compare-and-swap edit without renumbering the other accounts.
+
+Quota requests use the `antigravity/cli/<version>` client identity reported by the installed `agy`, try `daily-cloudcode-pa.googleapis.com` before `cloudcode-pa.googleapis.com`, fall back to the CLI project cache when `loadCodeAssist` returns no project, and backfill a missing Gemini 5h bucket from `fetchAvailableModels`. Response bodies are limited to 4 MB before JSON decoding.
+
+An unreadable or invalid UTF-8 `gemini.conf` shows an error card. It does not fall back to `agy` and does not remove saved access-token caches. Only a missing file or a readable file without refresh tokens uses the `agy` fallback.
+
+#### Create a refresh token manually
+
+When `GEMINI_CLIENT_ID` and `GEMINI_CLIENT_SECRET` are both set, the provider uses that Google OAuth client for token refresh. When neither is set, it falls back to the OAuth client credentials embedded in the installed `agy` binary. The binary does not supply extra refresh tokens. User-configured client credentials take priority. To create one token for another Google account:
+
+1. Create a **Web application** OAuth client in the Google Cloud Console. Add `https://developers.google.com/oauthplayground` as an authorized redirect URI.
+2. Open the [OAuth Playground](https://developers.google.com/oauthplayground/). Open its settings and select **Use your own OAuth credentials**. Enter the client ID and secret from step 1.
+3. Select the `https://www.googleapis.com/auth/cloud-platform` scope. Authorize with the Google account that you want to add, then exchange the authorization code for tokens with offline access.
+4. Copy the refresh token into `GEMINI_REFRESH_TOKEN_<n>`. Repeat the authorization with another Google account for each additional refresh token. All tokens can use the same client ID and secret.
+
+Google documents this OAuth flow, but it does not publish `retrieveUserQuotaSummary` as a public API for user-created OAuth clients. Google can reject a refresh token or quota request even when token refresh succeeds. The account card then shows the error. A Google Cloud project in OAuth **Testing** status can also give refresh tokens that expire after seven days for sensitive scopes.
+
+The settings server exposes saved account titles and fingerprints at `GET/POST /api/gemini-accounts`. Refresh tokens and client secrets are write-only and are never returned by the API, CLI JSON, or state file.
 
 ### Codex workspaces and seats
 
@@ -333,11 +367,11 @@ If the widget layout ever throws while rendering, the popup shows a plain "Canno
 
 ## Caching
 
-Agent Quota caches results in `~/.cache/agent-quota/`. Claude and Codex cache each account separately under a key derived from its config directory id, title and directory path; the cached identity also records a credential-file digest, so a changed credential invalidates that account while other accounts stay cached. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai, Codex accounts, OpenCode Go, OpenCode Zen and Gemini. Concurrent runs coordinate through `.updating` marker files. If a cache write fails, the CLI warns once on stderr and the reported freshness still uses the fetch time.
+Agent Quota caches results in `~/.cache/agent-quota/`. Claude and Codex cache each account separately under a key derived from its config directory id, title and directory path; the cached identity also records a credential-file digest, so a changed credential invalidates that account while other accounts stay cached. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai, Codex accounts, OpenCode Go, OpenCode Zen, Gemini, and saved Gemini accounts. A saved Gemini result with an error lasts 15 seconds. Refreshed Gemini access tokens use one private file for each stable account id. Concurrent runs coordinate through `.updating` marker files. If a cache write fails, the CLI warns once on stderr and the reported freshness still uses the fetch time.
 
 ## Privacy
 
-- Browser cookies (for providers that still use them), API keys, and local CLI credentials are reused; no passwords are stored.
+- Browser cookies (for providers that still use them), API keys, local CLI credentials, and OAuth refresh tokens are reused; no passwords are stored. Saved Gemini accounts also store the user's OAuth client ID and secret in `gemini.conf` with mode 0600.
 - Claude and Codex accounts live in `~/.config/agent-quota/claude-homes/<id>/` and `~/.config/agent-quota/codex-homes/<id>/`; the user's own `~/.claude` and `~/.codex` sign-ins are read only.
 - API keys live only in `~/.config/agent-quota/*.conf` with restrictive permissions.
 - The GNOME settings page is served only on `127.0.0.1`, requires a per-launch token, and never exposes saved secret values.

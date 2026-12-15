@@ -473,6 +473,9 @@ export function migrateStoredLayout({
     const claudeAccountIds = statuses
         .filter(status => status?.key === 'claude' && status.workspace_id)
         .map(status => String(status.workspace_id));
+    const geminiAccountIds = statuses
+        .filter(status => status?.key === 'gemini' && status.workspace_id)
+        .map(status => String(status.workspace_id));
     // Numbered Zen workspaces use workspace-id cards, even when a workspace
     // failed. Without numbered entries the single browser/legacy card stays.
     const zenAccountIds = statuses
@@ -493,11 +496,12 @@ export function migrateStoredLayout({
     // newer title entry keeps its account when both exist.
     const titleMigrated = migrateAccountTitleLayoutJson(
         codexBare, 'go', goAccounts);
+    const claudeBare = migrateBareAccountLayoutJson(
+        migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds),
+        'claude', claudeAccountIds);
     return {
         layout: migrateBareAccountLayoutJson(
-            migrateBareAccountLayoutJson(
-                migrateBareAccountLayoutJson(titleMigrated, 'go', goAccountIds),
-                'claude', claudeAccountIds),
+            migrateBareAccountLayoutJson(claudeBare, 'gemini', geminiAccountIds),
             'zen', zenAccountIds),
         poolOptions: poolMigration.options,
         hiddenPools: poolMigration.hidden,

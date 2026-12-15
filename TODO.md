@@ -82,7 +82,8 @@ Suggested minimal shape:
 - [ ] Token-auth providers (`copilot`, `zai`, future `openrouter` /
   `deepseek`) — trivial: each instance stores a different token in its
   config file.
-- [ ] Cookie-auth providers (`claude`, `codex`, `zen`, `go`) — harder.
+- [ ] Cookie-auth providers (`copilot`, `zen`) — harder.
+  Claude and Codex now use one CLI config directory per account.
   Cookies are global per browser profile, so distinct instances must
   target distinct browser profiles. Requires extending `load_cookies` /
   the `--browser` flag to accept `browser:profile` (e.g.

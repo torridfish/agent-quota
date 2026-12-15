@@ -17,6 +17,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -36,6 +37,7 @@ toml_edit = importlib.import_module("toml_edit")
 go_accounts = importlib.import_module("go_accounts")
 claude_accounts = importlib.import_module("claude_accounts")
 codex_accounts = importlib.import_module("codex_accounts")
+gemini_accounts = importlib.import_module("gemini_accounts")
 
 _HOME = tempfile.TemporaryDirectory()
 # The lock directory comes from the home directory (XDG_CACHE_HOME is ignored),
@@ -676,7 +678,7 @@ class CliSignInTests(unittest.TestCase):
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], "/tmp/claude-home")
         self.assertEqual(env["HTTPS_PROXY"], "http://proxy.local:8080")
 
-    def test_start_surfaces_url_code_and_redacts_cli_output(self) -> None:
+    def test_start_surfaces_url_code_and_clears_them_when_cli_exits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bin_dir = root / "bin"
@@ -684,9 +686,10 @@ class CliSignInTests(unittest.TestCase):
             script = bin_dir / "claude"
             script.write_text(
                 "#!/bin/sh\n"
-                "echo 'Open https://claude.ai/oauth/authorize?code=xyz to continue'\n"
+                "echo 'Open https://claude.ai/oauth/authorize?state=xyz to continue'\n"
                 "echo 'Paste code: ABCD-1234'\n"
                 "echo 'token: sk-ant-should-not-leak'\n"
+                "sleep 0.8\n"
                 "exit 0\n",
                 encoding="utf-8",
             )
@@ -697,15 +700,91 @@ class CliSignInTests(unittest.TestCase):
                 "ANTHROPIC_BASE_URL": "https://gateway.example",
             }):
                 state = manager.start("claude")
-            self.assertEqual(state["state"], "done")
-            self.assertEqual(state["url"], "https://claude.ai/oauth/authorize?code=xyz")
+            self.assertEqual(state["state"], "waiting")
+            self.assertEqual(state["url"], "https://claude.ai/oauth/authorize?state=xyz")
             self.assertEqual(state["code"], "ABCD-1234")
             self.assertTrue(state["command"].startswith("CLAUDE_CONFIG_DIR="))
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                state = manager.state("claude")
+                if state["state"] == "done":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(state["state"], "done")
+            self.assertEqual(state["url"], "")
+            self.assertEqual(state["code"], "")
             self.assertNotIn("sk-ant-should-not-leak", json.dumps(state))
             self.assertNotIn("sk-ant-should-not-leak", json.dumps(manager.snapshot()))
             home = Path(state["home"])
             self.assertEqual(home.parent, root / "config" / "claude-homes")
             self.assertTrue(home.is_dir())
+
+    def test_delayed_url_is_visible_while_cli_waits_and_retry_keeps_account(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            script = bin_dir / "claude"
+            script.write_text(
+                "#!/bin/sh\n"
+                "sleep 0.8\n"
+                "echo 'Open https://claude.ai/oauth/authorize?state=abc'\n"
+                "sleep 5\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }):
+                started = manager.start("claude")
+                self.assertEqual(started["state"], "running")
+                self.assertEqual(started["url"], "")
+                deadline = time.monotonic() + 3
+                state = started
+                while time.monotonic() < deadline:
+                    state = manager.state("claude")
+                    if state["url"]:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(state["state"], "waiting")
+                self.assertEqual(state["url"], "https://claude.ai/oauth/authorize?state=abc")
+                account_id = state["accountId"]
+                manager.cancel("claude")
+                retried = manager.start("claude", account_id=account_id)
+                manager.cancel("claude")
+            self.assertEqual(len(manager.secrets.claude_accounts()), 1)
+            self.assertEqual(retried["accountId"], account_id)
+
+    def test_diagnostic_url_with_credentials_is_ignored_and_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            script = bin_dir / "claude"
+            script.write_text(
+                "#!/bin/sh\n"
+                "echo 'diagnostic https://example.com/diag?access_token=SECRETTOKEN'\n"
+                "echo 'bad https://claude.ai/oauth/authorize?access_token=SECRETTOKEN'\n"
+                "echo 'alias https://user:URLSECRET@claude.ai/oauth/authorize'\n"
+                "sleep 3\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }):
+                manager.start("claude")
+                time.sleep(0.2)
+                public = manager.state("claude")
+                snapshot = json.dumps(manager.snapshot())
+                manager.cancel("claude")
+            self.assertEqual(public["url"], "")
+            self.assertNotIn("SECRETTOKEN", snapshot)
+            self.assertNotIn("SECRETTOKEN", json.dumps(public))
+            self.assertNotIn("URLSECRET", snapshot)
+            self.assertNotIn("URLSECRET", json.dumps(public))
 
     def test_failed_cli_reports_status_without_credential_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -726,6 +805,40 @@ class CliSignInTests(unittest.TestCase):
             self.assertEqual(state["state"], "failed")
             self.assertIn("status 3", state["error"])
             self.assertNotIn("sk-secret-value", json.dumps(state))
+            self.assertEqual(state["url"], "")
+            self.assertEqual(state["code"], "")
+
+    def test_removing_account_cancels_its_active_sign_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            script = bin_dir / "codex"
+            script.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+            script.chmod(0o755)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }):
+                state = manager.start("codex")
+                self.assertEqual(state["state"], "running")
+                manager.cancel_if_removed("codex", [])
+                self.assertEqual(manager.state("codex")["state"], "cancelled")
+
+    def test_prepare_account_refuses_symlinked_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config"
+            homes = config / "claude-homes"
+            outside = root / "outside"
+            outside.mkdir()
+            homes.mkdir(parents=True)
+            (homes / "linked").symlink_to(outside, target_is_directory=True)
+            store = self._store(config)
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                manager = server.CliSignInManager(store)
+                manager.start("claude", account_id="linked")
+            self.assertFalse((outside / "account.json").exists())
 
 
 class GeminiLabelStoreTests(unittest.TestCase):
@@ -1750,6 +1863,21 @@ class SetLayoutTests(unittest.TestCase):
             app.set_layout({"layout": self.layout, "settings": {"layout-gap": 8}})
             self.assertEqual(app.backend.values["layout-gap"], 8)
             self.assertEqual(tomllib.loads(path.read_text())["gnome"]["layout-gap"], 8)
+
+    def test_gemini_workspace_hidden_accounts_and_pools(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self.app(Path(temporary) / "config.toml")
+            app.provider_ids = {"gemini"}
+            workspace = "gemini:1234567890abcdef"
+            settings = {
+                "hidden-accounts": [workspace],
+                "hidden-pools": [json.dumps({"key": workspace, "pool": "C/C"})],
+            }
+            app.set_layout({"layout": {"columns": 1, "providers": [
+                {"id": workspace, "gaugeColumns": 1, "order": []},
+            ]}, "settings": settings})
+            for key, value in settings.items():
+                self.assertEqual(app.backend.values[key], value)
 
     def test_account_title_migration_write_is_accepted(self) -> None:
         # The payload the settings-page migration sends: renamed fingerprint
@@ -3031,6 +3159,87 @@ class ConfigErrorReportingTests(unittest.TestCase):
             self.assertEqual(state["settings"]["hidden-metrics"], ["claude:7d"])
             self.assertEqual(state["metricOptions"], {"claude": ["7d"]})
 
+    def test_gemini_accounts_state_and_label_edits_keep_secrets_private(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            app = self.app(directory / "config.toml")
+            store = app.secrets = server.SecretStore([{"id": "gemini"}], directory)
+            labels = {"plan": "Pro", "user": "me@example.com"}
+            store.set_gemini_labels(labels)
+            saved = store.set_gemini_accounts([{"key": "private-token", "title": "Work"}], [])
+            state = app.state()
+            self.assertEqual(state["geminiLabels"], labels)
+            self.assertEqual(state["geminiAccounts"], saved)
+            self.assertIsNone(state["geminiAccountsError"])
+            self.assertNotIn("private-token", json.dumps(state))
+            store.set_gemini_labels({"plan": "Ultra", "user": ""})
+            self.assertEqual(store.gemini_accounts(), saved)
+            self.assertEqual(store.set_gemini_accounts([], saved), [])
+            self.assertEqual(store.gemini_labels()["plan"], "Ultra")
+
+    def test_gemini_save_is_not_stalled_by_an_active_token_exchange(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            app = self.app(directory / "config.toml")
+            store = app.secrets = server.SecretStore([{"id": "gemini"}], directory)
+            saved = store.set_gemini_accounts(
+                [{"key": "refresh-token", "title": "Work"}], []
+            )
+            path = directory / "gemini.conf"
+            account = gemini_accounts.load_saved_accounts(path)[0]
+            in_exchange = threading.Event()
+            release = threading.Event()
+
+            def exchange(token: str) -> tuple[str, str]:
+                in_exchange.set()
+                release.wait(5)
+                return "access-token", "rotated-token"
+
+            refresh = threading.Thread(target=gemini_accounts.refresh_saved_account, args=(
+                account, exchange, path), kwargs={"deadline": time.monotonic() + 20})
+            refresh.start()
+            self.assertTrue(in_exchange.wait(2))
+            timer = threading.Timer(0.6, release.set)
+            timer.start()
+            started = time.monotonic()
+            try:
+                updated = store.set_gemini_accounts(
+                    [{"index": 1, "title": "Renamed"}], saved
+                )
+                elapsed = time.monotonic() - started
+                read_started = time.monotonic()
+                state = app.state()
+                read_elapsed = time.monotonic() - read_started
+            finally:
+                timer.cancel()
+                release.set()
+                refresh.join(5)
+            self.assertFalse(refresh.is_alive())
+            self.assertLess(elapsed, 0.3)
+            self.assertLess(read_elapsed, 0.3)
+            self.assertEqual(updated[0]["title"], "Renamed")
+            self.assertEqual(state["geminiAccounts"], updated)
+            final = gemini_accounts.load_saved_accounts(path)[0]
+            self.assertEqual((final["key"], final["title"]), ("rotated-token", "Renamed"))
+
+    def test_gemini_accounts_unreadable_file_and_missing_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            app = self.app(directory / "config.toml")
+            app.secrets = server.SecretStore([{"id": "gemini"}], directory)
+            path = directory / "gemini.conf"
+            path.write_bytes(b"private-token\xff")
+            state = app.state()
+            self.assertEqual(state["geminiAccounts"], [])
+            self.assertIn("gemini.conf", state["geminiAccountsError"])
+            self.assertNotIn("private-token", state["geminiAccountsError"])
+            with self.assertRaises(server.CredentialFileError):
+                app.secrets.set_gemini_accounts([], [])
+            self.assertEqual(path.read_bytes(), b"private-token\xff")
+            store = server.SecretStore([], directory)
+            self.assertEqual(store.gemini_accounts(), [])
+            with self.assertRaises(ValueError):
+                store.set_gemini_accounts([], [])
     def test_zen_state_excludes_legacy_and_credentials(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
             toml_edit, "lock_dir", return_value=Path(tmp) / "locks"
@@ -3345,6 +3554,9 @@ class WriteFailureAtomicityTests(unittest.TestCase):
 
 class SettingsErrorHttpTests(unittest.TestCase):
     def post(self, app: object, route: str, body: dict) -> tuple[int, dict]:
+        return self.request(app, route, "POST", body)
+
+    def request(self, app, route, method, body=None, token="good-token") -> tuple[int, dict]:
         import http.client
         app.token = "good-token"
         httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -3357,8 +3569,8 @@ class SettingsErrorHttpTests(unittest.TestCase):
         self.addCleanup(httpd.shutdown)
         connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
         connection.request(
-            "POST", route, body=json.dumps(body),
-            headers={server.TOKEN_HEADER: "good-token", "Content-Type": "application/json"})
+            method, route, body=json.dumps(body) if body is not None else None,
+            headers={server.TOKEN_HEADER: token, "Content-Type": "application/json"})
         response = connection.getresponse()
         payload = json.loads(response.read())
         connection.close()
@@ -3397,6 +3609,38 @@ class SettingsErrorHttpTests(unittest.TestCase):
             "code": "credential_unreadable",
         })
 
+    def test_gemini_accounts_routes_guard_keys_and_stale_edits(self) -> None:
+        route = "/api/gemini-accounts"
+        with tempfile.TemporaryDirectory() as temporary:
+            app = mock.Mock(web_dir=Path(temporary))
+            app.secrets = server.SecretStore([{"id": "gemini"}], Path(temporary))
+            status, payload = self.post(app, route, {
+                "accounts": [{"key": "private-token", "title": "Work"}], "expected": [],
+            })
+            self.assertEqual(status, 200)
+            saved, = payload["accounts"]
+            self.assertEqual(set(saved), {"index", "title", "workspaceId"})
+            self.assertEqual((saved["index"], saved["title"]), (1, "Work"))
+            self.assertNotIn("private-token", json.dumps(payload))
+            self.assertEqual(self.request(app, route, "GET", token="bad")[0], 403)
+            self.assertEqual(self.request(app, route, "GET"), (200, payload))
+            for expected in (None, [], [dict(saved, workspaceId="old")]):
+                status, error = self.post(app, route, {"accounts": [], "expected": expected})
+                self.assertEqual(status, 400)
+                self.assertNotIn("private-token", json.dumps(error))
+            self.assertEqual(app.secrets.gemini_accounts(), payload["accounts"])
+
+    def test_gemini_accounts_routes_report_credential_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = mock.Mock(web_dir=Path(temporary))
+            app.secrets = server.SecretStore([{"id": "gemini"}], Path(temporary))
+            (Path(temporary) / "gemini.conf").write_bytes(b"private-token\xff")
+            for method in ("GET", "POST"):
+                status, payload = self.request(app, "/api/gemini-accounts", method,
+                    {"accounts": [], "expected": []} if method == "POST" else None)
+                self.assertEqual(status, 500)
+                self.assertEqual(payload["code"], "credential_unreadable")
+                self.assertNotIn("private-token", json.dumps(payload))
     def test_zen_workspaces_route_saves_and_rejects_stale_edits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
             toml_edit, "lock_dir", return_value=Path(tmp) / "locks"

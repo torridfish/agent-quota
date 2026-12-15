@@ -2,6 +2,7 @@
 
 import base64
 import json
+import multiprocessing
 import os
 import tempfile
 import threading
@@ -451,6 +452,297 @@ class CodexFetchTests(unittest.TestCase):
                 self.assertFalse(
                     codex._cache_matches(cached, [("A", ids[0], codex._account_digest(accounts2[0]))])
                 )
+
+
+def _child_refresh_worker(home_str, token, started_path, release_path, queue):
+    try:
+        home = Path(home_str)
+        account = {
+            "id": home.name,
+            "home": str(home),
+            "path": str(home),
+            "title": home.name,
+            "access_token": "old-access",
+            "refresh_token": token,
+        }
+
+        def exchange(refresh_token):
+            Path(started_path).write_text("started", encoding="utf-8")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not Path(release_path).exists():
+                time.sleep(0.02)
+            return "child-access", "child-refresh"
+
+        updated = codex_accounts.refresh_saved_account(account, exchange)
+        queue.put(("ok", updated["access_token"] if updated else None))
+    except Exception as error:
+        queue.put(("error", type(error).__name__))
+
+
+class CodexFindingsRegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _clear_cache()
+        import shutil
+        for target in (
+            codex_accounts.CODEX_HOMES_DIR,
+            codex_accounts.CODEX_CONFIG_PATH.parent / "codex.conf",
+            codex_accounts.AMBIENT_CODEX_DIR,
+        ):
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            elif target.exists():
+                target.unlink(missing_ok=True)
+        reservations = codex_accounts.toml_edit.lock_dir().parent / "refresh-reservations"
+        if reservations.is_dir():
+            shutil.rmtree(reservations, ignore_errors=True)
+
+    def _make_accounts(self, count: int, access="access-token", refresh="refresh-token", token_per_account=False):
+        accounts = []
+        for index in range(count):
+            created = codex_accounts.create_codex_account(f"A{index + 1}")
+            _write_auth(
+                Path(created["home"]),
+                _oauth_auth(
+                    access=access if not token_per_account else f"{access}-{index}",
+                    refresh=refresh if not token_per_account else f"{refresh}-{index}",
+                    account_id=f"acc-{index}",
+                ),
+            )
+        return codex_accounts.load_saved_accounts()
+
+    def test_four_simultaneous_cache_misses_all_reach_requests(self) -> None:
+        accounts = self._make_accounts(4)
+        barrier = threading.Barrier(4, timeout=3)
+        calls = []
+
+        def fake_fetch(account, **kwargs):
+            calls.append(account["id"])
+            barrier.wait()
+            return {"plan_type": "plus"}, {"digest": codex._account_digest(account)}
+
+        with mock.patch.object(codex, "_fetch_codex_account_usage_uncached", side_effect=fake_fetch):
+            out = codex.get_codex_account_usages(accounts)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(out), 4)
+        self.assertTrue(all("_error" not in item for item in out))
+
+    def test_one_slow_account_keeps_healthy_cards(self) -> None:
+        accounts = self._make_accounts(4, token_per_account=True)
+        release = threading.Event()
+        entered = threading.Event()
+
+        def fake_fetch(account, **kwargs):
+            if account["id"] == accounts[2]["id"]:
+                entered.set()
+                release.wait(5)
+            return {"plan_type": "plus"}, {"digest": codex._account_digest(account)}
+
+        try:
+            with mock.patch.object(codex, "_fetch_codex_account_usage_uncached", side_effect=fake_fetch):
+                out = codex._fetch_codex_account_usages_uncached(accounts, deadline_seconds=0.3)
+        finally:
+            release.set()
+        self.assertEqual(len(out), 4)
+        healthy = [item for item in out if "_error" not in item]
+        failed = [item for item in out if "_error" in item]
+        self.assertEqual(len(healthy), 3)
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["identity"]["workspace_id"], accounts[2]["id"])
+        self.assertIn("did not finish in time", failed[0]["_error"]["message"])
+
+    def test_cross_directory_same_token_defers_second_exchange(self) -> None:
+        accounts = self._make_accounts(2, access="old-access", refresh="shared-refresh")
+        first, second = accounts[0], accounts[1]
+        for account in accounts:
+            snap = dict(account, access_token="old-access", refresh_token="shared-refresh")
+            account.update(snap)
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def exchange(token):
+            calls.append(token)
+            entered.set()
+            release.wait(3)
+            return "fresh-access", "fresh-refresh"
+
+        results = []
+
+        def run_first():
+            results.append(codex_accounts.refresh_saved_account(first, exchange))
+
+        thread = threading.Thread(target=run_first)
+        thread.start()
+        self.assertTrue(entered.wait(2))
+        try:
+            with self.assertRaises(codex_accounts.CodexRefreshDeferred):
+                codex_accounts.refresh_saved_account(second, lambda token: calls.append("second"))
+        finally:
+            release.set()
+            thread.join(3)
+        self.assertEqual(calls, ["shared-refresh"])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["access_token"], "fresh-access")
+
+    def test_cross_process_same_token_defers_second_exchange(self) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork not available")
+        accounts = self._make_accounts(2, access="old-access", refresh="shared-refresh")
+        first, second = accounts[0], accounts[1]
+        for account in accounts:
+            account.update(access_token="old-access", refresh_token="shared-refresh")
+        with tempfile_dir() as tmp:
+            root = Path(tmp)
+            started = root / "started"
+            release_flag = root / "release"
+            ctx = multiprocessing.get_context("fork")
+            queue = ctx.Queue()
+            process = ctx.Process(
+                target=_child_refresh_worker,
+                args=(first["home"], "shared-refresh", str(started), str(release_flag), queue),
+            )
+            process.start()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not started.exists():
+                time.sleep(0.02)
+            self.assertTrue(started.exists())
+            parent_calls = []
+            try:
+                with self.assertRaises(codex_accounts.CodexRefreshDeferred):
+                    codex_accounts.refresh_saved_account(
+                        second, lambda token: parent_calls.append(token)
+                    )
+            finally:
+                release_flag.write_text("go", encoding="utf-8")
+                process.join(5)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(2)
+            self.assertEqual(parent_calls, [])
+            self.assertEqual(process.exitcode, 0)
+            self.assertEqual(queue.get(timeout=2), ("ok", "child-access"))
+
+    def test_abandoned_reservation_is_reclaimed(self) -> None:
+        accounts = self._make_accounts(1, access="old-access", refresh="shared-refresh")
+        account = dict(accounts[0], access_token="old-access", refresh_token="shared-refresh")
+        reservation = codex_accounts._reservation_path("shared-refresh")
+        reservation.parent.mkdir(parents=True, exist_ok=True)
+        reservation.write_text(json.dumps({
+            "pid": 999999999, "started": time.time() - 3600, "owner": "dead",
+        }), encoding="utf-8")
+        calls = []
+        updated = codex_accounts.refresh_saved_account(
+            account, lambda token: (calls.append(token), ("fresh", "rotated"))[1]
+        )
+        self.assertEqual(calls, ["shared-refresh"])
+        self.assertEqual(updated["access_token"], "fresh")
+        self.assertFalse(reservation.exists())
+
+    def test_refresh_refuses_when_account_id_changes_during_exchange(self) -> None:
+        accounts = self._make_accounts(1, access="old-access", refresh="shared-refresh")
+        account = dict(accounts[0], access_token="old-access", refresh_token="shared-refresh")
+        home = Path(account["home"])
+        before = (home / "auth.json").read_bytes()
+
+        def exchange(token):
+            meta = codex_accounts.cli_accounts.read_metadata(home)
+            meta["id"] = "replaced-id"
+            codex_accounts.cli_accounts.write_metadata(home, meta, root=codex_accounts.CODEX_HOMES_DIR)
+            return "fresh", "rotated"
+
+        result = codex_accounts.refresh_saved_account(account, exchange)
+        self.assertIsNone(result)
+        self.assertEqual((home / "auth.json").read_bytes(), before)
+
+    def test_successful_response_token_echo_is_redacted_before_cache(self) -> None:
+        accounts = self._make_accounts(1, access="echo-access-secret", refresh="echo-refresh-secret")
+        account = accounts[0]
+        token = _oauth_auth(access="echo-access-secret")["tokens"]["access_token"]
+        payload = {
+            "plan_type": "plus",
+            "email": token,
+            "rate_limit": {"primary_window": {"used_percent": 5}},
+            "debug": token,
+        }
+        with mock.patch.object(
+            codex.requests, "Session",
+            lambda: FakeSession(lambda url, headers: FakeResponse(200, payload)),
+        ):
+            out = codex.get_codex_account_usages(accounts)
+        cache_text = "".join(
+            path.read_text(encoding="utf-8") for path in common.CACHE_DIR.glob("codex-home-*.json")
+        )
+        self.assertNotIn(token, json.dumps(out))
+        self.assertNotIn(token, cache_text)
+        self.assertNotIn("debug", out[0])
+
+    def test_symlinked_ambient_auth_is_rejected_without_exchange(self) -> None:
+        ambient = codex_accounts.AMBIENT_CODEX_DIR
+        ambient.mkdir(parents=True, exist_ok=True)
+        _write_auth(ambient, _oauth_auth(access="ambient-access", refresh="ambient-refresh", account_id="ambient"))
+        before = (ambient / "auth.json").read_bytes()
+        created = codex_accounts.create_codex_account("Owned")
+        home = Path(created["home"])
+        (home / "auth.json").unlink(missing_ok=True)
+        (home / "auth.json").symlink_to(ambient / "auth.json")
+        accounts = codex_accounts.load_saved_accounts()
+        with mock.patch.object(codex.requests, "Session", side_effect=AssertionError("no HTTP")), \
+                mock.patch.object(codex.requests, "post", side_effect=AssertionError("no refresh")):
+            out = codex._fetch_codex_account_usages_uncached(accounts)
+        self.assertIn("_error", out[0])
+        self.assertNotIn("ambient-access", json.dumps(out))
+        self.assertEqual((ambient / "auth.json").read_bytes(), before)
+        with self.assertRaises(codex_accounts.CodexAccountError):
+            codex_accounts.refresh_saved_account(
+                dict(accounts[0], access_token="ambient-access", refresh_token="ambient-refresh"),
+                lambda token: (_ for _ in ()).throw(AssertionError("must not exchange")),
+            )
+        self.assertEqual((ambient / "auth.json").read_bytes(), before)
+
+    def test_symlinked_owned_home_is_skipped_and_not_written(self) -> None:
+        ambient = codex_accounts.AMBIENT_CODEX_DIR
+        ambient.mkdir(parents=True, exist_ok=True)
+        _write_auth(ambient, _oauth_auth(access="ambient-access", refresh="ambient-refresh"))
+        homes = codex_accounts.CODEX_HOMES_DIR
+        homes.mkdir(parents=True, exist_ok=True)
+        (homes / "linked").symlink_to(ambient, target_is_directory=True)
+        self.assertEqual(codex_accounts.load_saved_accounts(homes), [])
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            codex_accounts.cli_accounts.write_metadata(homes / "linked", {"title": "x"}, root=homes)
+        self.assertFalse((ambient / "account.json").exists())
+
+    def test_past_deadline_and_retry_budget(self) -> None:
+        accounts = self._make_accounts(1, access="old-access", refresh="refresh-token")
+        account = accounts[0]
+        with mock.patch.object(codex.requests, "Session", side_effect=AssertionError("no HTTP")):
+            with self.assertRaises(codex._DeadlineReached):
+                codex._fetch_codex_account_usage_uncached(
+                    account, deadline=time.monotonic() - 1.0
+                )
+        with mock.patch.object(codex.time, "sleep") as sleep:
+            with self.assertRaises(codex._DeadlineReached):
+                codex._sleep_within_budget(time.monotonic() + 0.05, 1.0)
+        sleep.assert_not_called()
+
+    def test_queued_accounts_never_start_after_deadline(self) -> None:
+        accounts = self._make_accounts(6, token_per_account=True)
+        started = []
+        release = threading.Event()
+
+        def fake_fetch(account, **kwargs):
+            started.append(account["id"])
+            release.wait(5)
+            return {"plan_type": "plus"}, {"digest": "d"}
+
+        try:
+            with mock.patch.object(codex, "_fetch_codex_account_usage_uncached", side_effect=fake_fetch):
+                out = codex._fetch_codex_account_usages_uncached(accounts, deadline_seconds=0.25)
+                self.assertEqual(len(out), 6)
+                self.assertLessEqual(len(started), codex.ACCOUNTS_FETCH_WORKERS)
+                time.sleep(0.15)
+                self.assertLessEqual(len(started), codex.ACCOUNTS_FETCH_WORKERS)
+        finally:
+            release.set()
 
 
 class CodexStatusTests(unittest.TestCase):

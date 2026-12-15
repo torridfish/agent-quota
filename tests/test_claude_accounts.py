@@ -11,6 +11,7 @@ from unittest import mock
 
 import agent_quota
 import claude_accounts
+import cli_accounts
 import common
 import providers.claude as claude
 from agent_quota import _Provider, _status_json, fetch_one
@@ -351,6 +352,403 @@ class ClaudeStatusTests(unittest.TestCase):
         statuses = fetch_one("claude", provider, None)
         self.assertEqual([s.workspace_id for s in statuses], ["fp1", "fp2"])
         self.assertEqual(statuses[1].state, "auth_err")
+
+
+class ClaudeCacheInvalidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _clear_cache()
+        import shutil
+        for target in (
+            claude_accounts.CLAUDE_HOMES_DIR,
+            claude_accounts.CLAUDE_CONFIG_PATH,
+            claude_accounts.AMBIENT_CLAUDE_DIR,
+        ):
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            elif target.exists():
+                target.unlink(missing_ok=True)
+
+    def _seed_success(self, account_home: Path):
+        _write_creds(account_home)
+        payload = {"five_hour": {"utilization": 32}}
+        with mock.patch.object(
+            claude.requests, "Session",
+            lambda: FakeSession(lambda url, headers: FakeResponse(200, payload)),
+        ):
+            out = claude.get_claude_usage()
+        self.assertNotIn("_error", out[0])
+        self.assertEqual(out[0]["five_hour"]["utilization"], 32)
+        return out
+
+    def test_logout_and_invalid_replacement_never_serve_cached_usage(self) -> None:
+        created = claude_accounts.create_claude_account("Work")
+        home = Path(created["home"])
+        self._seed_success(home)
+        for replacement in (b"{}", b"not json", None):
+            if replacement is None:
+                (home / ".credentials.json").unlink(missing_ok=True)
+            else:
+                (home / ".credentials.json").write_bytes(replacement)
+            _clear_cache_files_only = None
+            # Seed a fresh successful cache before each credential change.
+            if replacement is not None:
+                _write_creds(home)
+                self._seed_success(home)
+                (home / ".credentials.json").write_bytes(replacement)
+            with mock.patch.object(
+                claude.requests, "Session", side_effect=AssertionError("no HTTP")
+            ):
+                out = claude.get_claude_usage()
+            self.assertIn("_error", out[0])
+            self.assertNotIn("five_hour", out[0])
+            self.assertIn("sign in again with the CLI", out[0]["_error"]["message"])
+
+    def test_cache_match_requires_an_exact_credential_digest(self) -> None:
+        cached = [{
+            "identity": {
+                "plan": "Work",
+                "workspace_id": "id",
+                "credential_digest": "abcdef",
+            }
+        }]
+        self.assertFalse(claude._cache_matches(cached, [("Work", "id", "")]))
+        self.assertFalse(claude._cache_matches(cached, [("Work", "id", "other")]))
+        self.assertTrue(claude._cache_matches(cached, [("Work", "id", "abcdef")]))
+
+    def test_cache_file_is_private_and_tightened(self) -> None:
+        created = claude_accounts.create_claude_account("Work")
+        home = Path(created["home"])
+        _write_creds(home)
+        with mock.patch.object(
+            claude.requests, "Session",
+            lambda: FakeSession(lambda url, headers: FakeResponse(200, {"five_hour": {"utilization": 1}})),
+        ):
+            claude.get_claude_usage()
+        cache_files = list(common.CACHE_DIR.glob("claude-home-*.json"))
+        self.assertEqual(len(cache_files), 1)
+        self.assertEqual(cache_files[0].stat().st_mode & 0o777, 0o600)
+        cache_files[0].chmod(0o644)
+        with mock.patch.object(
+            claude.requests, "Session",
+            lambda: FakeSession(lambda url, headers: FakeResponse(200, {"five_hour": {"utilization": 1}})),
+        ):
+            claude.get_claude_usage()
+        self.assertEqual(cache_files[0].stat().st_mode & 0o777, 0o600)
+
+
+class ClaudeWindowMergeTests(unittest.TestCase):
+    def test_mixed_flat_and_scoped_windows_keep_primary_gauges(self) -> None:
+        usage = {
+            "five_hour": {"utilization": 10},
+            "seven_day": {"utilization": 20},
+            "limits": [{
+                "kind": "weekly_scoped",
+                "group": "weekly",
+                "percent": 30,
+                "scope": {"model": {"display_name": "Fable"}},
+            }],
+        }
+        windows = dict(claude.claude_limit_windows(usage))
+        self.assertEqual(windows["5h"]["utilization"], 10)
+        self.assertEqual(windows["7d"]["utilization"], 20)
+        self.assertEqual(windows["Fable 7d"]["percent"], 30)
+
+    def test_flat_only_and_scoped_only_and_equivalent_dedup(self) -> None:
+        flat = claude.claude_limit_windows({
+            "five_hour": {"utilization": 1}, "seven_day": {"utilization": 2},
+        })
+        self.assertEqual([label for label, _ in flat], ["5h", "7d"])
+        scoped = claude.claude_limit_windows({
+            "limits": [{
+                "kind": "weekly_scoped", "group": "weekly", "percent": 4,
+                "scope": {"model": {"display_name": "Sonnet"}},
+            }]
+        })
+        self.assertEqual([label for label, _ in scoped], ["Sonnet 7d"])
+        mixed = claude.claude_limit_windows({
+            "five_hour": {"utilization": 1},
+            "limits": [{"kind": "session", "percent": 1}],
+        })
+        self.assertEqual([label for label, _ in mixed], ["5h"])
+
+
+class ClaudeSuccessfulResponseRedactionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _clear_cache()
+
+    def test_successful_response_with_credential_echo_is_sanitized_before_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            homes = Path(tmp) / "claude-homes"
+            with mock.patch.object(claude_accounts, "CLAUDE_HOMES_DIR", homes):
+                created = claude_accounts.create_claude_account("Work")
+                home = Path(created["home"])
+                _write_creds(home)
+                token = claude_accounts.read_credentials(home)["accessToken"]
+                payload = {
+                    "five_hour": {"utilization": 12},
+                    "debug_token": token,
+                    "extra_usage": {"note": token},
+                }
+                with mock.patch.object(
+                    claude.requests, "Session",
+                    lambda: FakeSession(lambda url, headers: FakeResponse(200, payload)),
+                ):
+                    out = claude.get_claude_usage()
+                cache_file = next(common.CACHE_DIR.glob("claude-home-*.json"))
+                cached = cache_file.read_text(encoding="utf-8")
+        self.assertNotIn(token, json.dumps(out))
+        self.assertNotIn(token, cached)
+        self.assertNotIn("debug_token", out[0])
+
+
+class ClaudeAliasSecurityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _clear_cache()
+
+    def test_symlinked_ambient_credentials_are_rejected_without_http(self) -> None:
+        ambient = claude_accounts.AMBIENT_CLAUDE_DIR
+        ambient.mkdir(parents=True, exist_ok=True)
+        _write_creds(ambient)
+        before = (ambient / ".credentials.json").read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            homes = Path(tmp) / "claude-homes"
+            home = homes / "owned"
+            home.mkdir(parents=True)
+            (home / ".credentials.json").symlink_to(ambient / ".credentials.json")
+            with mock.patch.object(claude_accounts, "CLAUDE_HOMES_DIR", homes):
+                with self.assertRaisesRegex(ValueError, "symbolic link"):
+                    claude_accounts.read_credentials(home)
+                account = {
+                    "id": "owned", "home": str(home), "path": str(home),
+                    "title": "Owned", "index": 1, "legacy": {},
+                }
+                with mock.patch.object(
+                    claude.requests, "Session", side_effect=AssertionError("no HTTP")
+                ):
+                    out = claude._fetch_session_usages_uncached([account])
+                self.assertIn("_error", out[0])
+                self.assertNotIn("credentials", out[0].get("five_hour", {}))
+            self.assertEqual((ambient / ".credentials.json").read_bytes(), before)
+
+    def test_symlinked_home_is_skipped_and_metadata_write_is_refused(self) -> None:
+        ambient = claude_accounts.AMBIENT_CLAUDE_DIR
+        ambient.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            homes = Path(tmp) / "claude-homes"
+            homes.mkdir()
+            (homes / "linked").symlink_to(ambient, target_is_directory=True)
+            with mock.patch.object(claude_accounts, "CLAUDE_HOMES_DIR", homes):
+                self.assertEqual(claude_accounts.load_saved_accounts(homes), [])
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                import cli_accounts
+                cli_accounts.write_metadata(homes / "linked", {"title": "x"}, root=homes)
+            self.assertFalse((ambient / "account.json").exists())
+
+
+class ClaudeRestoredRegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _clear_cache()
+        import shutil
+        for target in (
+            claude_accounts.CLAUDE_HOMES_DIR,
+            claude_accounts.CLAUDE_CONFIG_PATH,
+            claude_accounts.AMBIENT_CLAUDE_DIR,
+        ):
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            elif target.exists():
+                target.unlink(missing_ok=True)
+
+    def _accounts(self, count: int = 2):
+        accounts = []
+        for index in range(count):
+            created = claude_accounts.create_claude_account(f"A{index + 1}")
+            _write_creds(Path(created["home"]))
+            accounts.append(claude_accounts.load_saved_accounts(
+                Path(created["home"]).parent
+            )[-1] if count == 1 else None)
+        if count == 1:
+            return accounts
+        return claude_accounts.load_saved_accounts()
+
+    def test_timeout_card_keeps_workspace_and_digest_identity(self) -> None:
+        accounts = []
+        for index in range(2):
+            created = claude_accounts.create_claude_account(f"A{index + 1}")
+            _write_creds(Path(created["home"]))
+            accounts.append(created)
+        loaded = claude_accounts.load_saved_accounts()
+        release = threading.Event()
+
+        def fake_fetch(account, deadline):
+            if account["title"] == "Work":
+                release.wait(5)
+            credential = claude_accounts.read_credentials(Path(account["home"]))
+            return {"five_hour": {"utilization": 10}}, credential
+
+        for account in loaded:
+            if account["title"] == "A2":
+                # Mark the slow account through its metadata title.
+                meta = cli_accounts.read_metadata(Path(account["home"]))
+                meta["title"] = "Work"
+                cli_accounts.write_metadata(Path(account["home"]), meta, root=claude_accounts.CLAUDE_HOMES_DIR)
+        loaded = claude_accounts.load_saved_accounts()
+        try:
+            with mock.patch.object(claude, "_fetch_session_account_usage", side_effect=fake_fetch):
+                out = claude._fetch_session_usages_uncached(loaded, deadline_seconds=0.3)
+        finally:
+            release.set()
+        self.assertEqual(len(out), 2)
+        self.assertNotIn("_error", out[0])
+        self.assertIn("_error", out[1])
+        self.assertIn("timed out", out[1]["_error"]["message"])
+        self.assertEqual(out[1]["identity"]["workspace_id"], loaded[1]["card_id"] or loaded[1]["id"])
+        expected_digest = claude_accounts.read_credentials(Path(loaded[1]["home"]))["_digest"]
+        self.assertEqual(out[1]["identity"]["credential_digest"], expected_digest)
+        self.assertEqual(out[1]["identity"]["key_fingerprint"], expected_digest)
+
+    def test_queued_accounts_never_start_after_deadline_and_repeated_refreshes_share(self) -> None:
+        accounts = []
+        for index in range(6):
+            created = claude_accounts.create_claude_account(f"Q{index + 1}")
+            _write_creds(Path(created["home"]))
+        loaded = claude_accounts.load_saved_accounts()
+        started: list[str] = []
+        release = threading.Event()
+
+        def fake_fetch(account, deadline):
+            started.append(account["id"])
+            release.wait(5)
+            return {"five_hour": {"utilization": 1}}, claude_accounts.read_credentials(Path(account["home"]))
+
+        try:
+            with mock.patch.object(claude, "_fetch_session_account_usage", side_effect=fake_fetch):
+                first = claude._fetch_session_usages_uncached(loaded, deadline_seconds=0.25)
+                second = claude._fetch_session_usages_uncached(loaded, deadline_seconds=0.25)
+                self.assertEqual(len(first), 6)
+                self.assertEqual(len(second), 6)
+                self.assertLessEqual(len(started), claude.MAX_CONCURRENT_ACCOUNT_FETCHES)
+                time.sleep(0.15)
+                self.assertLessEqual(len(started), claude.MAX_CONCURRENT_ACCOUNT_FETCHES)
+        finally:
+            release.set()
+
+    def test_held_cache_marker_keeps_healthy_card(self) -> None:
+        created = []
+        for index in range(2):
+            account = claude_accounts.create_claude_account(f"L{index + 1}")
+            _write_creds(Path(account["home"]))
+            created.append(account)
+        loaded = claude_accounts.load_saved_accounts()
+        titles = claude.claude_account_titles(loaded)
+        ids = claude._claude_workspace_ids(loaded)
+        release = threading.Event()
+        for account, title, workspace_id in zip(loaded, titles, ids):
+            name = claude._account_cache_name(account, title, workspace_id)
+            (common.CACHE_DIR).mkdir(parents=True, exist_ok=True)
+            (common.CACHE_DIR / f"{name}.updating").touch()
+
+        def fake_fetch(account, deadline):
+            if account["title"] == "L2":
+                release.wait(5)
+            return {"five_hour": {"utilization": 10}}, claude_accounts.read_credentials(Path(account["home"]))
+
+        try:
+            with mock.patch.object(common, "ACTIVE_PROVIDER_TIMEOUT", 0.5),                     mock.patch.object(claude, "_fetch_session_account_usage", side_effect=fake_fetch):
+                out = claude._get_session_usages(loaded)
+        finally:
+            release.set()
+        self.assertNotIn("_error", out[0])
+        self.assertIn("_error", out[1])
+
+    def test_worker_start_failure_leaves_no_registry_entry(self) -> None:
+        created = claude_accounts.create_claude_account("W")
+        _write_creds(Path(created["home"]))
+        account = claude_accounts.load_saved_accounts()[0]
+        class BadThread:
+            def __init__(self, *args, **kwargs):
+                pass
+            def start(self):
+                raise RuntimeError("thread failed")
+        with mock.patch.object(claude.threading, "Thread", BadThread):
+            with self.assertRaises(RuntimeError):
+                claude._start_account_fetch_locked("k", account, time.monotonic() + 1)
+        self.assertNotIn("k", claude._ACCOUNT_FETCHES)
+
+
+class ClaudeCommonCachePermissionTests(unittest.TestCase):
+    def test_rewriting_a_permissive_cache_makes_it_private(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache = cache_dir / "claude-home-test.json"
+            cache.write_text("[]", encoding="utf-8")
+            os.chmod(cache, 0o664)
+            with mock.patch.object(common, "CACHE_DIR", cache_dir):
+                common.get_cached_or_fetch("claude-home-test", lambda: ["x"], ttl=0)
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+
+    def test_cache_hit_tightens_a_loose_cache_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache = cache_dir / "claude-home-hit.json"
+            cache.write_text("[]", encoding="utf-8")
+            os.chmod(cache, 0o664)
+            with mock.patch.object(common, "CACHE_DIR", cache_dir):
+                common.get_cached_or_fetch("claude-home-hit", lambda: ["x"], ttl=60)
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+
+    def test_untightenable_loose_cache_is_not_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache = cache_dir / "claude-home-loose.json"
+            cache.write_text(json.dumps(["old"]), encoding="utf-8")
+            os.chmod(cache, 0o664)
+            with mock.patch.object(common, "CACHE_DIR", cache_dir), \
+                    mock.patch.object(common.os, "chmod", side_effect=PermissionError("denied")):
+                data = common.get_cached_or_fetch("claude-home-loose", lambda: ["new"], ttl=60)
+            self.assertEqual(data, ["new"])
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(cache.read_text(encoding="utf-8")), ["new"])
+
+    def test_failed_fchmod_does_not_write_sensitive_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache = cache_dir / "claude-home-fchmod.json"
+            cache.write_text("old", encoding="utf-8")
+            os.chmod(cache, 0o664)
+            with mock.patch.object(common, "CACHE_DIR", cache_dir), \
+                    mock.patch.object(common.os, "fchmod", side_effect=OSError("no fchmod")):
+                data = common.get_cached_or_fetch("claude-home-fchmod", lambda: ["secret"], ttl=0)
+            self.assertEqual(data, ["secret"])
+            self.assertEqual(cache.read_text(encoding="utf-8"), "old")
+
+    def test_serialization_failure_does_not_double_close_descriptor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache = cache_dir / "claude-home-write.json"
+            events: list[tuple[str, int]] = []
+            real_open = os.open
+            real_close = os.close
+
+            def track_open(path, flags, mode=0o777):
+                descriptor = real_open(path, flags, mode)
+                if Path(path) == cache:
+                    events.append(("open", descriptor))
+                return descriptor
+
+            def track_close(descriptor: int) -> None:
+                events.append(("close", descriptor))
+                real_close(descriptor)
+
+            with mock.patch.object(common, "CACHE_DIR", cache_dir), \
+                    mock.patch.object(common.json, "dump", side_effect=OSError("disk full")), \
+                    mock.patch.object(common.os, "open", side_effect=track_open), \
+                    mock.patch.object(common.os, "close", side_effect=track_close):
+                data = common.get_cached_or_fetch("claude-home-write", lambda: ["x"], ttl=0)
+            self.assertEqual(data, ["x"])
+            opens = [index for index, (kind, _fd) in enumerate(events) if kind == "open"]
+            self.assertTrue(opens)
+            self.assertFalse(any(kind == "close" for kind, _fd in events[opens[0] + 1:]))
 
 
 if __name__ == "__main__":

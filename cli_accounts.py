@@ -46,6 +46,36 @@ def valid_account_id(value: object) -> bool:
     return bool(ACCOUNT_ID_PATTERN.fullmatch(value))
 
 
+def validate_owned_home(homes_dir: Path, home: Path) -> None:
+    """Refuse symlinked homes or paths that escape the homes root."""
+    root = Path(homes_dir)
+    target = Path(home)
+    if root.is_symlink():
+        raise ValueError("homes directory is a symbolic link")
+    if target.is_symlink():
+        raise ValueError("account directory is a symbolic link")
+    try:
+        resolved_root = root.resolve()
+        resolved = target.resolve()
+    except OSError:
+        raise ValueError("account directory could not be resolved") from None
+    if resolved.parent != resolved_root or resolved.name != target.name:
+        raise ValueError("account directory is not inside the owned homes directory")
+    if target.exists() and not target.is_dir():
+        raise ValueError("account path is not a directory")
+
+
+def owned_home_path(homes_dir: Path, account_id: str) -> Path:
+    if not valid_account_id(account_id):
+        raise ValueError("invalid account id")
+    root = Path(homes_dir)
+    if root.is_symlink():
+        raise ValueError("homes directory is a symbolic link")
+    home = root / account_id
+    validate_owned_home(root, home)
+    return home
+
+
 def new_account_id(taken: set[str] | None = None) -> str:
     """A random immutable account id that is not a title or a credential."""
     taken = taken or set()
@@ -56,6 +86,8 @@ def new_account_id(taken: set[str] | None = None) -> str:
 
 
 def _write_private_text(path: Path, text: str) -> None:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("refusing to write through a symbolic link")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.chmod(path.parent, 0o700)
@@ -65,7 +97,11 @@ def _write_private_text(path: Path, text: str) -> None:
 
 
 def read_metadata(home: Path) -> dict:
-    path = home / METADATA_NAME
+    if Path(home).is_symlink():
+        return {}
+    path = Path(home) / METADATA_NAME
+    if path.is_symlink():
+        return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
@@ -73,14 +109,27 @@ def read_metadata(home: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def write_metadata(home: Path, metadata: dict) -> None:
+def write_metadata(home: Path, metadata: dict, *, root: Path | None = None) -> None:
+    target_home = Path(home)
+    if target_home.is_symlink():
+        raise ValueError("account directory is a symbolic link")
+    if root is not None:
+        validate_owned_home(Path(root), target_home)
+    path = target_home / METADATA_NAME
+    if path.is_symlink():
+        raise ValueError("account metadata is a symbolic link")
     _write_private_text(
-        home / METADATA_NAME,
+        path,
         json.dumps(metadata, indent=2, sort_keys=True) + "\n",
     )
 
 
 def ensure_homes_dir(homes_dir: Path) -> None:
+    homes_dir = Path(homes_dir)
+    if homes_dir.is_symlink():
+        raise ValueError("homes directory is a symbolic link")
+    if homes_dir.exists() and not homes_dir.is_dir():
+        raise ValueError("homes path is not a directory")
     homes_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.chmod(homes_dir, 0o700)
@@ -96,12 +145,14 @@ def home_path(homes_dir: Path, account_id: str) -> Path:
 
 def load_accounts(homes_dir: Path) -> list[dict]:
     """Read the account directories, in saved order, without reading credentials."""
-    if not homes_dir.is_dir():
+    if not homes_dir.is_dir() or homes_dir.is_symlink():
         return []
     entries: list[tuple[tuple[int, int, str], dict]] = []
     for child in homes_dir.iterdir():
         try:
-            if not child.is_dir() or child.name.startswith("."):
+            if child.is_symlink() or not child.is_dir() or child.name.startswith("."):
+                continue
+            if child.resolve().parent != homes_dir.resolve() or child.resolve().name != child.name:
                 continue
         except OSError:
             continue
@@ -285,6 +336,12 @@ def migrate_legacy_accounts(
                     dir_id = f"{base}-{counter}"
                     counter += 1
             home = homes_dir / dir_id
+            try:
+                if home.is_symlink():
+                    continue
+                validate_owned_home(homes_dir, home)
+            except ValueError:
+                continue
             home.mkdir(parents=True, exist_ok=True, mode=0o700)
             try:
                 os.chmod(home, 0o700)
@@ -307,7 +364,7 @@ def migrate_legacy_accounts(
             }
             if not meta.get("title") and entry["title"]:
                 meta["title"] = entry["title"]
-            write_metadata(home, meta)
+            write_metadata(home, meta, root=homes_dir)
             migrated[card_id] = dir_id
             changed = True
         if changed:
@@ -442,6 +499,7 @@ def update_accounts(
                 account = item["existing"]
                 keep_ids.add(account["id"])
                 home = Path(account["home"])
+                validate_owned_home(homes_dir, home)
                 meta = read_metadata(home) or {
                     "id": account["id"],
                     "order": account.get("order"),
@@ -451,16 +509,17 @@ def update_accounts(
                     meta["order"] = next_order
                     next_order += 1
                 meta["title"] = item["title"]
-                write_metadata(home, meta)
+                write_metadata(home, meta, root=homes_dir)
             else:
                 account_id = item["new_id"]
                 keep_ids.add(account_id)
-                home = homes_dir / account_id
+                home = owned_home_path(homes_dir, account_id)
                 home.mkdir(parents=True, exist_ok=True, mode=0o700)
                 try:
                     os.chmod(home, 0o700)
                 except OSError:
                     pass
+                validate_owned_home(homes_dir, home)
                 write_metadata(
                     home,
                     {
@@ -469,6 +528,7 @@ def update_accounts(
                         "order": next_order,
                         "created": int(time.time()),
                     },
+                    root=homes_dir,
                 )
                 next_order += 1
         for account in current:
@@ -576,21 +636,23 @@ def save_accounts(
         for existing, title, extra in planned:
             if existing is not None:
                 home = Path(existing["home"])
+                validate_owned_home(homes_dir, home)
                 meta = read_metadata(home) or {"id": existing["id"]}
                 meta.setdefault("id", existing["id"])
                 if meta.get("order") is None:
                     meta["order"] = next_order
                     next_order += 1
                 meta["title"] = title
-                write_metadata(home, meta)
+                write_metadata(home, meta, root=homes_dir)
             else:
                 account_id = extra["id"]
-                home = homes_dir / account_id
+                home = owned_home_path(homes_dir, account_id)
                 home.mkdir(parents=True, exist_ok=True, mode=0o700)
                 try:
                     os.chmod(home, 0o700)
                 except OSError:
                     pass
+                validate_owned_home(homes_dir, home)
                 write_metadata(
                     home,
                     {
@@ -599,6 +661,7 @@ def save_accounts(
                         "order": next_order,
                         "created": int(time.time()),
                     },
+                    root=homes_dir,
                 )
                 next_order += 1
         for account in current:

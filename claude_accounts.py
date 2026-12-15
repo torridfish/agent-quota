@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -232,8 +233,9 @@ def create_claude_account(
             new_id = account_id
         else:
             new_id = cli_accounts.new_account_id({account["id"] for account in current})
-        home = homes / new_id
+        home = cli_accounts.owned_home_path(homes, new_id)
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cli_accounts.validate_owned_home(homes, home)
         cli_accounts.write_metadata(
             home,
             {
@@ -242,6 +244,7 @@ def create_claude_account(
                 "order": cli_accounts._next_order(current),
                 "created": int(time.time()),
             },
+            root=homes,
         )
     return {
         "id": new_id,
@@ -249,6 +252,46 @@ def create_claude_account(
         "path": str(home),
         "title": checked_title,
     }
+
+
+def _safe_credentials_path(home: Path | str) -> Path:
+    home_path = Path(home)
+    if not str(home_path) or str(home_path) == ".":
+        raise ValueError("Claude account has no config directory")
+    if home_path.is_symlink():
+        raise ValueError("Claude account directory is a symbolic link")
+    ambient = ambient_dir_default()
+    try:
+        resolved_home = home_path.resolve()
+        ambient_resolved = ambient.resolve()
+    except OSError:
+        raise ValueError("Claude account directory could not be resolved") from None
+    path = home_path / ".credentials.json"
+    if path.is_symlink():
+        raise ValueError("Claude credential file is a symbolic link")
+    try:
+        resolved_path = path.resolve()
+    except OSError:
+        raise ValueError("Claude credential file could not be resolved") from None
+    if resolved_path.parent != resolved_home or resolved_path.name != ".credentials.json":
+        raise ValueError("Claude credential file escapes its account directory")
+    if resolved_home != ambient_resolved:
+        ambient_cred = ambient / ".credentials.json"
+        try:
+            ambient_resolved_cred = ambient_cred.resolve()
+        except OSError:
+            ambient_resolved_cred = ambient_cred
+        if resolved_path == ambient_resolved_cred:
+            raise ValueError("Claude credential file points to the user's own sign-in")
+        if ambient_resolved in resolved_home.parents:
+            raise ValueError("Claude account directory is inside the user's own sign-in")
+        if ambient_cred.exists() and path.exists():
+            try:
+                if os.path.samefile(path, ambient_cred):
+                    raise ValueError("Claude credential file is the user's own sign-in")
+            except OSError:
+                pass
+    return path
 
 
 def read_credentials(home: Path | str) -> dict:
@@ -259,7 +302,7 @@ def read_credentials(home: Path | str) -> dict:
     when the file is missing or malformed; no credential material is placed in
     the error.
     """
-    path = Path(home) / ".credentials.json"
+    path = _safe_credentials_path(home)
     try:
         raw_bytes = path.read_bytes()
     except FileNotFoundError:

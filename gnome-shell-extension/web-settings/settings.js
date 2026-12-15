@@ -218,6 +218,11 @@ subscribe('rollback', () => {
         render();
 });
 subscribe('config-error', renderConfigBanner);
+// Server sign-in state can gain a URL or device code while the CLI waits.
+subscribe('cli-signin', () => {
+    if (state.data)
+        render();
+});
 subscribe('reload', () => {
     if (state.error)
         return;

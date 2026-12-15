@@ -89,6 +89,11 @@ class GnomePackageTests(unittest.TestCase):
         self.assertIn("claude_accounts", (EXTENSION_DIR / "settings_server.py").read_text())
         self.assertTrue((REPO / "claude_accounts.py").is_file())
         self.assertIn('"claude_accounts.py"', (REPO / "pyproject.toml").read_text())
+        self.assertIn("gemini_accounts.py", packaged)
+        self.assertRegex(INSTALLER.read_text(), r'cp [^\n]*"\$\{repo_dir\}/gemini_accounts\.py"')
+        self.assertIn("gemini_accounts", (EXTENSION_DIR / "settings_server.py").read_text())
+        self.assertTrue((REPO / "gemini_accounts.py").is_file())
+        self.assertIn('"gemini_accounts.py"', (REPO / "pyproject.toml").read_text())
         # The server also imports the shared Codex account helper (#54).
         self.assertIn("codex_accounts.py", packaged)
         self.assertRegex(INSTALLER.read_text(), r'cp [^\n]*"\$\{repo_dir\}/codex_accounts\.py"')

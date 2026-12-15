@@ -42,7 +42,7 @@ from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import SplitResult, parse_qs, urlsplit
+from urllib.parse import SplitResult, parse_qs, parse_qsl, urlsplit
 
 # toml_edit.py sits next to this file once installed, and at the repository
 # root (one level up) when running from a checkout.
@@ -71,11 +71,18 @@ from toml_edit import (  # noqa: E402
     toml_string,
     toml_value,
 )
+from cli_accounts import validate_owned_home as validate_owned_home  # noqa: E402
 from claude_accounts import (  # noqa: E402
+    ambient_dir_default as claude_ambient_dir,
     create_claude_account,
     layout_accounts as layout_claude_accounts,
     load_saved_accounts as load_saved_claude_accounts,
     update_claude_accounts,
+)
+from gemini_accounts import (  # noqa: E402
+    layout_accounts as layout_gemini_accounts,
+    load_saved_accounts as load_saved_gemini_accounts,
+    update_gemini_accounts,
 )
 from go_accounts import (  # noqa: E402
     layout_accounts,
@@ -83,6 +90,7 @@ from go_accounts import (  # noqa: E402
     update_go_accounts,
 )
 from codex_accounts import (  # noqa: E402
+    ambient_dir_default as codex_ambient_dir,
     create_codex_account,
     layout_accounts as codex_layout_accounts,
     load_saved_accounts as load_codex_saved_accounts,
@@ -117,10 +125,13 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # hidden-accounts setting, the geminiLabels state plus /api/gemini-labels,
 # the per-card custom title in popup-layout, the pool-split layout and
 # hidden-pools settings from #61, the Claude accounts endpoint from #63,
-# the codexAccounts state plus /api/codex-accounts endpoint, the
-# zenWorkspaces state plus /api/zen-workspaces endpoint, and the per-account
-# CLI config directories (claude-homes/codex-homes) plus the /api/cli-signin
-# sign-in state/endpoint from #67.
+# the Codex accounts endpoint from #62, the zenWorkspaces state plus
+# /api/zen-workspaces endpoint, the geminiAccounts state plus
+# /api/gemini-accounts endpoint, and the per-account CLI config directories
+# (claude-homes/codex-homes) plus the /api/cli-signin sign-in state/endpoint
+# from #67.
+# Merge sequence: main 11 -> #61:13 -> #63:14 -> #62:15 -> #64:none
+# -> #65:16 -> #66:17 -> #67:18.
 SERVER_VERSION = 18
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
@@ -557,8 +568,11 @@ class SecretStore:
         return self._file("claude")
 
     def claude_accounts(self) -> list[dict]:
-        """Saved Claude session-key accounts, titles and layout workspace ids
-        resolved, keys never included."""
+        """Claude CLI config directories, titles and layout ids resolved.
+
+        Credentials stay inside each directory; this returns only public
+        identity and title fields.
+        """
         if "claude" not in self.by_id:
             return []
         try:
@@ -570,18 +584,13 @@ class SecretStore:
         return layout_claude_accounts(accounts)
 
     def set_claude_accounts(self, entries: object, expected: object = None) -> list[dict]:
-        """Replace the saved Claude session-key account list.
+        """Edit the Claude CLI config directory list under one lock.
 
-        Each entry keeps an existing account by ``index`` (with a new title),
-        or adds one with a new ``key``.  Accounts not listed are removed, and
-        their lines are deleted from claude.conf.  An empty list reverts the
-        provider to the signed-in browser session.  Keys are never returned.
-
-        ``expected`` is the account list the page rendered (index and title).
-        When it no longer matches the file, the request is refused instead of
-        applying an index-based edit to a different account.  The merge runs
-        inside the credential-file lock, so a concurrent CLI write cannot be
-        overwritten by a stale read.
+        Each existing entry keeps its directory by ``index`` and changes only
+        its title.  A new entry creates an empty directory for the CLI
+        sign-in.  Entries not listed have their directories removed.  Pasted
+        session keys are refused.  ``expected`` is the list the page rendered;
+        a stale snapshot is refused.
         """
         if "claude" not in self.by_id:
             raise ValueError("claude is not a known provider")
@@ -596,8 +605,10 @@ class SecretStore:
         return self._file("codex")
 
     def codex_accounts(self) -> list[dict]:
-        """Saved Codex accounts, titles and layout workspace ids resolved,
-        tokens never included."""
+        """Codex CLI config directories, titles and layout ids resolved.
+
+        Credentials stay inside each directory; tokens are never returned.
+        """
         if "codex" not in self.by_id:
             return []
         try:
@@ -609,20 +620,13 @@ class SecretStore:
         return codex_layout_accounts(accounts)
 
     def set_codex_accounts(self, entries: object, expected: object = None) -> list[dict]:
-        """Replace the saved Codex account list.
+        """Edit the Codex CLI config directory list under one lock.
 
-        Each entry keeps an existing account by ``index`` (with a new title),
-        or adds one with a new access ``key`` (plus its optional
-        ``refresh_token`` and ``account_id``).  Accounts not listed are
-        removed, and their lines are deleted from codex.conf.  An empty list
-        reverts the provider to the browser-cookie sign-in.  Tokens are never
-        returned.
-
-        ``expected`` is the account list the page rendered (index and title).
-        When it no longer matches the file, the request is refused instead of
-        applying an index-based edit to a different account.  The merge runs
-        inside the credential-file lock, so a concurrent CLI write cannot be
-        overwritten by a stale read.
+        Each existing entry keeps its directory by ``index`` and changes only
+        its title.  A new entry creates an empty directory for the CLI
+        sign-in.  Entries not listed have their directories removed.  Pasted
+        tokens are refused.  ``expected`` is the list the page rendered; a
+        stale snapshot is refused.
         """
         if "codex" not in self.by_id:
             raise ValueError("codex is not a known provider")
@@ -666,6 +670,8 @@ class SecretStore:
                 for account in accounts:
                     card_id = str(account.get("card_id") or account.get("id") or "")
                     if account.get("id") == wanted or card_id == wanted:
+                        home_path = Path(account["home"])
+                        validate_owned_home(homes, home_path)
                         return {
                             "id": str(account.get("id") or wanted),
                             "card_id": card_id,
@@ -680,23 +686,6 @@ class SecretStore:
                     legacy_conf=legacy,
                 )
             return creator(title, homes_dir=homes, legacy_conf=legacy)
-
-    def cancel_signin_for_removed(self, provider: str, removed_ids: set[str]) -> None:
-        if provider not in self.by_id or not removed_ids:
-            return
-        if provider == "claude":
-            loader = load_saved_claude_accounts
-            legacy = self._claude_path()
-        else:
-            loader = load_codex_saved_accounts
-            legacy = self._codex_path()
-        try:
-            current = loader(legacy)
-        except Exception:
-            current = []
-        live = {str(account.get("id") or "") for account in current}
-        if not (removed_ids - live):
-            return
 
     def zen_workspaces(self) -> list[dict]:
         """Return only the numbered Zen workspaces saved in zen.conf."""
@@ -735,6 +724,29 @@ class SecretStore:
 
     def _gemini_path(self) -> Path:
         return self._file("gemini")
+
+    def gemini_accounts(self) -> list[dict]:
+        """Return saved Gemini account metadata without credentials."""
+        if "gemini" not in self.by_id:
+            return []
+        try:
+            accounts = load_saved_gemini_accounts(self._gemini_path())
+        except (OSError, UnicodeDecodeError) as error:
+            raise CredentialFileError(
+                f"{self._gemini_path()} could not be read: {error}"
+            ) from error
+        return layout_gemini_accounts(accounts)
+
+    def set_gemini_accounts(self, entries: object, expected: object = None) -> list[dict]:
+        """Replace accounts only if the saved list still matches the page."""
+        if "gemini" not in self.by_id:
+            raise ValueError("gemini is not a known provider")
+        with WRITE_LOCK:
+            ensure_private_dir(self.directory)
+            try:
+                return update_gemini_accounts(entries, expected, self._gemini_path())
+            except SecretFileUnreadable as error:
+                raise CredentialFileError(str(error)) from error
 
     def gemini_labels(self) -> dict[str, str]:
         """The Gemini plan and user labels from gemini.conf.
@@ -1316,10 +1328,76 @@ SIGNIN_ENV_REMOVE = frozenset({
 _SIGNIN_URL_RE = re.compile(r"https?://[^\s<>\"']+")
 _SIGNIN_CODE_RE = re.compile(
     r"(?i)\b(?:device\s+code|user\s+code|code)\s*[:=]?\s*"
-    r"([A-Z0-9]{4,}(?:[- ][A-Z0-9]{4,})?)"
+    r"([A-Z0-9]{4,8}(?:[- ][A-Z0-9]{4,8})?)"
 )
 _SIGNIN_BARE_CODE_RE = re.compile(r"^\s*([A-Z0-9]{4,8}(?:-[A-Z0-9]{4,8})?)\s*$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+_SIGNIN_URL_HOSTS = {
+    "claude": {
+        "claude.ai",
+        "www.claude.ai",
+        "claude.com",
+        "www.claude.com",
+        "console.anthropic.com",
+        "platform.claude.com",
+    },
+    "codex": {
+        "auth.openai.com",
+        "chatgpt.com",
+        "www.chatgpt.com",
+        "platform.openai.com",
+    },
+}
+_SIGNIN_SENSITIVE_PARAM_PARTS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "session",
+    "cookie",
+    "authorization",
+    "credential",
+)
+
+
+def _clean_signin_url(provider: str, raw: str) -> str:
+    """Return a validated provider authorization URL, or an empty string."""
+    candidate = str(raw or "").strip().rstrip(".,);]'\"")
+    if not candidate:
+        return ""
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return ""
+    if parsed.scheme != "https":
+        return ""
+    host = (parsed.hostname or "").lower()
+    if host not in _SIGNIN_URL_HOSTS.get(provider, set()):
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    path = parsed.path.lower()
+    if not any(part in path for part in ("oauth", "authorize", "login", "signin", "device")):
+        return ""
+    if any(part in path for part in _SIGNIN_SENSITIVE_PARAM_PARTS):
+        return ""
+    for key, _value in parse_qsl(parsed.query, keep_blank_values=True):
+        normalized = key.lower().replace("-", "_")
+        if normalized in {"code", "auth", "authorization_code"}:
+            return ""
+        if any(part in normalized for part in _SIGNIN_SENSITIVE_PARAM_PARTS):
+            return ""
+    fragment = parsed.fragment.lower()
+    if any(
+        part + "=" in fragment or fragment.startswith(part)
+        for part in _SIGNIN_SENSITIVE_PARAM_PARTS
+    ):
+        return ""
+    return candidate
+
 
 
 def _signin_safe_text(text: str, limit: int = 200) -> str:
@@ -1328,6 +1406,14 @@ def _signin_safe_text(text: str, limit: int = 200) -> str:
     cleaned = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+", "Bearer [redacted]", cleaned)
     cleaned = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}", "[redacted]", cleaned)
     cleaned = re.sub(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "[redacted]", cleaned)
+    cleaned = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1[redacted]@", cleaned)
+    cleaned = re.sub(
+        r"(?i)([?&#](?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|code|"
+        r"secret|password|passwd|api[_-]?key|session|cookie|authorization|credential)"
+        r"[^=\s&#]*=)[^&\s#'\"]*",
+        r"\1[redacted]",
+        cleaned,
+    )
     try:
         cleaned = _redact_shared_secrets(cleaned)
     except Exception:
@@ -1409,6 +1495,27 @@ class CliSignInManager:
             provider, title=title, account_id=account_id
         )
         home = str(account["home"])
+        homes = (
+            self.secrets._claude_homes_dir()
+            if provider == "claude"
+            else self.secrets._codex_homes_dir()
+        )
+        home_path = Path(home)
+        validate_owned_home(homes, home_path)
+        credential_name = ".credentials.json" if provider == "claude" else "auth.json"
+        credential_path = home_path / credential_name
+        if credential_path.is_symlink():
+            raise ValueError("sign-in credential path is a symbolic link")
+        ambient_root = (
+            claude_ambient_dir() if provider == "claude" else codex_ambient_dir()
+        )
+        ambient_credential = ambient_root / credential_name
+        try:
+            if credential_path.exists() and ambient_credential.exists() and \
+                    credential_path.samefile(ambient_credential):
+                raise ValueError("sign-in credential path is the user's own sign-in")
+        except OSError:
+            pass
         cli, var, argv = self.PROVIDERS[provider]
         command = f"{var}={shlex.quote(home)} {shlex.join(argv)}"
         session = {
@@ -1453,6 +1560,8 @@ class CliSignInManager:
         with self._lock:
             session["_process"] = process
             session["cancelled"] = False
+            if session.get("state") == "starting":
+                session["state"] = "running"
         thread = threading.Thread(
             target=self._read_process,
             args=(provider, session, process),
@@ -1481,11 +1590,11 @@ class CliSignInManager:
             return
         with self._lock:
             session["message"] = _signin_safe_text(text)
-            urls = _SIGNIN_URL_RE.findall(text)
-            if urls:
-                url = urls[0].rstrip(".,);]'\"")
+            for raw_url in _SIGNIN_URL_RE.findall(text):
+                url = _clean_signin_url(provider, raw_url)
                 if url:
                     session["url"] = url
+                    break
             match = _SIGNIN_CODE_RE.search(text)
             if match:
                 code = match.group(1).replace(" ", "-").upper()
@@ -1520,6 +1629,8 @@ class CliSignInManager:
             returncode = getattr(process, "returncode", 1)
         with self._lock:
             session["returncode"] = returncode
+            session["url"] = ""
+            session["code"] = ""
             if session.get("cancelled"):
                 session["state"] = "cancelled"
             elif returncode == 0:
@@ -1538,6 +1649,8 @@ class CliSignInManager:
             if not session:
                 return None
             session["cancelled"] = True
+            session["url"] = ""
+            session["code"] = ""
             process = session.get("_process")
             if session.get("state") not in {"done", "failed", "cancelled"}:
                 session["state"] = "cancelled"
@@ -1552,6 +1665,38 @@ class CliSignInManager:
     def cancel_all(self) -> None:
         for provider in list(self._sessions):
             self.cancel(provider)
+
+    def cancel_if_removed(self, provider: str, accounts: list[dict]) -> None:
+        """Cancel an active sign-in whose account was removed from the list."""
+        passed = {
+            str(account.get("workspaceId") or "")
+            for account in accounts
+            if isinstance(account, dict) and account.get("workspaceId")
+        }
+        live = set(passed)
+        try:
+            if provider == "claude":
+                raw = load_saved_claude_accounts(self.secrets._claude_path())
+            elif provider == "codex":
+                raw = load_codex_saved_accounts(self.secrets._codex_path())
+            else:
+                raw = []
+        except Exception:
+            raw = []
+        for account in raw:
+            if not isinstance(account, dict):
+                continue
+            account_id = str(account.get("id") or "")
+            card_id = str(account.get("card_id") or "")
+            if account_id in passed or card_id in passed:
+                live.add(account_id)
+                live.add(card_id)
+        with self._lock:
+            session = self._sessions.get(provider)
+            if not session:
+                return
+            if str(session.get("accountId") or "") not in live:
+                self.cancel(provider)
 
 
 class App:
@@ -1872,6 +2017,13 @@ class App:
             codex_accounts_error = str(error)
         try:
             with WRITE_LOCK:
+                gemini_accounts = self.secrets.gemini_accounts()
+            gemini_accounts_error = None
+        except CredentialFileError as error:
+            gemini_accounts = []
+            gemini_accounts_error = str(error)
+        try:
+            with WRITE_LOCK:
                 zen_workspaces = self.secrets.zen_workspaces()
             zen_workspaces_error = None
         except CredentialFileError as error:
@@ -1894,6 +2046,8 @@ class App:
             "claudeAccountsError": claude_accounts_error,
             "codexAccounts": codex_accounts,
             "codexAccountsError": codex_accounts_error,
+            "geminiAccounts": gemini_accounts,
+            "geminiAccountsError": gemini_accounts_error,
             "cliSignIns": self.signins.snapshot() if hasattr(self, "signins") else {},
             "signIns": self.signins.snapshot() if hasattr(self, "signins") else {},
             "zenWorkspaces": zen_workspaces,
@@ -2191,23 +2345,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(HTTPStatus.OK, {"ok": True, "version": SERVER_VERSION})
             return
+        if route == "/api/gemini-accounts":
+            if not self._authorized(parsed):
+                self._error(HTTPStatus.FORBIDDEN, "invalid settings token")
+                return
+            try:
+                with WRITE_LOCK:
+                    accounts = self.app.secrets.gemini_accounts()
+            except CredentialFileError as error:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(error), "code": error.code})
+                return
+            self._json(HTTPStatus.OK, {"accounts": accounts})
+            return
         if route == "/api/state":
             if not self._authorized(parsed):
                 self._error(HTTPStatus.FORBIDDEN, "invalid settings token")
                 return
             self._json(HTTPStatus.OK, self.app.state())
             return
-        if route in {"/api/cli-signin", "/api/claude-signin", "/api/codex-signin"}:
+        if route == "/api/cli-signin":
             if not self._authorized(parsed):
                 self._error(HTTPStatus.FORBIDDEN, "invalid settings token")
                 return
             signins = self.app.signins.snapshot()
-            body = {"signIns": signins, "cliSignIns": signins}
-            if route == "/api/claude-signin":
-                body["signIn"] = self.app.signins.state("claude")
-            elif route == "/api/codex-signin":
-                body["signIn"] = self.app.signins.state("codex")
-            self._json(HTTPStatus.OK, body)
+            self._json(HTTPStatus.OK, {"signIns": signins})
             return
         if route in {"/layout-model.js", "/meter-layout.js", "/provider-header.js", "/reset-display.js", "/workspace-selection.js"}:
             self._static(self.app.web_dir.parent / route.removeprefix("/"), self.app.web_dir.parent)
@@ -2254,12 +2415,8 @@ class Handler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.BAD_REQUEST, "JSON body must be an object")
             return
         try:
-            if route in {"/api/cli-signin", "/api/claude-login", "/api/codex-login", "/api/claude-signin", "/api/codex-signin"}:
+            if route == "/api/cli-signin":
                 provider = payload.get("provider")
-                if route in {"/api/claude-login", "/api/claude-signin"}:
-                    provider = "claude"
-                elif route in {"/api/codex-login", "/api/codex-signin"}:
-                    provider = "codex"
                 if provider not in {"claude", "codex"}:
                     raise ValueError("provider must be claude or codex")
                 action = payload.get("action") or "start"
@@ -2326,10 +2483,20 @@ class Handler(BaseHTTPRequestHandler):
                 accounts = self.app.secrets.set_claude_accounts(
                     payload.get("accounts"), payload.get("expected")
                 )
+                if hasattr(self.app, "signins"):
+                    self.app.signins.cancel_if_removed("claude", accounts)
                 self._json(HTTPStatus.OK, {"accounts": accounts})
                 return
             if route == "/api/codex-accounts":
                 accounts = self.app.secrets.set_codex_accounts(
+                    payload.get("accounts"), payload.get("expected")
+                )
+                if hasattr(self.app, "signins"):
+                    self.app.signins.cancel_if_removed("codex", accounts)
+                self._json(HTTPStatus.OK, {"accounts": accounts})
+                return
+            if route == "/api/gemini-accounts":
+                accounts = self.app.secrets.set_gemini_accounts(
                     payload.get("accounts"), payload.get("expected")
                 )
                 self._json(HTTPStatus.OK, {"accounts": accounts})

@@ -2690,6 +2690,17 @@ function installMirroredServer({
             serverState.secrets[payload.provider] = Boolean(payload.value.trim());
             return {ok: true, json: async () => ({configured: serverState.secrets[payload.provider]})};
         }
+        if (path === '/api/gemini-accounts') {
+            serverState.geminiAccounts = payload.accounts.map((entry, i) => ({
+                index: i + 1, title: entry.title,
+                workspaceId: serverState.geminiAccounts.find(a => a.index === entry.index)?.workspaceId ?? 'fp-new',
+            }));
+            return {ok: true, json: async () => ({accounts: structuredClone(serverState.geminiAccounts)})};
+        }
+        if (path === '/api/gemini-labels') {
+            serverState.geminiLabels = payload.labels;
+            return {ok: true, json: async () => ({labels: payload.labels})};
+        }
         if (path === '/api/go-accounts') {
             const accounts = mirroredAccounts(serverState.goAccounts ?? [], payload.accounts ?? []);
             serverState.goAccounts = accounts;
@@ -2709,6 +2720,61 @@ function mirroredAccounts(current, entries) {
         return {index: position + 1, title, workspaceId: title};
     });
 }
+
+function geminiData(settings = {}) {
+    const data = baseData({providers: ['gemini'], 'provider-order': ['gemini'], ...settings});
+    data.providers = [{id: 'gemini', title: 'Gemini'}];
+    data.geminiAccounts = [
+        {index: 1, title: 'Work', workspaceId: 'fp-work'},
+        {index: 2, title: 'Home', workspaceId: 'fp-home'},
+    ];
+    return data;
+}
+
+test('Gemini account and agy label writes serialize and invalidate an older state read', async () => {
+    const data = geminiData();
+    hydrate(data);
+    const log = installMirroredServer({serverState: structuredClone(data), stateDelay: 30, delay: () => 5});
+    const expected = structuredClone(data.geminiAccounts);
+    const accounts = [{index: 1, title: 'Office'}, {key: 'test-token', title: 'Personal'}];
+    const labels = {plan: 'Pro', user: 'Me'};
+    const reading = store.loadState();
+    await Promise.all([reading, store.saveGeminiAccounts(accounts, expected), store.saveGeminiLabels(labels)]);
+    assert.equal(log.maxActive, 1);
+    assert.equal(log.stateReads, 2);
+    assert.deepEqual(log.started[0], {path: '/api/gemini-accounts', payload: {accounts, expected}});
+    assert.deepEqual(state.data.geminiLabels, labels);
+    assert.deepEqual(store.enabledCardIds(), ['gemini:fp-work', 'gemini:fp-new']);
+    assert.equal(state.data.geminiAccounts[0].title, 'Office');
+    assert.ok(!JSON.stringify(state.data).includes('test-token'));
+});
+
+test('Gemini removal prunes only the removed account and its hidden pools and layout', async () => {
+    const pools = ['fp-work', 'fp-home'].map(workspace => JSON.stringify({key: 'gemini', pool: 'Pro', workspace}));
+    const other = JSON.stringify({key: 'go', pool: 'Lab'});
+    const data = geminiData({
+        'pool-options': pools, 'hidden-pools': [...pools, other],
+        'hidden-accounts': ['gemini:fp-home', 'go:x'],
+        'popup-layout': JSON.stringify({columns: 3, providers: [{id: 'gemini:fp-home'}, {id: 'gemini:fp-work'}]}),
+    });
+    hydrate(data);
+    const log = installMirroredServer({serverState: structuredClone(data)});
+    assert.deepEqual(store.poolCards('gemini').map(card => card.workspaceId), ['fp-work', 'fp-home']);
+    await store.saveGeminiAccounts([{index: 1, title: 'Office'}], data.geminiAccounts);
+    await saveChange({layout: state.layout});
+    assert.deepEqual(state.settings['hidden-accounts'], ['go:x']);
+    assert.deepEqual(state.settings['hidden-pools'], [pools[0], other]);
+    assert.deepEqual(log.finished.at(-1).payload.layout.providers.map(card => card.id), ['gemini:fp-work']);
+    assert.deepEqual(store.hiddenPools().map(entry => entry.workspace), ['fp-work']);
+});
+
+test('a stale Gemini write keeps the rendered accounts and layout', async () => {
+    const data = geminiData();
+    hydrate(data);
+    installServer({fail: () => ({status: 409, body: {error: 'stale'}})});
+    await assert.rejects(store.saveGeminiAccounts([], data.geminiAccounts), /stale/);
+    assert.deepEqual(store.enabledCardIds(), ['gemini:fp-work', 'gemini:fp-home']);
+});
 
 function goAccountsNamed(titles) {
     return titles.map((title, position) => ({index: position + 1, title, workspaceId: title}));

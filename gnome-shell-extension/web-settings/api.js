@@ -88,6 +88,7 @@ export const api = {
     claudeAccounts: (accounts, expected) => request('/api/claude-accounts', {method: 'POST', body: {accounts, expected}}),
     // Same replace-all contract as goAccounts, for the Codex CLI config directories.
     codexAccounts: (accounts, expected) => request('/api/codex-accounts', {method: 'POST', body: {accounts, expected}}),
+    geminiAccounts: (accounts, expected) => request('/api/gemini-accounts', {method: 'POST', body: {accounts, expected}}),
     // Start, cancel or poll one official CLI sign-in in its own config directory.
     cliSignIn: (provider, options = {}) =>
         request('/api/cli-signin', {method: 'POST', body: {provider, ...options}}),
