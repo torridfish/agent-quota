@@ -38,6 +38,12 @@ from unittest import mock
 import agent_quota
 import common
 from agent_quota import Metric, ProviderStatus, StateWriteError, _Provider
+from tests.isolated_home import IsolatedHome
+
+
+_HOME = IsolatedHome()
+setUpModule = _HOME.start
+tearDownModule = _HOME.stop
 
 
 # Distinct synthetic credentials. None of these substrings may survive into a
