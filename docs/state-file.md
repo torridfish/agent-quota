@@ -147,7 +147,8 @@ Field notes:
 - `key` / `name` / `mode`: provider id, display name, and `usage` or `payg`.
 - `plan` / `user` / `source`: what the popup header shows.
 - `account`: boolean, true for one card of a saved multi-account provider
-  (Codex accounts, OpenCode Go keys). A workspace card of a browser sign-in
+  (Codex accounts, OpenCode Go keys, Claude session keys, and saved Gemini
+  accounts). A workspace card of a browser sign-in
   has `workspace_id` set but `account` false. The same flag is repeated
   inside the `identity` block for Codex cards.
 - `workspace_id` and `identity`: the same account identities the GNOME popup
@@ -164,7 +165,14 @@ Field notes:
   `WORKSPACE_ID` or the browser default workspace.
   Codex account cards also carry `identity.account: true` and
   `identity.account_title`; Claude account cards carry `source: "session
-  key"`. `account_id` and `key_fingerprint` are lifted to the card for
+  key"`. Saved Gemini account cards carry `source: "oauth"`,
+  `identity.account: true`, and `identity.account_title`. Their `plan` is the
+  saved title verbatim, their `workspace_id` is the saved `GEMINI_ID` or the
+  initial refresh-token fingerprint, and an error card keeps both fields. The
+  id stays fixed across refresh-token rotation, so widgets keep matching the
+  card after Google rotates the credential. The single fallback `agy` card uses
+  `key: "gemini"`, an empty `workspace_id`, and `account: false`.
+  `account_id` and `key_fingerprint` are lifted to the card for
   convenience; both are `""` when the provider has no such id. The identity
   block is whitelisted to a fixed set of account fields (plan, team,
   organization, user, account and workspace ids, source, `account_title`)
@@ -206,7 +214,10 @@ Field notes:
   from its workspace ID, title and browser, so a title change fetches again
   and one workspace's age does not describe another card. Auxiliary caches
   such as `copilot_user.json` (username metadata, one-hour lifetime) are
-  never used as a card's freshness source.
+  never used as a card's freshness source. Saved Gemini accounts report
+  `gemini-accounts.json`, or 15 seconds while a card has an error. Access
+  tokens from saved Gemini accounts use separate private files
+  (`gemini-token-<stable id>.json`) and are not quota freshness sources.
   `null` when the fetch used no cache at all (it failed before reading or
   writing one). If writing the cache fails, the provider warns once on
   stderr and its freshness uses the fetch time, not the stale mtime of the

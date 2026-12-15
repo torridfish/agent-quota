@@ -73,6 +73,11 @@ from claude_accounts import (  # noqa: E402
     load_saved_accounts as load_saved_claude_accounts,
     update_claude_accounts,
 )
+from gemini_accounts import (  # noqa: E402
+    layout_accounts as layout_gemini_accounts,
+    load_saved_accounts as load_saved_gemini_accounts,
+    update_gemini_accounts,
+)
 from go_accounts import (  # noqa: E402
     layout_accounts,
     load_saved_accounts,
@@ -112,10 +117,12 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # hidden-accounts setting, the geminiLabels state plus /api/gemini-labels,
 # the per-card custom title in popup-layout, the pool-split layout and
 # hidden-pools settings from #61, the Claude accounts endpoint from #63,
-# the codexAccounts state plus /api/codex-accounts endpoint, and the
-# zenWorkspaces state plus /api/zen-workspaces endpoint.
-# Merge sequence: main 11 -> #61:13 -> #63:14 -> #62:15 -> #44:16.
-SERVER_VERSION = 16
+# the Codex accounts endpoint from #62, the zenWorkspaces state plus
+# /api/zen-workspaces endpoint, and the geminiAccounts state plus
+# /api/gemini-accounts endpoint.
+# Merge sequence: main 11 -> #61:13 -> #63:14 -> #62:15 -> #64:none
+# -> #65:16 -> #66:17.
+SERVER_VERSION = 17
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -664,6 +671,29 @@ class SecretStore:
 
     def _gemini_path(self) -> Path:
         return self._file("gemini")
+
+    def gemini_accounts(self) -> list[dict]:
+        """Return saved Gemini account metadata without credentials."""
+        if "gemini" not in self.by_id:
+            return []
+        try:
+            accounts = load_saved_gemini_accounts(self._gemini_path())
+        except (OSError, UnicodeDecodeError) as error:
+            raise CredentialFileError(
+                f"{self._gemini_path()} could not be read: {error}"
+            ) from error
+        return layout_gemini_accounts(accounts)
+
+    def set_gemini_accounts(self, entries: object, expected: object = None) -> list[dict]:
+        """Replace accounts only if the saved list still matches the page."""
+        if "gemini" not in self.by_id:
+            raise ValueError("gemini is not a known provider")
+        with WRITE_LOCK:
+            ensure_private_dir(self.directory)
+            try:
+                return update_gemini_accounts(entries, expected, self._gemini_path())
+            except SecretFileUnreadable as error:
+                raise CredentialFileError(str(error)) from error
 
     def gemini_labels(self) -> dict[str, str]:
         """The Gemini plan and user labels from gemini.conf.
@@ -1541,6 +1571,13 @@ class App:
             codex_accounts_error = str(error)
         try:
             with WRITE_LOCK:
+                gemini_accounts = self.secrets.gemini_accounts()
+            gemini_accounts_error = None
+        except CredentialFileError as error:
+            gemini_accounts = []
+            gemini_accounts_error = str(error)
+        try:
+            with WRITE_LOCK:
                 zen_workspaces = self.secrets.zen_workspaces()
             zen_workspaces_error = None
         except CredentialFileError as error:
@@ -1563,6 +1600,8 @@ class App:
             "claudeAccountsError": claude_accounts_error,
             "codexAccounts": codex_accounts,
             "codexAccountsError": codex_accounts_error,
+            "geminiAccounts": gemini_accounts,
+            "geminiAccountsError": gemini_accounts_error,
             "zenWorkspaces": zen_workspaces,
             "zenWorkspacesError": zen_workspaces_error,
             "geminiLabels": self.secrets.gemini_labels(),
@@ -1854,6 +1893,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(HTTPStatus.OK, {"ok": True, "version": SERVER_VERSION})
             return
+        if route == "/api/gemini-accounts":
+            if not self._authorized(parsed):
+                self._error(HTTPStatus.FORBIDDEN, "invalid settings token")
+                return
+            try:
+                with WRITE_LOCK:
+                    accounts = self.app.secrets.gemini_accounts()
+            except CredentialFileError as error:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(error), "code": error.code})
+                return
+            self._json(HTTPStatus.OK, {"accounts": accounts})
+            return
         if route == "/api/state":
             if not self._authorized(parsed):
                 self._error(HTTPStatus.FORBIDDEN, "invalid settings token")
@@ -1943,6 +1994,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if route == "/api/codex-accounts":
                 accounts = self.app.secrets.set_codex_accounts(
+                    payload.get("accounts"), payload.get("expected")
+                )
+                self._json(HTTPStatus.OK, {"accounts": accounts})
+                return
+            if route == "/api/gemini-accounts":
+                accounts = self.app.secrets.set_gemini_accounts(
                     payload.get("accounts"), payload.get("expected")
                 )
                 self._json(HTTPStatus.OK, {"accounts": accounts})

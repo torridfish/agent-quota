@@ -276,7 +276,7 @@ function workspaceCard(option, data) {
  * accounts are saved in codex.conf: without them its cards come from the
  * remembered workspaces and `codex-workspaces` selects them.
  */
-export const ACCOUNT_PROVIDER_IDS = ['go', 'claude', 'codex', 'zen'];
+export const ACCOUNT_PROVIDER_IDS = ['go', 'claude', 'codex', 'gemini', 'zen'];
 
 /**
  * The server-snapshot fields that carry each account provider's saved
@@ -286,6 +286,7 @@ export const ACCOUNT_PROVIDER_IDS = ['go', 'claude', 'codex', 'zen'];
 const ACCOUNT_STATE_FIELDS = {
     go: {accounts: 'goAccounts', error: 'goAccountsError'},
     claude: {accounts: 'claudeAccounts', error: 'claudeAccountsError'},
+    gemini: {accounts: 'geminiAccounts', error: 'geminiAccountsError'},
     codex: {accounts: 'codexAccounts', error: 'codexAccountsError'},
     zen: {accounts: 'zenWorkspaces', error: 'zenWorkspacesError'},
 };
@@ -1581,7 +1582,7 @@ export async function refreshState() {
 // Settings that feed buildLayout(); changing one re-derives state.layout.
 const LAYOUT_SETTING_KEYS = new Set([
     'popup-layout', 'layout-columns', 'layout-gap', 'layout-padding',
-    'layout-gauge-spacing', 'providers', 'codex-workspaces', 'hidden-accounts',
+    'layout-gauge-spacing', 'providers', 'codex-workspaces', 'hidden-accounts', 'hidden-pools',
     'provider-order', 'hidden-metrics', 'override-providers', 'use-cli-config',
 ]);
 
@@ -1905,11 +1906,21 @@ async function saveAccounts(providerId, apiCall, accounts, expected = null) {
             const configured = state.settings['hidden-accounts'] ?? [];
             const current = wasUnreadable ? configured
                 : prunedHiddenAccounts(providerId, previousIds, configured);
-            const pruned = prunedHiddenAccounts(
-                providerId, (saved ?? []).map(account => account.workspaceId).filter(Boolean),
-                current);
+            const ids = (saved ?? []).map(account => account.workspaceId).filter(Boolean);
+            const pruned = prunedHiddenAccounts(providerId, ids, current);
             if (!sameValue(pruned, configured))
                 saveSetting('hidden-accounts', pruned).catch(() => {});
+            // The popup can still report pools from before the account edit.
+            // Keep unscoped entries for agy and other providers' preferences.
+            if (providerId === 'gemini') {
+                const pools = state.settings['hidden-pools'] ?? [];
+                const kept = pools.filter(raw => {
+                    const entry = parseHiddenPoolEntries([raw])[0];
+                    return entry?.key !== providerId || !entry.workspace || ids.includes(entry.workspace);
+                });
+                if (kept.length !== pools.length)
+                    saveSetting('hidden-pools', kept).catch(() => {});
+            }
             succeeded = true;
             return saved;
         });
@@ -1941,15 +1952,22 @@ export async function saveCodexAccounts(accounts, expected = null) {
     return saveAccounts('codex', api.codexAccounts, accounts, expected);
 }
 
+/** Replace the saved Gemini refresh tokens and titles in gemini.conf. */
+export async function saveGeminiAccounts(accounts, expected = null) {
+    return saveAccounts('gemini', api.geminiAccounts, accounts, expected);
+}
+
 /** Save the Gemini plan and user labels (agy does not report them). */
 export async function saveGeminiLabels(labels) {
     setSaving(1);
     let succeeded = false;
     try {
-        const response = await api.geminiLabels(labels);
-        state.data.geminiLabels = response.labels;
-        succeeded = true;
-        return response.labels;
+        return await enqueue(async () => {
+            const response = await api.geminiLabels(labels);
+            state.data.geminiLabels = response.labels;
+            succeeded = true;
+            return response.labels;
+        });
     } catch (error) {
         showToast(error.message, true);
         throw error;

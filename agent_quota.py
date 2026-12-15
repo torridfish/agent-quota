@@ -1888,6 +1888,11 @@ def fetch_one(
         # Zen workspace workers return the cache event of their own thread.
         event = raw_item.get("_cache_event") if isinstance(raw_item, dict) else None
         item_status.cache = event if isinstance(event, common.CacheEvent) else cache_event
+        identity = raw_item.get("identity") if isinstance(raw_item, dict) else None
+        if isinstance(identity, dict):
+            item_status.workspace_id = str(identity.get("workspace_id") or "")
+            item_status.identity = dict(identity)
+            item_status.account = bool(identity.get("account"))
         raw_error = raw_item.get("_error") if isinstance(raw_item, dict) else None
         if isinstance(raw_error, dict):
             # One account failed while the others answered: keep its card and
@@ -1898,11 +1903,7 @@ def fetch_one(
                 hint if hint in ("auth_err", "net_err") else _classify(RuntimeError(message))
             )
             item_status.error = redact_secrets(message.splitlines()[0])[:120]
-            identity = raw_item.get("identity") or {}
-            item_status.workspace_id = str(identity.get("workspace_id") or "")
-            if isinstance(identity, dict):
-                item_status.identity = dict(identity)
-                item_status.account = bool(identity.get("account"))
+            identity = item_status.identity or {}
             item_status.source = str(
                 raw_item.get("source") or identity.get("source") or ""
             )
@@ -1939,6 +1940,14 @@ def fetch_one(
         except Exception as exc:
             item_status.state = "net_err"
             item_status.error = redact_secrets(f"adapter: {exc}")[:120]
+            # Keep the title and user label when the metric parser fails.
+            try:
+                if prov.plan:
+                    item_status.plan = prov.plan(raw_item)
+                if prov.user:
+                    item_status.user = prov.user(raw_item)
+            except Exception:
+                pass
         statuses.append(item_status)
 
     return statuses
@@ -2334,7 +2343,15 @@ def _render_table(
         state = Text(_STATE_LABEL[s.state], style=_STATE_STYLE[s.state])
 
         if s.state != "ok":
-            row = [s.name, state]
+            # Keep the provider name and add the saved account title, so two
+            # failed "Work" cards from different providers stay distinguishable.
+            # Text prevents bracket text in a user title from becoming markup.
+            provider_label = Text(s.name)
+            if s.account and s.plan:
+                provider_label = Text(
+                    f"{s.name} {s.plan}", style="dim", overflow="ellipsis"
+                )
+            row = [provider_label, state]
             if show_user:
                 row.append("—")
             row.extend([Text(s.error or "(no detail)", style="dim"), "—"])
