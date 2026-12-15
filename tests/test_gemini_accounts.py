@@ -167,7 +167,9 @@ class GeminiAccountTests(unittest.TestCase):
                 account, lambda token: ("access-new", "rotated-token"),
                 self.path, deadline=time.monotonic() + 20,
             )
-            lock.assert_called_once_with(self.path)
+            # One short validation read, then one short rotation write. The
+            # exchange between them does not hold the credential-file lock.
+            self.assertEqual(lock.call_args_list, [call(self.path), call(self.path)])
         self.assertEqual(updated["key"], "rotated-token")
         self.assertEqual(updated["id"], original_fingerprint)
         self.assertEqual(updated["access_token"], "access-new")

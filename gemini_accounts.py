@@ -362,52 +362,93 @@ def refresh_saved_account(
     account: dict, exchange, config_path: Path | None = None,
     *, deadline: float | None = None,
 ) -> dict | None:
-    """Exchange one refresh token under the credential lock and save rotation.
+    """Exchange one refresh token and persist its rotation with short locks.
 
     ``exchange(refresh_token)`` returns ``(access_token, new_refresh_token)``.
-    Only the target account's refresh token and stable id lines change. The
-    card id is frozen before the exchange and kept across rotation. When a
-    concurrent edit already changed the credentials, the saved row is
-    returned without an ``access_token`` so the caller can retry it.
+    The network exchange runs OUTSIDE the credential-file lock, so one slow
+    provider cannot serialize the other accounts or stall a settings save.
+    A short read pass validates the effective target lines before the token is
+    spent. A second short lock writes the new token only when those same
+    credentials are still saved. If a concurrent edit already changed them,
+    the current saved row is returned without an ``access_token`` so the
+    caller can retry it.
     """
     path = config_path or GEMINI_CONFIG_PATH
-    result: dict = {"account": None}
+    snapshot: dict = {"target": None}
 
-    def edit(text: str) -> str:
+    def inspect(text: str) -> str:
         values = parse_conf(text)
-        saved = accounts_from_values(values)
-        target = _find_saved_account(saved, account)
+        target = _find_saved_account(accounts_from_values(values), account)
         if target is None:
             return text
-        if target["key"] != str(account.get("key") or ""):
-            result["account"] = dict(target)
-            return text
         stable_id = account_id(target)
-        # Validate the target lines before the exchange can consume the token.
+        # Validate the effective target lines before the exchange is spent.
         _render_refreshed_conf(text, values, target["index"], target["key"], stable_id)
         if deadline is not None and deadline - time.monotonic() < REFRESH_RESERVE_SECONDS:
             raise GeminiRefreshDeferred("Gemini account refresh timed out before update.")
-        access_token, refresh_token = exchange(target["key"])
-        if not isinstance(access_token, str) or not access_token:
-            raise GeminiAccountError("Google returned no usable access token.")
-        new_key = refresh_token or target["key"]
-        if not isinstance(new_key, str):
-            raise GeminiAccountError("Google returned an invalid refresh token.")
-        new_text = _render_refreshed_conf(text, values, target["index"], new_key, stable_id)
-        result["account"] = {
-            **target, "key": new_key, "id": stable_id, "access_token": access_token,
-        }
-        return new_text
+        saved_target = dict(target)
+        if account.get("workspace_id"):
+            saved_target["workspace_id"] = account["workspace_id"]
+        snapshot["target"] = saved_target
+        return text
 
     try:
-        edit_secret_file(path, edit)
+        edit_secret_file(path, inspect)
     except (GeminiAccountError, TimeoutError):
         raise
     except Exception:
         raise GeminiAccountError(
             "the Gemini credential file could not be updated after the refresh"
         ) from None
-    return result["account"]
+
+    target = snapshot["target"]
+    if target is None:
+        return None
+    original_key = target["key"]
+    if original_key != str(account.get("key") or ""):
+        return dict(target)
+
+    try:
+        access_token, refresh_token = exchange(original_key)
+    except (GeminiAccountError, TimeoutError):
+        raise
+    except Exception:
+        raise GeminiAccountError("Gemini token refresh failed.") from None
+    if not isinstance(access_token, str) or not access_token:
+        raise GeminiAccountError("Google returned no usable access token.")
+    new_key = refresh_token or original_key
+    if not isinstance(new_key, str):
+        raise GeminiAccountError("Google returned an invalid refresh token.")
+
+    persisted: dict = {"account": None}
+
+    def write_rotation(text: str) -> str:
+        values = parse_conf(text)
+        current = _find_saved_account(accounts_from_values(values), target)
+        if current is None:
+            return text
+        if current["key"] != original_key:
+            # Another writer saved a newer credential while the exchange ran.
+            persisted["account"] = dict(current)
+            return text
+        stable_id = account_id(current)
+        new_text = _render_refreshed_conf(
+            text, values, current["index"], new_key, stable_id
+        )
+        persisted["account"] = {
+            **current, "key": new_key, "id": stable_id, "access_token": access_token,
+        }
+        return new_text
+
+    try:
+        edit_secret_file(path, write_rotation)
+    except (GeminiAccountError, TimeoutError):
+        raise
+    except Exception:
+        raise GeminiAccountError(
+            "the Gemini credential file could not be updated after the refresh"
+        ) from None
+    return persisted["account"]
 
 
 def save_gemini_accounts(

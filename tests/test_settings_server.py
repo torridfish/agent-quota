@@ -17,6 +17,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -36,6 +37,7 @@ toml_edit = importlib.import_module("toml_edit")
 go_accounts = importlib.import_module("go_accounts")
 claude_accounts = importlib.import_module("claude_accounts")
 codex_accounts = importlib.import_module("codex_accounts")
+gemini_accounts = importlib.import_module("gemini_accounts")
 
 _HOME = tempfile.TemporaryDirectory()
 # The lock directory comes from the home directory (XDG_CACHE_HOME is ignored),
@@ -3098,6 +3100,45 @@ class ConfigErrorReportingTests(unittest.TestCase):
             self.assertEqual(store.gemini_accounts(), saved)
             self.assertEqual(store.set_gemini_accounts([], saved), [])
             self.assertEqual(store.gemini_labels()["plan"], "Ultra")
+
+    def test_gemini_save_is_not_stalled_by_an_active_token_exchange(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            store = server.SecretStore([{"id": "gemini"}], directory)
+            saved = store.set_gemini_accounts(
+                [{"key": "refresh-token", "title": "Work"}], []
+            )
+            path = directory / "gemini.conf"
+            account = gemini_accounts.load_saved_accounts(path)[0]
+            in_exchange = threading.Event()
+            release = threading.Event()
+
+            def exchange(token: str) -> tuple[str, str]:
+                in_exchange.set()
+                release.wait(5)
+                return "access-token", "rotated-token"
+
+            refresh = threading.Thread(target=gemini_accounts.refresh_saved_account, args=(
+                account, exchange, path), kwargs={"deadline": time.monotonic() + 20})
+            refresh.start()
+            self.assertTrue(in_exchange.wait(2))
+            timer = threading.Timer(0.6, release.set)
+            timer.start()
+            started = time.monotonic()
+            try:
+                updated = store.set_gemini_accounts(
+                    [{"index": 1, "title": "Renamed"}], saved
+                )
+                elapsed = time.monotonic() - started
+            finally:
+                timer.cancel()
+                release.set()
+                refresh.join(5)
+            self.assertFalse(refresh.is_alive())
+            self.assertLess(elapsed, 0.3)
+            self.assertEqual(updated[0]["title"], "Renamed")
+            final = gemini_accounts.load_saved_accounts(path)[0]
+            self.assertEqual((final["key"], final["title"]), ("rotated-token", "Renamed"))
 
     def test_gemini_accounts_unreadable_file_and_missing_provider(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

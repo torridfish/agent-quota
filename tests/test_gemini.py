@@ -14,6 +14,7 @@ import gemini_accounts
 from go_accounts import key_fingerprint
 
 from agent_quota import (
+    ProviderStatus,
     _WindowUsageLine,
     _adapt_gemini,
     _apply_provider_constraints,
@@ -1410,6 +1411,43 @@ class SavedGeminiUsageTests(unittest.TestCase):
         self.assertEqual([c["state"] for c in cards], ["net_err", "net_err"])
         self.assertNotIn("refresh-work", json.dumps(cards))
         self.assertNotIn("client-secret", json.dumps(cards))
+
+    def test_cold_cache_slow_exchange_keeps_every_account_card(self):
+        third = "GEMINI_REFRESH_TOKEN_3=refresh-third\nGEMINI_TITLE_3=Third\n"
+        self.path.write_text(self.client + self.work + self.home + third)
+
+        def reply(url, **kwargs):
+            body = kwargs.get("json") or {}
+            if url == "https://oauth2.googleapis.com/token" and body.get("refresh_token") == "refresh-work":
+                time.sleep(0.6)
+            return self.respond(url, **kwargs)
+
+        self.post.side_effect = reply
+        with mock.patch.object(antigravity, "ACCOUNT_FETCH_DEADLINE", 0.7), \
+                mock.patch.object(gemini_accounts, "REFRESH_RESERVE_SECONDS", 0.2):
+            statuses = fetch_all({"gemini": self.provider}, None, timeout=5)
+        self.assertEqual([status.state for status in statuses], ["ok", "ok", "ok"])
+        self.assertEqual([status.plan for status in statuses], ["Work (EU)", "Gemini", "Third"])
+        self.assertEqual([status.workspace_id for status in statuses], [
+            key_fingerprint("refresh-work"), key_fingerprint("refresh-home"),
+            key_fingerprint("refresh-third"),
+        ])
+
+    def test_failed_account_rows_keep_provider_name_and_title(self):
+        statuses = []
+        for key, name in (("claude", "Claude"), ("codex", "Codex"), ("gemini", "Gemini")):
+            status = ProviderStatus(key=key, name=name, mode="usage")
+            status.state = "auth_err"
+            status.error = "rejected"
+            status.plan = "Work"
+            status.account = True
+            statuses.append(status)
+        console = Console(width=180)
+        with console.capture() as output:
+            console.print(render_tables(statuses, show_user=False))
+        text = output.get()
+        for name in ("Claude", "Codex", "Gemini"):
+            self.assertIn(f"{name} Work", text)
 
     def test_slow_account_does_not_replace_healthy_card_or_start_late_requests(self):
         release = threading.Event()

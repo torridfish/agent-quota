@@ -2334,11 +2334,14 @@ def _render_table(
         state = Text(_STATE_LABEL[s.state], style=_STATE_STYLE[s.state])
 
         if s.state != "ok":
-            # Saved account titles identify their failed cards. Text prevents
-            # bracket text in a user title from becoming Rich markup.
+            # Keep the provider name and add the saved account title, so two
+            # failed "Work" cards from different providers stay distinguishable.
+            # Text prevents bracket text in a user title from becoming markup.
             provider_label = Text(s.name)
             if s.account and s.plan:
-                provider_label = Text(s.plan, style="dim", overflow="ellipsis")
+                provider_label = Text(
+                    f"{s.name} {s.plan}", style="dim", overflow="ellipsis"
+                )
             row = [provider_label, state]
             if show_user:
                 row.append("—")
