@@ -1926,7 +1926,7 @@ export async function saveGoAccounts(accounts, expected = null) {
     return saveAccounts('go', api.goAccounts, accounts, expected);
 }
 
-/** Replace the saved Claude session-key account list (see saveAccounts). */
+/** Replace the saved Claude CLI config directory list (see saveAccounts). */
 export async function saveClaudeAccounts(accounts, expected = null) {
     return saveAccounts('claude', api.claudeAccounts, accounts, expected);
 }
@@ -1936,9 +1936,44 @@ export async function saveZenWorkspaces(workspaces, expected = null) {
     return saveAccounts('zen', api.zenWorkspaces, workspaces, expected);
 }
 
-/** Replace the saved Codex account list in codex.conf (see saveAccounts). */
+/** Replace the saved Codex CLI config directory list (see saveAccounts). */
 export async function saveCodexAccounts(accounts, expected = null) {
     return saveAccounts('codex', api.codexAccounts, accounts, expected);
+}
+
+/** Start or cancel one official CLI sign-in and remember its state. */
+export async function startCliSignIn(provider, options = {}) {
+    setSaving(1);
+    let succeeded = false;
+    try {
+        const response = await enqueue(async () => {
+            const result = await api.cliSignIn(provider, {action: 'start', ...options});
+            state.data.cliSignIns = {...(state.data.cliSignIns ?? {}), ...(result.signIns ?? {})};
+            return result;
+        });
+        succeeded = true;
+        emit('cli-signin', {provider, state: response.signIn});
+        return response.signIn;
+    } catch (error) {
+        showToast(error.message, true);
+        throw error;
+    } finally {
+        setSaving(-1, succeeded);
+    }
+}
+
+export async function cancelCliSignIn(provider) {
+    const result = await api.cliSignIn(provider, {action: 'cancel'});
+    state.data.cliSignIns = {...(state.data.cliSignIns ?? {}), ...(result.signIns ?? {})};
+    emit('cli-signin', {provider, state: result.signIn});
+    return result.signIn;
+}
+
+export async function refreshCliSignIn(provider) {
+    const result = await api.cliSignIn(provider, {action: 'status'});
+    state.data.cliSignIns = {...(state.data.cliSignIns ?? {}), ...(result.signIns ?? {})};
+    emit('cli-signin', {provider, state: result.signIn});
+    return result.signIn;
 }
 
 /** Save the Gemini plan and user labels (agy does not report them). */

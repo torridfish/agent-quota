@@ -1,30 +1,42 @@
 {
-  "browsers": ["", "chrome", "chromium", "brave", "edge", "firefox", "helium"],
+  "browsers": [
+    "",
+    "chrome",
+    "chromium",
+    "brave",
+    "edge",
+    "firefox",
+    "helium"
+  ],
   "providers": [
     {
       "id": "claude",
       "title": "Claude",
-      "login": "https://claude.ai/",
-      "browser": true
+      "cli": true
     },
     {
       "id": "codex",
       "title": "Codex",
-      "login": "https://chatgpt.com/",
-      "browser": true
+      "cli": true
     },
     {
       "id": "copilot",
       "title": "GitHub Copilot",
       "login": "https://github.com/login",
       "browser": true,
-      "secret": {"key": "GITHUB_TOKEN", "label": "GitHub personal access token"}
+      "secret": {
+        "key": "GITHUB_TOKEN",
+        "label": "GitHub personal access token"
+      }
     },
     {
       "id": "zai",
       "title": "Z.ai",
       "login": "https://z.ai/",
-      "secret": {"key": "ZAI_TOKEN", "label": "API token"}
+      "secret": {
+        "key": "ZAI_TOKEN",
+        "label": "API token"
+      }
     },
     {
       "id": "gemini",
@@ -46,19 +58,28 @@
       "id": "openrouter",
       "title": "OpenRouter",
       "login": "https://openrouter.ai/keys",
-      "secret": {"key": "OPENROUTER_API_KEY", "label": "Management key"}
+      "secret": {
+        "key": "OPENROUTER_API_KEY",
+        "label": "Management key"
+      }
     },
     {
       "id": "deepseek",
       "title": "DeepSeek",
       "login": "https://platform.deepseek.com/api_keys",
-      "secret": {"key": "DEEPSEEK_API_KEY", "label": "API key"}
+      "secret": {
+        "key": "DEEPSEEK_API_KEY",
+        "label": "API key"
+      }
     },
     {
       "id": "moonshot",
       "title": "Kimi",
       "login": "https://platform.moonshot.ai/console/api-keys",
-      "secret": {"key": "MOONSHOT_API_KEY", "label": "API key"}
+      "secret": {
+        "key": "MOONSHOT_API_KEY",
+        "label": "API key"
+      }
     }
   ]
 }

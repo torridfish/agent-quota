@@ -89,9 +89,9 @@ const PROVIDER_NAMES = {
     deepseek: 'DeepSeek',
     moonshot: 'Kimi',
 };
-// Providers whose cookie-auth backend still honours --browser.  OpenCode Go
-// migrated to the official API (opencode auth login) and ignores it.
-const BROWSER_PROVIDER_KEYS = new Set(['claude', 'codex', 'copilot', 'zen']);
+// Providers whose cookie-auth backend still honours --browser.  Claude and
+// Codex use per-account CLI config directories; OpenCode Go uses its API.
+const BROWSER_PROVIDER_KEYS = new Set(['copilot', 'zen']);
 
 function commandArgs(extensionDir) {
     // The installed extension bundles the Python backend. This keeps the

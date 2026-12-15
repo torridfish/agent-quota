@@ -1,7 +1,9 @@
 import {
+    cancelCliSignIn,
     enabledProviderIds,
     followsConfigFile,
     providerSelectionSettings,
+    refreshCliSignIn,
     saveChange,
     saveClaudeAccounts,
     saveCodexAccounts,
@@ -11,6 +13,7 @@ import {
     saveSetting,
     saveZenWorkspaces,
     showToast,
+    startCliSignIn,
     state,
     toggleAccount,
     toggleWorkspace,
@@ -78,20 +81,19 @@ function connectionSummary(provider) {
     }
     if (provider.id === 'claude') {
         if (state.data.claudeAccountsError)
-            return {text: 'claude.conf could not be read', tone: 'warn'};
+            return {text: 'Claude CLI config directories could not be read', tone: 'warn'};
         const count = state.data.claudeAccounts?.length ?? 0;
         if (count)
-            return {text: `${count} account${count === 1 ? '' : 's'} from claude.conf`, tone: ''};
-        return {text: signInBrowserText(state.settings[`browser-${provider.id}`]), tone: 'muted'};
+            return {text: `${count} CLI config director${count === 1 ? 'y' : 'ies'}`, tone: ''};
+        return {text: 'User CLI account (~/.claude, read-only)', tone: 'muted'};
     }
     if (provider.id === 'codex') {
         if (state.data.codexAccountsError)
-            return {text: 'codex.conf could not be read', tone: 'warn'};
+            return {text: 'Codex CLI config directories could not be read', tone: 'warn'};
         const count = state.data.codexAccounts?.length ?? 0;
         if (count)
-            return {text: `${count} account${count === 1 ? '' : 's'} from codex.conf`, tone: ''};
-        if (provider.browser)
-            return {text: signInBrowserText(state.settings[`browser-${provider.id}`]), tone: 'muted'};
+            return {text: `${count} CLI config director${count === 1 ? 'y' : 'ies'}`, tone: ''};
+        return {text: 'User CLI account (~/.codex, read-only)', tone: 'muted'};
     }
     if (provider.secret) {
         const configured = Boolean(state.data.secrets[provider.id]);
@@ -265,22 +267,136 @@ const ACCOUNT_EDITOR = {
         field: 'codexAccounts',
         save: saveCodexAccounts,
         title: 'Codex accounts',
-        file: 'codex.conf',
-        savedLine: count => `${count} account${count === 1 ? '' : 's'} saved in ~/.config/agent-quota/codex.conf.`,
-        emptyLine: 'No extra accounts saved: the browser sign-in is used.',
-        emptyAction: 'Use the browser sign-in only',
+        file: 'codex-homes',
+        savedLine: count => `${count} CLI config director${count === 1 ? 'y' : 'ies'} in ~/.config/agent-quota/codex-homes.`,
+        emptyLine: 'No extra CLI config directories: the account in ~/.codex is read-only.',
+        emptyAction: 'Remove all Codex accounts',
         cleared: 'Saved Codex accounts removed.',
-        rowDesc: 'Access token saved. The title is shown on its popup card.',
-        keyPlaceholder: 'Paste access token',
-        added: 'Codex account added.',
-        addDesc: 'Each access token becomes its own card, titled by you. The refresh token renews it when it expires.',
-        keyLabel: 'Access token',
+        rowDesc: 'Codex CLI config directory (CODEX_HOME). The title is shown on its popup card.',
+        keyPlaceholder: '',
+        added: 'Codex account directory added. Complete the CLI sign-in.',
+        addDesc: 'Add a directory, then sign in with CODEX_HOME=<dir> codex login in its own config directory.',
+        keyLabel: 'Account title',
     },
 };
+
+let cliPollTimer = 0;
+let cliPollProvider = '';
+
+function scheduleCliPoll(providerId) {
+    if (cliPollTimer)
+        return;
+    cliPollProvider = providerId;
+    const tick = async () => {
+        cliPollTimer = 0;
+        const active = state.data?.cliSignIns?.[providerId];
+        if (!active || !['starting', 'running', 'waiting'].includes(active.state))
+            return;
+        try {
+            await refreshCliSignIn(providerId);
+        } catch (_error) {
+            // A failed poll leaves the last known state; the user can retry.
+        }
+        const next = state.data?.cliSignIns?.[providerId];
+        if (next && ['starting', 'running', 'waiting'].includes(next.state)) {
+            cliPollTimer = window.setTimeout(tick, 1500);
+        } else {
+            rerender();
+        }
+    };
+    cliPollTimer = window.setTimeout(tick, 800);
+}
+
+function cliSignInPanel(providerId) {
+    const title = providerId === 'claude' ? 'Claude' : 'Codex';
+    const signIn = state.data.cliSignIns?.[providerId] ?? null;
+    const envVar = providerId === 'claude' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME';
+    const fallbackCommand = `${envVar}=<dir> ${providerId === 'claude' ? 'claude auth login' : 'codex login'}`;
+    const command = signIn?.command || fallbackCommand;
+    const copyText = async (text, label) => {
+        try {
+            await navigator.clipboard.writeText(text);
+            showToast(`${label} copied.`);
+        } catch (_error) {
+            showToast(`Could not copy ${label.toLowerCase()}.`, true);
+        }
+    };
+    const start = button('Start CLI sign-in', {
+        className: 'button primary',
+        onClick: async () => {
+            try {
+                await startCliSignIn(providerId);
+                scheduleCliPoll(providerId);
+                rerender();
+            } catch (_error) {
+                // startCliSignIn already surfaced the error.
+            }
+        },
+    });
+    const cancel = signIn && ['starting', 'running', 'waiting'].includes(signIn.state)
+        ? button('Cancel sign-in', {
+            className: 'button danger',
+            onClick: async () => {
+                try {
+                    await cancelCliSignIn(providerId);
+                    rerender();
+                } catch (_error) {
+                    // cancelCliSignIn surfaced the error.
+                }
+            },
+        })
+        : null;
+    const status = signIn
+        ? `CLI sign-in ${signIn.state}${signIn.accountTitle ? ` for ${signIn.accountTitle}` : ''}`
+        : `Sign in with the official CLI in its own ${envVar} directory. No browser cookie or pasted token is used.`;
+    const details = [];
+    if (signIn?.url) {
+        details.push(h('div', {class: 'row sub-row'},
+            h('div', {class: 'row-copy'},
+                h('div', {class: 'row-title', text: 'Sign-in URL'}),
+                h('div', {class: 'row-desc', text: signIn.url})),
+            h('div', {class: 'secret-controls'},
+                button('Open URL', {
+                    className: 'button ghost',
+                    onClick: () => window.open(signIn.url, '_blank', 'noopener,noreferrer'),
+                }),
+                button('Copy URL', {
+                    className: 'button ghost',
+                    onClick: () => copyText(signIn.url, 'URL'),
+                }))));
+    }
+    if (signIn?.code) {
+        details.push(h('div', {class: 'row sub-row'},
+            h('div', {class: 'row-copy'},
+                h('div', {class: 'row-title', text: 'Device code'}),
+                h('div', {class: 'row-desc', text: signIn.code})),
+            h('div', {class: 'secret-controls'},
+                button('Copy code', {
+                    className: 'button ghost',
+                    onClick: () => copyText(signIn.code, 'Code'),
+                }))));
+    }
+    if (signIn?.error)
+        details.push(row('Sign-in error', signIn.error, statusPill('Failed', 'warn')));
+    return h('div', {class: 'workspace-group'},
+        row(`${title} CLI sign-in`, status, h('div', {class: 'secret-controls'}, start, cancel)),
+        row('Sign-in command',
+            'Run the CLI in this account directory, or use the button above to start it and surface its URL or device code.',
+            button('Copy command', {
+                className: 'button ghost',
+                onClick: () => copyText(command, 'Command'),
+            })),
+        h('div', {class: 'row sub-row'},
+            h('div', {class: 'row-copy'},
+                h('div', {class: 'row-title', text: 'Copyable CLI command'}),
+                h('div', {class: 'row-desc', text: command}))),
+        ...details);
+}
 
 function accountsEditor(providerId) {
     const copy = ACCOUNT_EDITOR[providerId];
     const zen = providerId === 'zen';
+    const cliDirectory = providerId === 'codex';
     const {save, field} = copy;
     const error = state.data[`${field}Error`];
     const accounts = error ? [] : state.data[field] ?? [];
@@ -406,24 +522,14 @@ function accountsEditor(providerId) {
                 }))));
     });
 
-    const keyInput = h('input', {
+    const keyInput = cliDirectory ? null : h('input', {
         type: zen ? 'text' : 'password',
         placeholder: copy.keyPlaceholder,
         autocomplete: zen ? 'off' : 'new-password',
         spellcheck: false,
         'aria-label': copy.keyLabel,
     });
-    // Codex only: an optional refresh token renews the access token when the
-    // backend rejects it.  Go keys never expire.
-    const refreshInput = providerId === 'codex'
-        ? h('input', {
-            type: 'password',
-            placeholder: 'Refresh token (optional)',
-            autocomplete: 'new-password',
-            spellcheck: false,
-            'aria-label': 'Refresh token (optional)',
-        })
-        : null;
+    const refreshInput = null;
     const titleInput = h('input', {
         type: 'text',
         placeholder: 'Title (optional)',
@@ -432,6 +538,21 @@ function accountsEditor(providerId) {
     const add = mark(button(zen ? 'Add workspace' : 'Add account', {
         className: 'button primary',
         onClick: () => once(async () => {
+            const title = titleInput.value.trim();
+            if (cliDirectory) {
+                try {
+                    const result = await save([...keptEntries(accounts), title ? {title} : {}], expected());
+                    const created = Array.isArray(result) ? result[result.length - 1] : null;
+                    announce(result, copy.added);
+                    rerender();
+                    if (created?.workspaceId)
+                        await startCliSignIn('codex', {accountId: created.workspaceId}).catch(() => {});
+                    scheduleCliPoll('codex');
+                } catch (_error) {
+                    // save already surfaced the error.
+                }
+                return;
+            }
             const key = keyInput.value.trim();
             if (zen && !/^wrk_[A-Za-z0-9_-]+$/.test(key)) {
                 showToast('Enter a workspace ID that starts with wrk_.', true);
@@ -441,12 +562,9 @@ function accountsEditor(providerId) {
                 showToast(`Paste an ${copy.keyLabel.toLowerCase()} first.`, true);
                 return;
             }
-            const title = titleInput.value.trim();
             const entry = zen ? {workspaceId: key, title} : {key};
             if (!zen && title)
                 entry.title = title;
-            if (refreshInput?.value.trim())
-                entry.refresh_token = refreshInput.value.trim();
             try {
                 const result = await save([...keptEntries(accounts), entry], expected());
                 announce(result, copy.added);
@@ -506,8 +624,8 @@ function claudeAccountsEditor() {
     const accounts = state.data.claudeAccounts ?? [];
     // The page's view of the list, sent with every write so a stale tab cannot
     // edit a different account after the indexes were renumbered.  The
-    // workspaceId is the account's key fingerprint, so a replaced session key
-    // (same index and title) is still detected as a different account.
+    // workspaceId is the immutable CLI config directory id, so a replaced
+    // directory (same index and title) is still detected as a different account.
     const expected = () => accounts.map(account => ({
         index: account.index,
         title: account.title,
@@ -597,7 +715,7 @@ function claudeAccountsEditor() {
         return h('div', {class: 'row sub-row'},
             h('div', {class: 'row-copy'},
                 h('div', {class: 'row-title', text: `Account ${account.index}`}),
-                h('div', {class: 'row-desc', text: 'Session key saved. The title is shown on its popup card.'})),
+                h('div', {class: 'row-desc', text: 'Claude CLI config directory (CLAUDE_CONFIG_DIR). The title is shown on its popup card.'})),
             h('div', {class: 'secret-controls'},
                 visibility(account),
                 input,
@@ -617,12 +735,6 @@ function claudeAccountsEditor() {
                 }))));
     });
 
-    const keyInput = h('input', {
-        type: 'password',
-        placeholder: 'Paste session key',
-        autocomplete: 'new-password',
-        spellcheck: false,
-    });
     const titleInput = h('input', {
         type: 'text',
         placeholder: 'Title (optional)',
@@ -631,48 +743,43 @@ function claudeAccountsEditor() {
     const add = mark(button('Add account', {
         className: 'button primary',
         onClick: () => once(async () => {
-            const key = keyInput.value.trim();
-            if (!key) {
-                showToast('Paste a session key first.', true);
-                return;
-            }
             const title = titleInput.value.trim();
             try {
-                await saveClaudeAccounts([
+                const result = await saveClaudeAccounts([
                     ...keptEntries(accounts),
-                    title ? {key, title} : {key},
+                    title ? {title} : {},
                 ], expected());
-                showToast('Claude account added.');
+                const created = Array.isArray(result) ? result[result.length - 1] : null;
+                showToast('Claude account directory added. Complete the CLI sign-in.');
                 rerender();
+                if (created?.workspaceId)
+                    await startCliSignIn('claude', {accountId: created.workspaceId}).catch(() => {});
+                scheduleCliPoll('claude');
             } catch (_error) {
                 // saveClaudeAccounts already surfaced the error.
             }
         }),
     }), Boolean(state.data.claudeAccountsError));
-    keyInput.addEventListener('keydown', event => {
-        if (event.key === 'Enter')
-            add.click();
-    });
     titleInput.addEventListener('keydown', event => {
         if (event.key === 'Enter')
             add.click();
     });
 
     const errorRow = state.data.claudeAccountsError
-        ? row('Account file', state.data.claudeAccountsError, statusPill('Error', 'warn'))
+        ? row('Account directories', state.data.claudeAccountsError, statusPill('Error', 'warn'))
         : null;
     const count = accounts.length;
     return h('div', {class: 'workspace-group'},
         row('Claude accounts',
             state.data.claudeAccountsError
-                ? 'claude.conf could not be read. Fix its permissions or contents, then reload.'
+                ? 'Claude CLI config directories could not be read. Fix their permissions or contents, then reload.'
                 : count
-                    ? `${count} session key${count === 1 ? '' : 's'} saved in ~/.config/agent-quota/claude.conf.`
-                    : 'No extra session keys saved: the signed-in browser account is used.',
+                    ? `${count} CLI config director${count === 1 ? 'y' : 'ies'} in ~/.config/agent-quota/claude-homes.`
+                    : 'No extra CLI config directories: the account in ~/.claude is read-only.',
             state.data.claudeAccountsError
                 ? null
                 : count
-                    ? mark(button('Use browser account only', {
+                    ? mark(button('Remove all Claude accounts', {
                         className: 'button ghost',
                         onClick: () => once(async () => {
                             try {
@@ -691,8 +798,8 @@ function claudeAccountsEditor() {
             h('div', {class: 'row-copy'},
                 h('div', {class: 'row-title', text: 'Add an account'}),
                 h('div', {class: 'row-desc',
-                    text: 'Copy the sessionKey cookie value from claude.ai in that browser profile. Each key becomes its own card, titled by you.'})),
-            h('div', {class: 'secret-controls'}, keyInput, titleInput, add)));
+                    text: 'Add a directory, then sign in with CLAUDE_CONFIG_DIR=<dir> claude auth login in its own config directory.'})),
+            h('div', {class: 'secret-controls'}, titleInput, add)));
 }
 
 function geminiLabelsEditor() {
@@ -780,6 +887,8 @@ function providerBody(provider) {
         parts.push(browser);
     if (provider.secret)
         parts.push(secretEditor(provider));
+    if (provider.id === 'claude' || provider.id === 'codex')
+        parts.push(cliSignInPanel(provider.id));
     if (provider.id === 'go' || provider.id === 'codex' || provider.id === 'zen')
         parts.push(accountsEditor(provider.id));
     if (provider.id === 'claude')
@@ -787,11 +896,11 @@ function providerBody(provider) {
     if (provider.id === 'gemini')
         parts.push(geminiLabelsEditor());
     if (provider.id === 'codex') {
-        // Saved Codex accounts replace the workspace cards of the browser
-        // sign-in; the workspace editor returns once the accounts are gone.
+        // Saved Codex CLI accounts replace the workspace cards of the
+        // ambient sign-in; the workspace editor returns once they are gone.
         parts.push((state.data.codexAccounts ?? []).length
             ? row('Displayed workspaces',
-                'Saved Codex accounts replace the browser sign-in cards. Remove the accounts above to bring the workspace selection back.')
+                'Saved Codex CLI accounts replace the ambient workspace cards. Remove the accounts above to bring the workspace selection back.')
             : workspaceEditor());
     }
     return h('div', {class: 'provider-body'}, parts);
