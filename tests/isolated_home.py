@@ -11,6 +11,7 @@ import agent_quota
 import claude_accounts
 import codex_accounts
 import common
+import gemini_accounts
 import go_accounts
 from providers import antigravity, copilot, deepseek, moonshot, openrouter, zai, zen
 
@@ -43,6 +44,7 @@ class IsolatedHome:
             for module, attr in (
                 (claude_accounts, "CLAUDE_CONFIG_PATH"),
                 (codex_accounts, "CODEX_CONFIG_PATH"),
+                (gemini_accounts, "GEMINI_CONFIG_PATH"),
                 (go_accounts, "GO_CONFIG_PATH"),
             ):
                 path = config / getattr(module, attr).name

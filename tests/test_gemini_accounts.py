@@ -4,10 +4,16 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import toml_edit
 from go_accounts import key_fingerprint
+from tests.isolated_home import IsolatedHome
+
+
+_HOME = IsolatedHome()
+setUpModule = _HOME.start
+teardownModule = _HOME.stop
 
 
 class GeminiAccountTests(unittest.TestCase):
