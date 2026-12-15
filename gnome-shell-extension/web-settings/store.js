@@ -1888,6 +1888,12 @@ async function saveAccounts(providerId, apiCall, accounts, expected = null) {
                     .map(account => account.workspaceId).filter(Boolean);
             state.data[fields.accounts] = saved;
             state.data[fields.error] = null;
+            if (Array.isArray(saved) && response.errors?.length) {
+                Object.defineProperty(saved, 'errors', {
+                    value: response.errors,
+                    enumerable: false,
+                });
+            }
             // The account list decides which of the provider's cards exist.
             state.layout = buildLayout();
             // Forget hidden entries of accounts that are gone (see

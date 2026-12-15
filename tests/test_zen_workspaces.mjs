@@ -88,6 +88,19 @@ test('Zen pool cards share popup IDs and restore only visible workspace pools', 
     assert.deepEqual(store.enabledCardIds(data).sort(), ['zen:wrk_b@Free', 'zen:wrk_b@Paid']);
 });
 
+test('a partial Zen save returns row errors while applying valid rows', async () => {
+    store.hydrate(zenData());
+    const saved = [{index: 1, workspaceId: 'wrk_a', title: 'x'.repeat(41)},
+        {index: 2, workspaceId: 'wrk_b', title: 'Renamed'}];
+    const errors = ['workspace 1: workspace title is longer than 40 characters'];
+    globalThis.fetch = async () => ({ok: true, json: async () => ({workspaces: saved, errors})});
+    const result = await store.saveZenWorkspaces(
+        saved.map(({workspaceId, title}) => ({workspaceId, title})), workspaces);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(result.errors, errors);
+    assert.deepEqual(store.state.data.zenWorkspaces, saved);
+});
+
 test('the queued Zen save prunes removed workspace IDs and preserves other providers', async () => {
     store.hydrate(zenData({'hidden-accounts': ['zen:wrk_a', 'go:keep']}));
     const saved = [{...workspaces[1], index: 1}];

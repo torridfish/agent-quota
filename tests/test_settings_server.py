@@ -3473,26 +3473,35 @@ class SettingsErrorHttpTests(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertEqual(app.secrets.zen_workspaces(), payload["workspaces"])
 
-    def test_zen_workspace_validation_names_the_bad_line(self) -> None:
+    def test_zen_workspace_bad_title_does_not_block_other_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
             toml_edit, "lock_dir", return_value=Path(tmp) / "locks"
         ):
             store = server.SecretStore([{"id": "zen"}], Path(tmp))
+            invalid_title = "x" * 41
             (Path(tmp) / "zen.conf").write_text(
                 "WORKSPACE_ID_1=wrk_A\n"
-                f"WORKSPACE_TITLE_1={'x' * 41}\n"
+                f"WORKSPACE_TITLE_1={invalid_title}\n"
                 "WORKSPACE_ID_2=wrk_B\n"
             )
             current = store.zen_workspaces()
             status, payload = self.post(
                 mock.Mock(secrets=store),
                 "/api/zen-workspaces",
-                {"workspaces": [current[0]], "expected": current},
+                {
+                    "workspaces": [
+                        current[0],
+                        {**current[1], "title": "Renamed"},
+                    ],
+                    "expected": current,
+                },
             )
-            self.assertEqual(status, 400)
-            self.assertIn("workspace 1", payload["error"])
-            self.assertIn("workspace title is longer", payload["error"])
-            self.assertNotIn("Invalid or outdated Zen workspaces", payload["error"])
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["workspaces"][0]["title"], invalid_title)
+            self.assertEqual(payload["workspaces"][1]["title"], "Renamed")
+            self.assertIn("workspace 1", payload["errors"][0])
+            self.assertIn("workspace title is longer", payload["errors"][0])
+            self.assertEqual(store.zen_workspaces(), payload["workspaces"])
 
     def test_zen_workspace_errors_do_not_echo_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
@@ -3501,7 +3510,7 @@ class SettingsErrorHttpTests(unittest.TestCase):
             app = mock.Mock(secrets=server.SecretStore([{"id": "zen"}], Path(tmp)))
             with mock.patch.object(
                 server,
-                "update_zen_workspaces",
+                "update_zen_workspaces_report",
                 side_effect=server.SecretFileUnreadable("private-value"),
             ):
                 status, payload = self.post(

@@ -83,7 +83,11 @@ from codex_accounts import (  # noqa: E402
     load_saved_accounts as load_codex_saved_accounts,
     update_codex_accounts,
 )
-from zen_workspaces import load_saved_workspaces, update_zen_workspaces  # noqa: E402
+from zen_workspaces import (  # noqa: E402
+    load_saved_workspaces,
+    update_zen_workspaces,
+    update_zen_workspaces_report,
+)
 
 GIO_IMPORT_ERROR: Exception | None = None
 try:
@@ -633,16 +637,30 @@ class SecretStore:
             # Exception messages can include credential file contents.
             raise CredentialFileError("Could not read Zen workspaces from zen.conf.") from error
 
-    def set_zen_workspaces(self, entries: object, expected: object = None) -> list[dict]:
-        """The helper compares the full snapshot under the credential file lock."""
+    def _set_zen_workspaces(
+        self, entries: object, expected: object, *, partial: bool
+    ) -> tuple[list[dict], list[str]]:
         if "zen" not in self.by_id:
             raise ValueError("zen is not a known provider")
         with WRITE_LOCK:
             try:
                 ensure_private_dir(self.directory)
-                return update_zen_workspaces(entries, expected, self._file("zen"))
+                update = update_zen_workspaces_report if partial else update_zen_workspaces
+                result = update(entries, expected, self._file("zen"))
+                return result if partial else (result, [])
             except (OSError, UnicodeDecodeError) as error:
                 raise CredentialFileError("Could not update Zen workspaces in zen.conf.") from error
+
+    def set_zen_workspaces(self, entries: object, expected: object = None) -> list[dict]:
+        """Replace Zen workspaces; any invalid row refuses the whole save."""
+        saved, _errors = self._set_zen_workspaces(entries, expected, partial=False)
+        return saved
+
+    def set_zen_workspaces_report(
+        self, entries: object, expected: object = None
+    ) -> tuple[list[dict], list[str]]:
+        """Replace valid Zen rows and return per-row validation errors."""
+        return self._set_zen_workspaces(entries, expected, partial=True)
 
     def _gemini_path(self) -> Path:
         return self._file("gemini")
@@ -1930,10 +1948,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"accounts": accounts})
                 return
             if route == "/api/zen-workspaces":
-                workspaces = self.app.secrets.set_zen_workspaces(
+                workspaces, errors = self.app.secrets.set_zen_workspaces_report(
                     payload.get("workspaces"), payload.get("expected")
                 )
-                self._json(HTTPStatus.OK, {"ok": True, "workspaces": workspaces})
+                body = {"ok": True, "workspaces": workspaces}
+                if errors:
+                    body["errors"] = errors
+                self._json(HTTPStatus.OK, body)
                 return
             if route == "/api/gemini-labels":
                 labels = self.app.secrets.set_gemini_labels(payload.get("labels"))

@@ -321,6 +321,12 @@ function accountsEditor(providerId) {
             setBusy(false);
         }
     };
+    // A partial Zen save applies valid rows and returns row errors. Show the
+    // first error instead of the generic success message in that case.
+    const announce = (result, message) => {
+        const warning = result?.errors?.[0];
+        showToast(warning || message, Boolean(warning));
+    };
 
     // Which account cards the popup shows (`hidden-accounts`).  The switch
     // only appears with two or more accounts: the last shown account cannot
@@ -364,9 +370,9 @@ function accountsEditor(providerId) {
                     return;
                 }
                 try {
-                    await save(keptEntries(accounts.map(entry =>
+                    const result = await save(keptEntries(accounts.map(entry =>
                         entry === account ? {...entry, title} : entry)), expected());
-                    showToast(zen ? 'Workspace title saved.' : `Account ${account.index} renamed to ${title}.`);
+                    announce(result, zen ? 'Workspace title saved.' : `Account ${account.index} renamed to ${title}.`);
                     rerender();
                 } catch (_error) {
                     // save already surfaced the error.
@@ -389,8 +395,9 @@ function accountsEditor(providerId) {
                     className: 'button danger',
                     onClick: () => once(async () => {
                         try {
-                            await save(keptEntries(accounts.filter(entry => entry !== account)), expected());
-                            showToast(zen ? 'Workspace removed.' : `Account ${account.index} removed.`);
+                            const result = await save(
+                                keptEntries(accounts.filter(entry => entry !== account)), expected());
+                            announce(result, zen ? 'Workspace removed.' : `Account ${account.index} removed.`);
                             rerender();
                         } catch (_error) {
                             // save already surfaced the error.
@@ -441,8 +448,8 @@ function accountsEditor(providerId) {
             if (refreshInput?.value.trim())
                 entry.refresh_token = refreshInput.value.trim();
             try {
-                await save([...keptEntries(accounts), entry], expected());
-                showToast(copy.added);
+                const result = await save([...keptEntries(accounts), entry], expected());
+                announce(result, copy.added);
                 rerender();
             } catch (_error) {
                 // save already surfaced the error.
@@ -474,8 +481,8 @@ function accountsEditor(providerId) {
                         className: 'button ghost',
                         onClick: () => once(async () => {
                             try {
-                                await save([], expected());
-                                showToast(copy.cleared);
+                                const result = await save([], expected());
+                                announce(result, copy.cleared);
                                 rerender();
                             } catch (_error) {
                                 // save already surfaced the error.
