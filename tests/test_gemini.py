@@ -940,7 +940,6 @@ class SavedGeminiUsageTests(unittest.TestCase):
         self.enterContext(mock.patch.object(antigravity, "CONFIG_PATH", self.path))
         self.enterContext(mock.patch.object(common, "CACHE_DIR", self.cache))
         self.enterContext(mock.patch.object(antigravity, "CACHE_TTL", 120))
-        self.enterContext(mock.patch.object(antigravity, "ACCOUNT_FETCH_DEADLINE", 20.0))
         self.project = Path(temp.name) / "default_project_id.txt"
         self.enterContext(mock.patch.object(antigravity, "PROJECT_ID_PATH", self.project, create=True))
         self.enterContext(mock.patch.object(antigravity, "_agy_version", return_value="1.5.25", create=True))
@@ -1411,6 +1410,36 @@ class SavedGeminiUsageTests(unittest.TestCase):
         self.assertEqual([c["state"] for c in cards], ["net_err", "net_err"])
         self.assertNotIn("refresh-work", json.dumps(cards))
         self.assertNotIn("client-secret", json.dumps(cards))
+
+    def test_ten_cold_accounts_with_real_constants_all_succeed(self):
+        self.path.write_text(self.client + "".join(
+            f"GEMINI_REFRESH_TOKEN_{i}=refresh-{i}\nGEMINI_TITLE_{i}=Title{i}\n"
+            for i in range(1, 11)
+        ))
+
+        def reply(url, **kwargs):
+            body = kwargs.get("json") or {}
+            if url == "https://oauth2.googleapis.com/token":
+                token = body["refresh_token"]
+                time.sleep(0.5)
+                return self.response({"access_token": token.replace("refresh", "access"), "expires_in": 3600})
+            owner = kwargs["headers"]["Authorization"].split("-")[-1]
+            time.sleep(1.0)
+            if url.endswith(":loadCodeAssist"):
+                return self.response({"cloudaicompanionProject": f"project-{owner}"})
+            if url.endswith(":retrieveUserQuotaSummary"):
+                self.assertEqual(kwargs["json"], {"project": f"project-{owner}"})
+                return self.response({"groups": [{
+                    "displayName": "Gemini Models",
+                    "buckets": [{"bucketId": "gemini-5h", "remainingFraction": 0.5}],
+                }]})
+            raise AssertionError(url)
+
+        self.post.side_effect = reply
+        statuses = fetch_all({"gemini": self.provider}, None)
+        self.assertEqual(len(statuses), 10)
+        self.assertEqual([s.state for s in statuses], ["ok"] * 10)
+        self.assertEqual([s.plan for s in statuses], [f"Title{i}" for i in range(1, 11)])
 
     def test_cold_cache_slow_exchange_keeps_every_account_card(self):
         third = "GEMINI_REFRESH_TOKEN_3=refresh-third\nGEMINI_TITLE_3=Third\n"

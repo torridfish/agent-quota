@@ -662,7 +662,7 @@ _CLIENT_ID_SUFFIX = b".apps.googleusercontent.com"
 _CLIENT_ID_RE = re.compile(rb"[0-9]{10,}-[0-9a-zA-Z_]{32}\.apps\.googleusercontent\.com")
 _CLIENT_SECRET_PREFIX = b"GOCSPX-"
 _CLIENT_SECRET_RE = re.compile(rb"GOCSPX-[0-9a-zA-Z_-]{28}")
-ACCOUNT_FETCH_DEADLINE = 20.0
+ACCOUNT_FETCH_DEADLINE = 24.0
 # A refresh only starts when the full 15-second exchange and its write margin
 # fit before the account deadline. The outer provider deadline keeps a margin
 # for a short grace wait for exchanges already running.
@@ -949,7 +949,9 @@ def _cache_account_id(account: dict) -> str:
 def _access_token(
     account: dict, client: dict, deadline: float, *, refresh: bool, secrets: list[str]
 ) -> str:
-    for _attempt in range(3):
+    while True:
+        if time.monotonic() >= deadline - 0.001:
+            raise TimeoutError
         stable_id = _cache_account_id(account)
         path = common.CACHE_DIR / f"gemini-token-{stable_id}.json"
         digest = _credentials_digest(account["key"], client)
@@ -961,8 +963,8 @@ def _access_token(
         def exchange(token: str) -> tuple[str, str | None]:
             token_info: dict = {}
             access, rotated = _refresh_access_token(token, client, deadline, secrets, token_info)
-            # Save the access token while the credential-file lock is still
-            # held, before another process can observe the new refresh token.
+            # Cache by the new token's digest before the locked CAS write, so
+            # another waiter can use it once the saved token rotates.
             new_key = rotated or token
             new_path = common.CACHE_DIR / f"gemini-token-{stable_id}.json"
             lifetime = finite_float(token_info.get("expires_in")) or 0.0
@@ -982,13 +984,16 @@ def _access_token(
         secrets.append(account["key"])
         access = result.get("access_token")
         if not isinstance(access, str) or not access:
-            # Another process rotated the credential and wrote its cache while
-            # holding the lock. Reuse it or refresh the newly saved token.
+            # Another caller is exchanging this token or already rotated it.
+            # Poll the short-lived marker/cache only inside the account deadline.
+            remaining = deadline - time.monotonic()
+            if remaining < 0.001:
+                raise TimeoutError
+            time.sleep(min(0.05, remaining - 0.001))
             refresh = False
             continue
         secrets.append(access)
         return access
-    raise _AccountError("Gemini credentials changed repeatedly while refreshing.")
 
 
 def _read_project_id() -> str:
@@ -1243,7 +1248,7 @@ def _saved_usages(accounts: list[dict], values: dict) -> list[dict]:
     data = get_cached_or_fetch(
         "gemini-accounts",
         lambda: {"_client": client_digest, "_accounts": fetch()},
-        ttl=CACHE_TTL, ttl_for=ttl_for, wait_timeout=budget / 2,
+        ttl=CACHE_TTL, ttl_for=ttl_for, wait_timeout=min(4.0, budget / 2),
     )
     entries = data["_accounts"]
     # Removed accounts must not leave their access tokens in the cache.
