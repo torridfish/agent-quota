@@ -141,6 +141,12 @@ class ZenProviderTests(unittest.TestCase):
             self.assertIsNone(card.cache)
         self.assertEqual([a.workspace_id, b.workspace_id], ["wrk_a", "wrk_b"])
 
+    def test_missing_workspace_auth_state_does_not_depend_on_the_words(self):
+        self.config.write_text("WORKSPACE_ID_1=wrk_missing\n")
+        status, = self.fetch()
+        self.assertEqual(status.state, "auth_err")
+        self.assertNotIn("cookie", status.error.lower())
+
     def test_workspace_list_failure_redacts_session_cookie(self):
         def get(url, **kwargs):
             if url.endswith("/orgs"):

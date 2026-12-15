@@ -1893,7 +1893,10 @@ def fetch_one(
             # One account failed while the others answered: keep its card and
             # show the reason instead of dropping it from the list.
             message = str(raw_error.get("message") or "fetch failed")
-            item_status.state = _classify(RuntimeError(message))
+            hint = raw_error.get("state")
+            item_status.state = (
+                hint if hint in ("auth_err", "net_err") else _classify(RuntimeError(message))
+            )
             item_status.error = redact_secrets(message.splitlines()[0])[:120]
             identity = raw_item.get("identity") or {}
             item_status.workspace_id = str(identity.get("workspace_id") or "")

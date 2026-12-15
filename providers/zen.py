@@ -73,6 +73,8 @@ def load_zen_config(config_path: Path | None = None) -> dict:
 class _FatalUsageError(RuntimeError):
     """An error that retrying will not fix (e.g. expired cookies)."""
 
+    state = "auth_err"
+
 
 _WORKSPACE_RE = re.compile(r"/workspace/(wrk_[A-Za-z0-9]+)")
 
@@ -345,7 +347,7 @@ class _ConsoleSession:
                     try:
                         cookies, _ = load_cookies(ZEN_DOMAIN, self.browsers)
                     except Exception as exc:
-                        raise RuntimeError(f"Failed to read cookies: {exc}") from exc
+                        raise _FatalUsageError(f"Failed to read cookies: {exc}") from exc
                     self.secrets = tuple(
                         value for value in cookies.values() if isinstance(value, str)
                     )
@@ -356,8 +358,8 @@ class _ConsoleSession:
         cookies, orgs = self._session.result()
         if workspace_id not in orgs:
             raise _FatalUsageError(
-                f"Workspace {workspace_id} is not among the account's workspaces; "
-                "check zen.conf or the browser cookies."
+                f"Workspace {workspace_id} is not in this browser session; "
+                "check zen.conf or sign in again."
             )
         # The legacy redirect chooses the default workspace. It cannot be
         # used as a fallback for a numbered selector.
@@ -413,6 +415,10 @@ def _workspace_balances(workspaces: list[dict], browsers: list[str] | None) -> l
         # also needs a new in-flight request, even during a slow refresh.
         scope = json.dumps([workspace_id, title, browsers or []]).encode()
         name = "zen-workspace-" + hashlib.sha256(scope).hexdigest()[:24]
+        # One thread per configured workspace is deliberate: a fresh cache hit
+        # must not wait behind workers that hold the four request slots. The
+        # editor and save cap growth at MAX_WORKSPACES; a hand-edited file can
+        # start more workers, but network concurrency still stays at four.
         with _SLOTS:
             future = _IN_FLIGHT.get(name)
             if future is None and time.monotonic() < deadline:
@@ -446,9 +452,14 @@ def _workspace_balances(workspaces: list[dict], browsers: list[str] | None) -> l
             continue
         except TimeoutError:
             message = f"Zen workspace timed out after {budget:g}s"
+            state = None
         except Exception as exc:
             message = _safe_error(exc, session.secrets)
-        results.append({"identity": identity, "_error": {"message": message}})
+            state = getattr(exc, "state", None)
+        error = {"message": message}
+        if state in ("auth_err", "net_err"):
+            error["state"] = state
+        results.append({"identity": identity, "_error": error})
     return results
 
 
