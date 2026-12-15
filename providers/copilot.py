@@ -11,12 +11,12 @@ from pathlib import Path
 
 from curl_cffi import requests
 
+from browser_cookies import load_cookies
 from common import (
     CACHE_TTL,
     format_eta,
     get_cached_or_fetch,
     http_error_message,
-    load_cookies,
 )
 from toml_edit import read_secret_lines
 

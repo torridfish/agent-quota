@@ -26,7 +26,8 @@ from curl_cffi import requests
 
 import common
 import zen_workspaces
-from common import get_cached_or_fetch, load_cookies
+from browser_cookies import load_cookies
+from common import get_cached_or_fetch
 
 
 # ==================== Configuration ====================
