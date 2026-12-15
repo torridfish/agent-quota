@@ -41,7 +41,7 @@ Behavior both modes share:
   lock different inodes and both believe they are alone.
 - The file is created with mode `0600` because the payload carries account
   identities (plan, user email, key fingerprints).
-- A provider problem (expired cookie, network failure) is data, not a
+- A provider problem (expired CLI sign-in, network failure) is data, not a
   write failure: it shows up in the payload's `state` and `error` fields, and
   the exit code stays `0`.
 - Exit codes: `0` when the file was written (or the loop ended normally),
@@ -147,7 +147,7 @@ Field notes:
 - `key` / `name` / `mode`: provider id, display name, and `usage` or `payg`.
 - `plan` / `user` / `source`: what the popup header shows.
 - `account`: boolean, true for one card of a saved multi-account provider
-  (Codex accounts, OpenCode Go keys). A workspace card of a browser sign-in
+  (Codex accounts, OpenCode Go keys). A workspace card of the ambient CLI sign-in
   has `workspace_id` set but `account` false. The same flag is repeated
   inside the `identity` block for Codex cards.
 - `workspace_id` and `identity`: the same account identities the GNOME popup
