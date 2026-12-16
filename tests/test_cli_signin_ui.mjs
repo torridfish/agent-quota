@@ -104,21 +104,34 @@ globalThis.window = {
     clearTimeout: () => {},
     open: () => null,
 };
-let activeSignInPanel = null;
+let activeSignInPanels = [];
+function firstMatching(node, attribute, value) {
+    let found = null;
+    walk(node, candidate => {
+        if (found === null && candidate.attributes?.[attribute] === value)
+            found = candidate;
+    });
+    return found;
+}
 globalThis.document = {
     activeElement: null,
     getElementById: () => null,
     querySelector: selector => {
-        if (selector === '[data-cli-sign-in-provider="claude"]'
-            && activeSignInPanel?.attributes['data-cli-sign-in-provider'] === 'claude')
-            return activeSignInPanel;
+        const scoped = selector.match(/^\[data-cli-sign-in-provider="([^"]+)"\] \[data-cli-signin-countdown\]$/);
+        if (scoped) {
+            const panel = activeSignInPanels.find(candidate =>
+                candidate.attributes['data-cli-sign-in-provider'] === scoped[1]);
+            return panel ? firstMatching(panel, 'data-cli-signin-countdown', '1') : null;
+        }
+        if (selector === '[data-cli-sign-in-provider="claude"]')
+            return activeSignInPanels.find(candidate =>
+                candidate.attributes['data-cli-sign-in-provider'] === 'claude') ?? null;
         if (selector === '[data-cli-signin-countdown]') {
-            let found = null;
-            walk(activeSignInPanel, node => {
-                if (node.attributes?.['data-cli-signin-countdown'] === '1')
-                    found = node;
-            });
-            return found;
+            for (const panel of activeSignInPanels) {
+                const found = firstMatching(panel, 'data-cli-signin-countdown', '1');
+                if (found)
+                    return found;
+            }
         }
         return null;
     },
@@ -180,6 +193,14 @@ test('the CLI sign-in panel shows the URL and device code', () => {
     assert.ok(labels.includes('Open URL'));
     assert.ok(labels.includes('Copy URL'));
     assert.ok(labels.includes('Copy code'));
+    let cancel = null;
+    walk(panel, node => {
+        if (node.tagName === 'BUTTON' && textOf(node) === 'Cancel sign-in')
+            cancel = node;
+    });
+    assert.ok(cancel);
+    assert.equal(cancel.attributes['aria-labelledby'], 'cli-signin-title-claude');
+    assert.equal(cancel.attributes['aria-describedby'], 'cli-signin-status-claude');
     assert.ok(!labels.includes('Start CLI sign-in'));
     assert.ok(!labels.includes('Restart CLI sign-in'));
     assert.ok(labels.includes('Cancel sign-in'));
@@ -316,8 +337,9 @@ test('countdown updates through the actual DOM attribute and preserves code inpu
         command: 'claude auth login',
     };
     hydrateSignIn({cliSignIns: {claude: waiting}});
-    activeSignInPanel = providers.cliSignInPanel('claude');
+    activeSignInPanels = [providers.cliSignInPanel('claude')];
     const selector = '[data-cli-sign-in-provider="claude"]';
+    const activeSignInPanel = activeSignInPanels[0];
     assert.equal(document.querySelector(selector), activeSignInPanel);
     assert.equal(activeSignInPanel.attributes['data-cli-sign-in-provider'], 'claude');
     let inputNode = null;
@@ -347,6 +369,32 @@ test('countdown updates through the actual DOM attribute and preserves code inpu
     assert.equal(document.activeElement, inputNode);
     assert.equal(inputNode.value, 'not submitted');
     assert.equal(activeSignInPanel.replacedWith, undefined);
+});
+
+test('each provider countdown updates its own panel when both are expanded', () => {
+    const claudeSignIn = {
+        provider: 'claude', accountId: 'claude-id', accountTitle: 'Claude Work',
+        state: 'waiting', expiresIn: 900, url: '', code: '',
+    };
+    const codexSignIn = {
+        provider: 'codex', accountId: 'codex-id', accountTitle: 'Codex Work',
+        state: 'running', expiresIn: 900, url: '', code: '',
+    };
+    hydrateSignIn({cliSignIns: {claude: claudeSignIn, codex: codexSignIn}});
+    const claudePanel = providers.cliSignInPanel('claude');
+    const codexPanel = providers.cliSignInPanel('codex');
+    activeSignInPanels = [claudePanel, codexPanel];
+    const claudeStatus = document.querySelector(
+        '[data-cli-sign-in-provider="claude"] [data-cli-signin-countdown]');
+    const codexStatus = document.querySelector(
+        '[data-cli-sign-in-provider="codex"] [data-cli-signin-countdown]');
+    assert.match(claudeStatus.textContent, /Claude Work · expires in 15:00/);
+    assert.match(codexStatus.textContent, /Codex Work · expires in 15:00/);
+
+    store.state.data.cliSignIns.codex.expiresIn = 870;
+    providers.updateCliSignInCountdown('codex');
+    assert.match(claudeStatus.textContent, /Claude Work · expires in 15:00/);
+    assert.match(codexStatus.textContent, /Codex Work · expires in 14:30/);
 });
 
 test('leaving Providers stops polls and returning resumes active sign-in polling', async () => {
@@ -387,6 +435,51 @@ test('leaving Providers stops polls and returning resumes active sign-in polling
         providers.setCliPollingEnabled(true);
         assert.equal(callbacks.size, 1);
         assert.equal(requests, 1);
+    } finally {
+        providers.setCliPollingEnabled(false);
+        window.setTimeout = oldSetTimeout;
+        window.clearTimeout = oldClearTimeout;
+    }
+});
+
+test('a tab return during an in-flight poll does not start a second poll chain', async () => {
+    hydrateSignIn({cliSignIns: {
+        claude: {provider: 'claude', accountId: 'acct-1', state: 'running', expiresIn: 500},
+    }});
+    const callbacks = new Map();
+    let nextTimer = 1;
+    const oldSetTimeout = window.setTimeout;
+    const oldClearTimeout = window.clearTimeout;
+    window.setTimeout = callback => {
+        const id = nextTimer++;
+        callbacks.set(id, callback);
+        return id;
+    };
+    window.clearTimeout = id => callbacks.delete(id);
+    let requests = 0;
+    let release;
+    globalThis.fetch = async () => {
+        requests += 1;
+        await new Promise(resolve => { release = resolve; });
+        const active = {...store.state.data.cliSignIns.claude};
+        return {ok: true, json: async () => ({signIn: active, signIns: {claude: active}})};
+    };
+    try {
+        providers.setCliPollingEnabled(true);
+        const [firstId, firstTick] = callbacks.entries().next().value;
+        callbacks.delete(firstId);
+        const inFlight = firstTick();
+        while (!release)
+            await new Promise(resolve => setTimeout(resolve, 0));
+        providers.setCliPollingEnabled(false);
+        providers.setCliPollingEnabled(true);
+        assert.equal(callbacks.size, 1);
+        const activeTimer = [...callbacks.keys()][0];
+        assert.notEqual(activeTimer, firstId);
+        release();
+        await inFlight;
+        assert.equal(requests, 1);
+        assert.deepEqual([...callbacks.keys()], [activeTimer]);
     } finally {
         providers.setCliPollingEnabled(false);
         window.setTimeout = oldSetTimeout;

@@ -730,7 +730,7 @@ export function cardInfo(id, data = state.data) {
 /**
  * Settings that make `cardIds` exactly the cards in the popup: the provider
  * selection (a provider is on while any of its cards is) and, for Codex, the
- * `codex-workspaces` selection the Providers page toggles.  The workspace
+ * remembered `codex-workspaces` selection. The workspace
  * selection is only touched while a workspace card remains: dropping the last
  * Codex card turns the provider off and leaves the selection as it was, and
  * adding a workspace card back to a disabled Codex selects just that card.

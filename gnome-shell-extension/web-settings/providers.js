@@ -18,10 +18,9 @@ import {
     state,
     submitCliSignInCode,
     toggleAccount,
-    toggleWorkspace,
 } from './store.js';
 import {normalizeProviderOrder} from '../meter-layout.js';
-import {effectiveWorkspaceIds, shownAccountIds} from '../workspace-selection.js';
+import {shownAccountIds} from '../workspace-selection.js';
 import {
     button,
     h,
@@ -173,56 +172,6 @@ function secretEditor(provider) {
         h('div', {class: 'secret-controls'}, input, save, clear));
 }
 
-function workspaceEditor() {
-    const options = state.data.workspaces ?? [];
-    if (!options.length) {
-        return row('Workspaces',
-            'Open the Agent Quota popup once so your Codex workspaces can be listed here.',
-            statusPill('None found yet', 'muted'));
-    }
-    const allIds = options.map(option => option.id);
-    const configured = state.settings['codex-workspaces'] ?? [];
-    // The displayed selection is the shared rule (stale-only ids show every
-    // workspace, like the popup); the toggle below starts from the same
-    // baseline inside toggleWorkspace.
-    const selected = new Set(effectiveWorkspaceIds(allIds, configured));
-    const rows = options.map(option => {
-        const toggle = switchControl(selected.has(option.id), async active => {
-            // Resolved at click time (not from `configured`, which is the
-            // render-time selection) so quick successive toggles compose.
-            const saving = toggleWorkspace(option.id, active);
-            if (saving === null) {
-                showToast('Keep at least one workspace visible.', true);
-                rerender();
-                return;
-            }
-            await saving.catch(() => {});
-            rerender();
-        });
-        return h('div', {class: 'row sub-row'},
-            h('div', {class: 'row-copy'},
-                h('div', {class: 'row-title', text: option.label}),
-                h('div', {class: 'row-desc', text: option.id})),
-            h('div', {class: 'row-control'}, toggle));
-    });
-    const shownCount = options.filter(option => selected.has(option.id)).length;
-    const label = shownCount < options.length
-        ? `Showing ${shownCount} of ${options.length} workspaces.`
-        : `Showing all ${options.length} workspaces.`;
-    return h('div', {class: 'workspace-group'},
-        row('Workspaces', label,
-            configured.length
-                ? button('Show all', {
-                    className: 'button ghost',
-                    onClick: async () => {
-                        await saveSetting('codex-workspaces', []).catch(() => {});
-                        rerender();
-                    },
-                })
-                : null),
-        rows);
-}
-
 function browserEditor(provider) {
     if (!provider.browser)
         return null;
@@ -315,10 +264,13 @@ function formatCliCountdown(seconds) {
     return `${minutes}:${String(rest).padStart(2, '0')}`;
 }
 
-function scheduleCliPoll(providerId) {
+function scheduleCliPoll(providerId, delay = 800) {
     if (!cliPollingEnabled || cliPollTimers.has(providerId))
         return;
+    let timerId = null;
     const tick = async () => {
+        if (cliPollTimers.get(providerId) !== timerId)
+            return;
         cliPollTimers.delete(providerId);
         const active = state.data?.cliSignIns?.[providerId];
         if (!cliPollingEnabled || !active || !['starting', 'running', 'waiting'].includes(active.state))
@@ -329,6 +281,10 @@ function scheduleCliPoll(providerId) {
             // A failed poll leaves the last known state; the user can retry.
         }
         const next = state.data?.cliSignIns?.[providerId];
+        // A tab return or another render may have scheduled a replacement
+        // chain while this request was in flight. Keep that chain only.
+        if (cliPollTimers.has(providerId))
+            return;
         if (cliPollingEnabled && next && ['starting', 'running', 'waiting'].includes(next.state)) {
             if (next.expiresIn !== undefined && next.expiresIn !== null
                 && Number.isFinite(Number(next.expiresIn)) && Number(next.expiresIn) <= 0) {
@@ -339,10 +295,11 @@ function scheduleCliPoll(providerId) {
                 }
                 return;
             }
-            cliPollTimers.set(providerId, window.setTimeout(tick, 1500));
+            scheduleCliPoll(providerId, 1500);
         }
     };
-    cliPollTimers.set(providerId, window.setTimeout(tick, 800));
+    timerId = window.setTimeout(tick, delay);
+    cliPollTimers.set(providerId, timerId);
 }
 
 function cliSignInStatus(providerId) {
@@ -360,7 +317,9 @@ function cliSignInStatus(providerId) {
 export function updateCliSignInCountdown(providerId) {
     if (typeof document.querySelector !== 'function')
         return false;
-    const status = document.querySelector('[data-cli-signin-countdown]');
+    const status = document.querySelector(
+        `[data-cli-sign-in-provider="${providerId}"] [data-cli-signin-countdown]`
+    );
     if (!status)
         return false;
     status.textContent = cliSignInStatus(providerId);
@@ -415,6 +374,8 @@ export function cliSignInPanel(providerId) {
             },
         })
         : null;
+    cancel?.setAttribute('aria-labelledby', `cli-signin-title-${providerId}`);
+    cancel?.setAttribute('aria-describedby', `cli-signin-status-${providerId}`);
     const active = signIn && ['starting', 'running', 'waiting'].includes(signIn.state);
     const status = cliSignInStatus(providerId);
     const details = [];
@@ -484,8 +445,12 @@ export function cliSignInPanel(providerId) {
     },
         h('div', {class: 'row'},
             h('div', {class: 'row-copy'},
-                h('div', {class: 'row-title', text: `${title} CLI sign-in`}),
-                h('div', {class: 'row-desc'},
+                h('div', {
+                    class: 'row-title',
+                    id: `cli-signin-title-${providerId}`,
+                    text: `${title} CLI sign-in`,
+                }),
+                h('div', {class: 'row-desc', id: `cli-signin-status-${providerId}`},
                     h('span', {
                         dataset: {cliSigninCountdown: '1'},
                         text: status,
