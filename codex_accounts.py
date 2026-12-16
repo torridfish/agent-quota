@@ -177,7 +177,12 @@ def _resolve_paths(
 def load_saved_accounts(
     homes_dir: Path | None = None, *, legacy_conf: Path | None = None
 ) -> list[dict]:
-    """Accounts saved in codex-homes, migrating legacy codex.conf once."""
+    """Load Codex account directories and migrate legacy ``codex.conf`` once.
+
+    This also records fingerprints of the read-only ambient refresh token in
+    owned account metadata, so a copied token remains recognizable after the
+    ambient CLI rotates it.
+    """
     homes_dir, legacy_conf = _resolve_paths(homes_dir, legacy_conf)
     cli_accounts.migrate_legacy_accounts(
         homes_dir, legacy_conf, "codex", accounts_from_values
@@ -466,33 +471,12 @@ def _requests_ambient_path(home_path: Path) -> bool:
 
 
 def remember_ambient_refresh_fingerprint(homes_dir: Path | None = None) -> None:
-    """Remember the current ambient refresh-token fingerprint on owned accounts."""
+    """Record the ambient Codex refresh-token fingerprint on owned accounts."""
     homes = Path(homes_dir) if homes_dir is not None else homes_dir_default()
-    try:
-        ambient = read_auth_json(ambient_dir_default())
-    except ValueError:
-        return
-    refresh = str(ambient.get("refresh_token") or "")
-    if not refresh:
-        return
-    fingerprint = key_fingerprint(refresh)
-    try:
-        with file_lock(homes / cli_accounts.LOCK_NAME):
-            for account in cli_accounts.load_accounts(homes):
-                home = Path(account["home"])
-                metadata = cli_accounts.read_metadata(home)
-                values = metadata.get("ambient_refresh_fingerprints")
-                fingerprints = [
-                    value for value in values
-                    if isinstance(value, str)
-                ] if isinstance(values, list) else []
-                if fingerprint in fingerprints:
-                    continue
-                metadata["ambient_refresh_fingerprints"] = fingerprints + [fingerprint]
-                cli_accounts.write_metadata(home, metadata, root=homes)
-    except (OSError, ValueError):
-        return
-
+    cli_accounts.remember_ambient_refresh_fingerprint(
+        homes,
+        lambda: str(read_auth_json(ambient_dir_default()).get("refresh_token") or ""),
+    )
 
 def _safe_auth_path(home: Path | str) -> Path:
     home_path = Path(home)
@@ -851,16 +835,9 @@ def refresh_saved_account(
             known_ambient_fingerprints = metadata.get("ambient_refresh_fingerprints")
             if not isinstance(known_ambient_fingerprints, list):
                 known_ambient_fingerprints = []
-            ambient_account_id = str(ambient_auth.get("account_id") or "")
-            owned_account_id = str(current.get("account_id") or "")
-            same_ambient_account = bool(
-                ambient_account_id and owned_account_id
-                and ambient_account_id == owned_account_id
-            )
             if (
                 (ambient_refresh and refresh_token == ambient_refresh)
                 or key_fingerprint(refresh_token) in known_ambient_fingerprints
-                or same_ambient_account
             ):
                 raise CodexAccountError(
                     "Codex refresh token matches the ambient CLI sign-in; "

@@ -221,6 +221,43 @@ def layout_accounts(accounts: list[dict], provider_title: str) -> list[dict]:
     ]
 
 
+def remember_ambient_refresh_fingerprint(
+    homes_dir: Path, read_refresh_token: Callable[[], str]
+) -> None:
+    """Record a safe fingerprint of the ambient refresh token on owned accounts.
+
+    The callback keeps provider-specific credential readers in their account
+    modules. This shared helper writes only the one-way fingerprint to private
+    account metadata and never stores the refresh token itself.
+    """
+    try:
+        refresh_token = read_refresh_token()
+    except (OSError, ValueError):
+        return
+    if not isinstance(refresh_token, str) or not refresh_token:
+        return
+    fingerprint = key_fingerprint(refresh_token)
+    homes = Path(homes_dir)
+    try:
+        with file_lock(homes / LOCK_NAME):
+            for account in load_accounts(homes):
+                home = Path(account["home"])
+                metadata = read_metadata(home)
+                values = metadata.get("ambient_refresh_fingerprints")
+                fingerprints = (
+                    [value for value in values if isinstance(value, str)]
+                    if isinstance(values, list)
+                    else []
+                )
+                if fingerprint in fingerprints:
+                    continue
+                metadata["ambient_refresh_fingerprints"] = fingerprints + [fingerprint]
+                write_metadata(home, metadata, root=homes)
+    except (OSError, ValueError):
+        # Failure to record the fingerprint must not block normal account edits.
+        return
+
+
 def _next_order(accounts: list[dict]) -> int:
     orders = [
         account["order"]

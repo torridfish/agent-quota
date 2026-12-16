@@ -9,7 +9,6 @@ from unittest import mock
 
 import claude_accounts
 import codex_accounts
-import cli_accounts
 from tests.isolated_home import IsolatedHome
 from tests.round9_helpers import remove_tree_or_link, write_claude, write_codex
 
@@ -112,30 +111,17 @@ class Round9AmbientTests(unittest.TestCase):
         write_claude(ambient_claude, access="ambient-access", refresh="shared-refresh")
         owned_claude = claude_accounts.create_claude_account("Copy")
         write_claude(Path(owned_claude["home"]), access="copied-access", refresh="shared-refresh")
-        write_claude(ambient_claude, access="ambient-rotated", refresh="rotated-ambient-refresh")
+        write_claude(
+            ambient_claude,
+            access="ambient-rotated",
+            refresh="rotated-ambient-refresh",
+        )
         claude_snapshot = {
             **claude_accounts.load_saved_accounts(claude_accounts.CLAUDE_HOMES_DIR)[0],
             "access_token": "copied-access",
             "refresh_token": "shared-refresh",
         }
-        claude_before = (Path(owned_claude["home"]) / ".credentials.json").read_bytes()
         claude_calls = []
-        with self.assertRaisesRegex(claude_accounts.ClaudeAccountError, "sign in separately"):
-            claude_accounts.refresh_saved_account(
-                claude_snapshot,
-                lambda token: claude_calls.append(token),
-            )
-        self.assertEqual(claude_calls, [])
-        self.assertEqual((Path(owned_claude["home"]) / ".credentials.json").read_bytes(), claude_before)
-        claude_home = Path(owned_claude["home"])
-        metadata = cli_accounts.read_metadata(claude_home)
-        metadata["ambient_refresh_fingerprints"] = []
-        cli_accounts.write_metadata(
-            claude_home, metadata, root=claude_accounts.CLAUDE_HOMES_DIR
-        )
-        profile = {"oauthAccount": {"accountUuid": "same-claude-account"}}
-        (Path.home() / ".claude.json").write_text(json.dumps(profile), encoding="utf-8")
-        (claude_home / ".claude.json").write_text(json.dumps(profile), encoding="utf-8")
         with self.assertRaisesRegex(claude_accounts.ClaudeAccountError, "sign in separately"):
             claude_accounts.refresh_saved_account(
                 claude_snapshot, lambda token: claude_calls.append(token)
@@ -147,29 +133,82 @@ class Round9AmbientTests(unittest.TestCase):
         write_codex(ambient_codex, access="ambient-access", refresh="shared-refresh")
         owned_codex = codex_accounts.create_codex_account("Copy")
         write_codex(Path(owned_codex["home"]), access="copied-access", refresh="shared-refresh")
-        write_codex(ambient_codex, access="ambient-rotated", refresh="rotated-ambient-refresh")
+        write_codex(
+            ambient_codex,
+            access="ambient-rotated",
+            refresh="rotated-ambient-refresh",
+        )
         codex_snapshot = {
             **codex_accounts.load_saved_accounts(codex_accounts.CODEX_HOMES_DIR)[0],
             "access_token": "copied-access",
             "refresh_token": "shared-refresh",
         }
-        codex_before = (Path(owned_codex["home"]) / "auth.json").read_bytes()
         codex_calls = []
-        with self.assertRaisesRegex(codex_accounts.CodexAccountError, "sign in separately"):
-            codex_accounts.refresh_saved_account(
-                codex_snapshot,
-                lambda token: codex_calls.append(token),
-            )
-        self.assertEqual(codex_calls, [])
-        self.assertEqual((Path(owned_codex["home"]) / "auth.json").read_bytes(), codex_before)
-        codex_home = Path(owned_codex["home"])
-        metadata = cli_accounts.read_metadata(codex_home)
-        metadata["ambient_refresh_fingerprints"] = []
-        cli_accounts.write_metadata(
-            codex_home, metadata, root=codex_accounts.CODEX_HOMES_DIR
-        )
         with self.assertRaisesRegex(codex_accounts.CodexAccountError, "sign in separately"):
             codex_accounts.refresh_saved_account(
                 codex_snapshot, lambda token: codex_calls.append(token)
             )
         self.assertEqual(codex_calls, [])
+
+    def test_independent_same_account_signins_remain_refreshable(self) -> None:
+        ambient_claude = claude_accounts.AMBIENT_CLAUDE_DIR
+        ambient_claude.mkdir(parents=True, exist_ok=True)
+        write_claude(ambient_claude, access="ambient-access", refresh="ambient-family")
+        profile = {"oauthAccount": {"accountUuid": "same-claude-account"}}
+        (Path.home() / ".claude.json").write_text(json.dumps(profile), encoding="utf-8")
+        owned_claude = claude_accounts.create_claude_account("Independent")
+        claude_home = Path(owned_claude["home"])
+        write_claude(
+            claude_home,
+            access="owned-access",
+            refresh="owned-independent-family-refresh",
+        )
+        (claude_home / ".claude.json").write_text(json.dumps(profile), encoding="utf-8")
+        claude_snapshot = {
+            **claude_accounts.load_saved_accounts(claude_accounts.CLAUDE_HOMES_DIR)[0],
+            "access_token": "owned-access",
+            "refresh_token": "owned-independent-family-refresh",
+        }
+        claude_calls = []
+        refreshed_claude = claude_accounts.refresh_saved_account(
+            claude_snapshot,
+            lambda token: (
+                claude_calls.append(token)
+                or ("independent-fresh-access", "independent-fresh-refresh", 28800)
+            ),
+        )
+        self.assertEqual(claude_calls, ["owned-independent-family-refresh"])
+        self.assertEqual(refreshed_claude["accessToken"], "independent-fresh-access")
+
+        ambient_codex = codex_accounts.AMBIENT_CODEX_DIR
+        ambient_codex.mkdir(parents=True, exist_ok=True)
+        write_codex(
+            ambient_codex,
+            access="ambient-access",
+            refresh="ambient-family",
+            id_token="ambient-id",
+        )
+        owned_codex = codex_accounts.create_codex_account("Independent")
+        codex_home = Path(owned_codex["home"])
+        write_codex(
+            codex_home,
+            access="owned-access",
+            refresh="owned-independent-family-refresh",
+            id_token="owned-id",
+        )
+        codex_snapshot = {
+            **codex_accounts.load_saved_accounts(codex_accounts.CODEX_HOMES_DIR)[0],
+            "access_token": "owned-access",
+            "refresh_token": "owned-independent-family-refresh",
+        }
+        codex_calls = []
+        refreshed_codex = codex_accounts.refresh_saved_account(
+            codex_snapshot,
+            lambda token: (
+                codex_calls.append(token)
+                or ("independent-fresh-access", "independent-fresh-refresh", "independent-fresh-id")
+            ),
+        )
+        self.assertEqual(codex_calls, ["owned-independent-family-refresh"])
+        self.assertEqual(refreshed_codex["access_token"], "independent-fresh-access")
+        self.assertEqual(refreshed_codex["id_token"], "independent-fresh-id")
