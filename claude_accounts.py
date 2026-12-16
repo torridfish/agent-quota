@@ -287,10 +287,42 @@ def create_claude_account(
     }
 
 
+def _requests_ambient_path(home_path: Path) -> bool:
+    ambient = ambient_dir_default()
+    try:
+        ambient_abs = Path(os.path.abspath(str(ambient)))
+        home_abs = Path(os.path.abspath(str(home_path)))
+    except OSError:
+        return False
+    if home_abs == ambient_abs:
+        return True
+    try:
+        resolved_home = home_path.resolve()
+        resolved_ambient = ambient.resolve()
+    except OSError:
+        return False
+    if resolved_home != resolved_ambient or home_path.is_symlink():
+        return False
+    try:
+        owned_abs = Path(os.path.abspath(str(homes_dir_default())))
+        if home_abs == owned_abs or owned_abs in home_abs.parents:
+            return False
+    except OSError:
+        pass
+    return True
+
+
 def _safe_credentials_path(home: Path | str) -> Path:
     home_path = Path(home)
     if not str(home_path) or str(home_path) == ".":
         raise ValueError("Claude account has no config directory")
+    if _requests_ambient_path(home_path):
+        try:
+            return (home_path / ".credentials.json").resolve()
+        except (OSError, RuntimeError):
+            raise ValueError(
+                "Claude credential file could not be resolved"
+            ) from None
     if home_path.is_symlink():
         raise ValueError("Claude account directory is a symbolic link")
     ambient = ambient_dir_default()
@@ -340,6 +372,23 @@ def account_cache_name(account: dict, title: str, workspace_id: str) -> str:
     return "claude-home-" + hashlib.sha256(material).hexdigest()[:24]
 
 
+def ambient_cache_name() -> str:
+    """Cache name used by the ambient-only Claude card."""
+    ambient = ambient_dir_default()
+    account = {
+        "id": "cli",
+        "card_id": "cli",
+        "title": "",
+        "home": str(ambient),
+        "path": str(ambient),
+        "source": "cli",
+        "ambient": True,
+    }
+    return account_cache_name(
+        account, account_titles([account])[0], workspace_ids([account])[0]
+    )
+
+
 def clean_account_caches(homes_dir: Path | None = None) -> None:
     """Delete Claude account cache files that no saved account owns."""
     try:
@@ -354,6 +403,7 @@ def clean_account_caches(homes_dir: Path | None = None) -> None:
         account_cache_name(account, title, workspace_id)
         for account, title, workspace_id in zip(accounts, titles, ids)
     }
+    keep.add(ambient_cache_name())
     cache_dir = Path(common.CACHE_DIR)
     try:
         for pattern in ("claude-home-*.json", "claude-home-*.updating"):

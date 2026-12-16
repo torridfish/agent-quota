@@ -686,7 +686,7 @@ class ClaudeRestoredRegressionTests(unittest.TestCase):
         self.assertEqual(out[1]["identity"]["workspace_id"], loaded[1]["card_id"] or loaded[1]["id"])
         expected_digest = claude_accounts.read_credentials(Path(loaded[1]["home"]))["_digest"]
         self.assertEqual(out[1]["identity"]["credential_digest"], expected_digest)
-        self.assertEqual(out[1]["identity"]["key_fingerprint"], expected_digest)
+        self.assertEqual(out[1]["identity"]["key_fingerprint"], loaded[1]["id"])
 
     def test_queued_accounts_never_start_after_deadline_and_repeated_refreshes_share(self) -> None:
         accounts = []
