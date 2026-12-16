@@ -281,7 +281,9 @@ class CodexFetchTests(unittest.TestCase):
             with mock.patch.object(codex_accounts, "CODEX_HOMES_DIR", homes):
                 created = codex_accounts.create_codex_account("Work")
                 home = Path(created["home"])
-                _write_auth(home, _oauth_auth(account_id="acc-r"))
+                initial = _oauth_auth(account_id="acc-r")
+                initial["tokens"]["id_token"] = "old-id-token"
+                _write_auth(home, initial)
                 accounts = codex_accounts.load_saved_accounts(homes)
                 auth_headers = []
                 posts = []
@@ -295,7 +297,11 @@ class CodexFetchTests(unittest.TestCase):
 
                 def fake_post(url, json=None, timeout=None):
                     posts.append(json)
-                    return FakeResponse(200, {"access_token": "fresh-access", "refresh_token": "fresh-refresh"})
+                    return FakeResponse(200, {
+                        "access_token": "fresh-access",
+                        "refresh_token": "fresh-refresh",
+                        "id_token": "fresh-id-token",
+                    })
 
                 with mock.patch.object(codex.requests, "Session", lambda: ScriptSession()), \
                         mock.patch.object(codex.requests, "post", fake_post):
@@ -307,6 +313,7 @@ class CodexFetchTests(unittest.TestCase):
         self.assertNotIn("_error", out[0])
         self.assertEqual(saved["tokens"]["access_token"], "fresh-access")
         self.assertEqual(saved["tokens"]["refresh_token"], "fresh-refresh")
+        self.assertEqual(saved["tokens"]["id_token"], "fresh-id-token")
         self.assertEqual(saved["tokens"]["account_id"], "acc-r")
         self.assertEqual(mode, 0o600)
 

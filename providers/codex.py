@@ -162,7 +162,7 @@ def _account_command(account: dict) -> str:
 
 def _exchange_refresh_token(
     refresh_token: str, timeout: float = 15
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     """Exchange a Codex CLI refresh token for a fresh access token.
 
     Every raised message is controlled: transport text is never echoed
@@ -206,7 +206,13 @@ def _exchange_refresh_token(
         raise CodexAccountError("Codex token refresh returned no access token")
     rotated = payload.get("refresh_token")
     refresh = rotated.strip() if isinstance(rotated, str) and rotated.strip() else ""
-    return access.strip(), refresh
+    raw_id_token = payload.get("id_token")
+    id_token = (
+        raw_id_token.strip()
+        if isinstance(raw_id_token, str) and raw_id_token.strip()
+        else ""
+    )
+    return access.strip(), refresh, id_token
 
 
 def _usage_headers(access_token: str, account_id: str) -> dict[str, str]:
@@ -825,7 +831,6 @@ def _fetch_codex_account_usages_uncached(
         remaining = max(0.0, deadline_at - time.monotonic())
         if fetch.done.wait(remaining) and fetch.outcome is not None:
             outcomes[index] = fetch.outcome
-    tracker.wait(ACCOUNTS_REFRESH_GRACE_SECONDS)
 
     usages: list[dict] = []
     for index, (account, title, workspace_id) in enumerate(entries):
