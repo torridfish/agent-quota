@@ -927,9 +927,10 @@ class CliSignInTests(unittest.TestCase):
             homes.mkdir(parents=True)
             (homes / "linked").symlink_to(outside, target_is_directory=True)
             store = self._store(config)
-            with self.assertRaisesRegex(ValueError, "symbolic link"):
-                manager = server.CliSignInManager(store)
-                manager.start("claude", account_id="linked")
+            manager = server.CliSignInManager(store)
+            state = manager.start("claude", account_id="linked")
+            self.assertEqual(state["state"], "failed")
+            self.assertIn("symbolic link", state["error"])
             self.assertFalse((outside / "account.json").exists())
 
 
@@ -4898,10 +4899,18 @@ class CliSignInRound5Tests(unittest.TestCase):
                 thread = threading.Thread(target=run)
                 thread.start()
                 self.assertTrue(entered.wait(5))
-                manager.cancel("claude")
+                cancelled = threading.Event()
+                cancel_thread = threading.Thread(
+                    target=lambda: (manager.cancel("claude"), cancelled.set())
+                )
+                cancel_thread.start()
+                time.sleep(0.05)
                 release.set()
                 thread.join(5)
+                cancel_thread.join(5)
             self.assertFalse(thread.is_alive())
+            self.assertFalse(cancel_thread.is_alive())
+            self.assertTrue(cancelled.is_set())
             self.assertTrue(process.terminated)
             self.assertIn(result["state"]["state"], {"cancelled", "failed"})
 
@@ -4910,35 +4919,50 @@ class CliSignInRound5Tests(unittest.TestCase):
             root = Path(tmp)
             manager = server.CliSignInManager(self._store(root / "config"))
             processes = []
-            barrier = threading.Barrier(2, timeout=5)
+            resolver_entered = threading.Event()
+            release_resolver = threading.Event()
+            real_popen = server.subprocess.Popen
+            count = 0
+            count_lock = threading.Lock()
+            script = root / "claude"
+            script.write_text("#!/bin/sh\nexec /bin/sleep 60\n", encoding="utf-8")
+            script.chmod(0o755)
 
-            def fake_popen(*args, **kwargs):
-                process = self.FakeProcess()
+            def resolve(_cli, _env):
+                nonlocal count
+                with count_lock:
+                    count += 1
+                    current = count
+                if current == 1:
+                    resolver_entered.set()
+                    release_resolver.wait(5)
+                return str(script)
+
+            def tracked_popen(*args, **kwargs):
+                process = real_popen(*args, **kwargs)
                 processes.append(process)
-                barrier.wait()
                 return process
 
-            results = [None, None]
+            def run():
+                manager.start("claude", account_id="acct-double")
 
-            def run(index):
-                results[index] = manager.start("claude", account_id="acct-double")
-
-            with mock.patch.object(server, "_resolve_signin_cli", return_value="/fake/claude"), \
-                    mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen):
-                threads = [threading.Thread(target=run, args=(index,)) for index in range(2)]
-                for thread in threads:
-                    thread.start()
-                for thread in threads:
-                    thread.join(5)
-                try:
-                    self.assertEqual(len(processes), 2)
-                    self.assertEqual(len([p for p in processes if p.terminated]), 1)
-                    active = [p for p in processes if not p.terminated]
-                    self.assertEqual(len(active), 1)
-                    self.assertIn(manager.state("claude")["state"], {"running", "waiting"})
-                finally:
-                    manager.cancel("claude")
-                    self.assertTrue(all(p.terminated for p in processes))
+            with mock.patch.object(server, "_resolve_signin_cli", side_effect=resolve), \
+                    mock.patch.object(server.subprocess, "Popen", side_effect=tracked_popen):
+                first = threading.Thread(target=run)
+                first.start()
+                self.assertTrue(resolver_entered.wait(5))
+                state = manager.start("claude", account_id="acct-double")
+                self.assertIn(state["state"], {"running", "waiting"})
+                release_resolver.set()
+                first.join(5)
+                self.assertFalse(first.is_alive())
+                self.assertEqual(len(processes), 1)
+                self.assertIsNone(processes[0].poll())
+                manager.cancel_all()
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and processes[0].poll() is None:
+                    time.sleep(0.02)
+                self.assertIsNotNone(processes[0].poll())
 
     def test_manual_claude_login_url_receives_code_through_stdin_pipe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -4983,3 +5007,178 @@ class CliSignInRound5Tests(unittest.TestCase):
                 self.assertEqual((home / "code.txt").read_text(encoding="utf-8"), "ABCD-1234-CODE")
                 self.assertNotIn("ABCD-1234-CODE", json.dumps(state))
                 self.assertNotIn("ABCD-1234-CODE", json.dumps(manager.snapshot()))
+
+
+class CliSignInRound6Tests(unittest.TestCase):
+    def _store(self, directory: Path) -> "server.SecretStore":
+        return server.SecretStore(
+            [{"id": "claude", "title": "Claude"}, {"id": "codex", "title": "Codex"}],
+            directory,
+        )
+
+    def test_delayed_resolver_cannot_replace_newer_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            script = root / "claude"
+            script.write_text("#!/bin/sh\nexec /bin/sleep 60\n", encoding="utf-8")
+            script.chmod(0o755)
+            resolver_entered = threading.Event()
+            release_resolver = threading.Event()
+            processes = []
+            real_popen = server.subprocess.Popen
+            calls = 0
+            calls_lock = threading.Lock()
+
+            def resolve(_cli, _env):
+                nonlocal calls
+                with calls_lock:
+                    calls += 1
+                    call_number = calls
+                if call_number == 1:
+                    resolver_entered.set()
+                    release_resolver.wait(5)
+                return str(script)
+
+            def tracking_popen(*args, **kwargs):
+                process = real_popen(*args, **kwargs)
+                processes.append(process)
+                return process
+
+            result_a = {}
+            with mock.patch.object(server, "_resolve_signin_cli", side_effect=resolve), \
+                    mock.patch.object(server.subprocess, "Popen", side_effect=tracking_popen):
+                first = threading.Thread(
+                    target=lambda: result_a.setdefault(
+                        "state", manager.start("claude", account_id="acct-race")
+                    )
+                )
+                first.start()
+                self.assertTrue(resolver_entered.wait(5))
+                second = manager.start("claude", account_id="acct-race")
+                self.assertIn(second["state"], {"running", "waiting"})
+                release_resolver.set()
+                first.join(5)
+                self.assertFalse(first.is_alive())
+                self.assertEqual(len(processes), 1)
+                self.assertIn(result_a["state"]["state"], {"cancelled", "running", "waiting"})
+                self.assertIsNone(processes[0].poll())
+                manager.cancel_all()
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and processes[0].poll() is None:
+                    time.sleep(0.02)
+                self.assertIsNotNone(processes[0].poll())
+
+    def test_cancel_during_account_preparation_prevents_process_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            entered = threading.Event()
+            release = threading.Event()
+            original = manager.secrets.prepare_account
+            launches = []
+
+            def prepare(*args, **kwargs):
+                entered.set()
+                release.wait(5)
+                return original(*args, **kwargs)
+
+            def run():
+                manager.start("claude", account_id="acct-prepare")
+
+            with mock.patch.object(manager.secrets, "prepare_account", side_effect=prepare), \
+                    mock.patch.object(server, "_resolve_signin_cli", return_value="/fake/claude"), \
+                    mock.patch.object(server.subprocess, "Popen", side_effect=lambda *a, **kw: launches.append(1)):
+                thread = threading.Thread(target=run)
+                thread.start()
+                self.assertTrue(entered.wait(5))
+                cancelled = manager.cancel("claude")
+                self.assertEqual(cancelled["state"], "cancelled")
+                release.set()
+                thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(launches, [])
+            self.assertEqual(manager.state("claude")["state"], "cancelled")
+
+    def test_echoed_manual_code_never_appears_in_active_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            script = bin_dir / "claude"
+            script.write_text(
+                "#!/bin/sh\n"
+                "echo 'Open https://claude.ai/oauth/authorize?z-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'\n"
+                "IFS= read -r code\n"
+                "echo \"received code: $code\"\n"
+                "exec /bin/sleep 20\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            code = "ABCD-1234-ECHO"
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }):
+                started = manager.start("claude", account_id="acct-echo")
+                self.assertTrue(started["needsCode"])
+                manager.submit_code("claude", code)
+                deadline = time.monotonic() + 3
+                snapshot = manager.snapshot()
+                while time.monotonic() < deadline:
+                    snapshot = manager.snapshot()
+                    if "received code" in snapshot["claude"]["message"].lower():
+                        break
+                    time.sleep(0.02)
+                encoded = json.dumps(snapshot)
+                self.assertNotIn(code, encoded)
+                self.assertNotIn(code, json.dumps(manager.state("claude")))
+                self.assertEqual(snapshot["claude"]["code"], "")
+                manager.cancel("claude")
+
+    def test_final_authorize_url_is_removed_from_exit_cancel_and_timeout_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            url = "https://claude.ai/oauth/authorize?unknown_secret=PRIVATE-URL-981"
+            script = bin_dir / "claude"
+            manager = server.CliSignInManager(self._store(root / "config"))
+
+            def make_script(lines: str):
+                script.write_text("#!/bin/sh\n" + lines, encoding="utf-8")
+                script.chmod(0o755)
+
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }):
+                make_script(f"echo '{url}'\nexit 3\n")
+                exit_state = manager.start("claude", account_id="acct-exit-url")
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    exit_state = manager.state("claude")
+                    if exit_state["state"] == "failed":
+                        break
+                    time.sleep(0.02)
+                self.assertNotIn(url, json.dumps(exit_state))
+                self.assertNotIn("PRIVATE-URL-981", json.dumps(exit_state))
+
+                make_script(f"echo '{url}'\nexec /bin/sleep 20\n")
+                manager.start("claude", account_id="acct-cancel-url")
+                cancelled = manager.cancel("claude")
+                self.assertNotIn(url, json.dumps(cancelled))
+                self.assertNotIn("PRIVATE-URL-981", json.dumps(cancelled))
+
+                make_script(f"echo '{url}'\nexec /bin/sleep 20\n")
+                with mock.patch.object(server, "SIGNIN_TIMEOUT_SECONDS", 0.3):
+                    manager.start("claude", account_id="acct-timeout-url")
+                    deadline = time.monotonic() + 3
+                    timed_out = manager.state("claude")
+                    while time.monotonic() < deadline:
+                        timed_out = manager.state("claude")
+                        if timed_out["state"] == "failed":
+                            break
+                        time.sleep(0.02)
+                self.assertEqual(timed_out["state"], "failed")
+                self.assertNotIn(url, json.dumps(timed_out))
+                self.assertNotIn("PRIVATE-URL-981", json.dumps(timed_out))

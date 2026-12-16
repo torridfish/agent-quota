@@ -1520,8 +1520,9 @@ def _signin_url_needs_code(url: str) -> bool:
 
 
 def _signin_safe_text(text: str, limit: int = 200) -> str:
-    """One bounded log/error line with credential-like values removed."""
+    """One bounded diagnostic line with all URLs and credentials removed."""
     cleaned = _ANSI_RE.sub("", str(text))
+    cleaned = _SIGNIN_URL_RE.sub("[URL omitted]", cleaned)
     cleaned = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+", "Bearer [redacted]", cleaned)
     cleaned = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}", "[redacted]", cleaned)
     cleaned = re.sub(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "[redacted]", cleaned)
@@ -1614,6 +1615,10 @@ class CliSignInManager:
         self._sessions: dict[str, dict] = {}
 
     def _public(self, session: dict) -> dict:
+        submitted = str(session.get("_submitted_code") or "")
+        code = str(session.get("code") or "")
+        if submitted and code.casefold() == submitted.casefold():
+            code = ""
         public = {
             key: session.get(key)
             for key in (
@@ -1623,13 +1628,17 @@ class CliSignInManager:
                 "home",
                 "command",
                 "url",
-                "code",
                 "state",
-                "error",
-                "message",
                 "returncode",
             )
         }
+        public["code"] = code
+        public["error"] = _redact_submitted_code(
+            _signin_safe_text(session.get("error") or ""), session
+        )
+        public["message"] = _redact_submitted_code(
+            _signin_safe_text(session.get("message") or ""), session
+        )
         deadline = session.get("_deadline")
         if isinstance(deadline, (int, float)) and session.get("state") in {
             "starting", "running", "waiting"
@@ -1663,6 +1672,50 @@ class CliSignInManager:
         env[var] = str(home)
         return env
 
+    def _cancel_session_locked(self, session: dict) -> None:
+        timer = session.get("_timer")
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        known_code = str(session.get("code") or "")
+        session["cancelled"] = True
+        session["url"] = ""
+        session["code"] = ""
+        session["needsCode"] = False
+        session["message"] = _redact_submitted_code(
+            _redact_signin_codes(session.get("message") or "", known_code),
+            session,
+        )
+        if session.get("error"):
+            session["error"] = _redact_submitted_code(
+                _redact_signin_codes(session["error"], known_code), session
+            )
+        if session.get("state") not in {"done", "failed", "cancelled"}:
+            session["state"] = "cancelled"
+        process = session.get("_process")
+        if process is not None:
+            self._terminate_process(process)
+            self._close_process_stdin(process)
+
+    def _owns_session(self, provider: str, session: dict) -> bool:
+        with self._lock:
+            return (
+                self._sessions.get(provider) is session
+                and not session.get("cancelled")
+            )
+
+    def _start_error(self, provider: str, session: dict, message: str) -> dict:
+        with self._lock:
+            if self._sessions.get(provider) is session and not session.get("cancelled"):
+                session["state"] = "failed"
+                session["error"] = _signin_safe_text(message)
+                session["url"] = ""
+                session["code"] = ""
+                session["needsCode"] = False
+            return self._public(session)
+
     def start(
         self,
         provider: str,
@@ -1674,64 +1727,17 @@ class CliSignInManager:
             raise ValueError("provider must be claude or codex")
         if not isinstance(account_id, str) or not account_id.strip():
             raise ValueError("account id is required for CLI sign-in")
-        self.cancel(provider)
-        account = self.secrets.prepare_account(
-            provider, title=title, account_id=account_id.strip()
-        )
-        home = str(account["home"])
-        homes = (
-            self.secrets._claude_homes_dir()
-            if provider == "claude"
-            else self.secrets._codex_homes_dir()
-        )
-        home_path = Path(home)
-        validate_owned_home(homes, home_path)
-        credential_name = ".credentials.json" if provider == "claude" else "auth.json"
-        credential_path = home_path / credential_name
-        if credential_path.is_symlink():
-            raise ValueError("sign-in credential path is a symbolic link")
-        ambient_root = (
-            claude_ambient_dir() if provider == "claude" else codex_ambient_dir()
-        )
-        ambient_credential = ambient_root / credential_name
-        try:
-            if credential_path.exists() and ambient_credential.exists() and \
-                    credential_path.samefile(ambient_credential):
-                raise ValueError("sign-in credential path is the user's own sign-in")
-        except OSError:
-            pass
+
+        # Install this operation's unique pending session before directory
+        # preparation. Replacing and cancelling the previous session happens
+        # atomically, so a slow earlier start cannot later take ownership.
         cli, var, argv = self.PROVIDERS[provider]
-        env = self.env_for(provider, home)
-        binary = _resolve_signin_cli(cli, env)
-        if binary is None:
-            session = {
-                "provider": provider,
-                "accountId": account["id"],
-                "accountTitle": account.get("title", ""),
-                "home": home,
-                "command": f"{var}={shlex.quote(home)} {shlex.join(argv)}",
-                "url": "",
-                "code": "",
-                "state": "failed",
-                "error": (
-                    f"{cli} CLI was not found on PATH or in ~/.local/bin, "
-                    "/usr/local/bin, npm/nvm global bin"
-                ),
-                "message": "",
-                "returncode": None,
-            }
-            with self._lock:
-                self._sessions[provider] = session
-            return self._public(session)
-        launch_argv = [binary, *argv[1:]]
-        command = f"{var}={shlex.quote(home)} {shlex.join(launch_argv)}"
-        deadline = time.monotonic() + SIGNIN_TIMEOUT_SECONDS
         session = {
             "provider": provider,
-            "accountId": account["id"],
-            "accountTitle": account.get("title", ""),
-            "home": home,
-            "command": command,
+            "accountId": account_id.strip(),
+            "accountTitle": title,
+            "home": "",
+            "command": "",
             "url": "",
             "code": "",
             "state": "starting",
@@ -1740,78 +1746,136 @@ class CliSignInManager:
             "returncode": None,
             "needsCode": False,
             "codeSubmitted": False,
-            "_deadline": deadline,
+            "cancelled": False,
+            "_deadline": time.monotonic() + SIGNIN_TIMEOUT_SECONDS,
         }
         with self._lock:
+            previous = self._sessions.get(provider)
+            if previous is not None:
+                self._cancel_session_locked(previous)
             self._sessions[provider] = session
+
         try:
-            process = subprocess.Popen(
-                launch_argv,
-                env=env,
-                cwd=home,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
+            account = self.secrets.prepare_account(
+                provider, title=title, account_id=account_id.strip()
             )
-        except FileNotFoundError:
-            with self._lock:
+        except Exception as error:
+            return self._start_error(provider, session, str(error))
+        home = str(account["home"])
+        session["home"] = home
+        session["accountId"] = str(account.get("id") or account_id.strip())
+        session["accountTitle"] = str(account.get("title") or title)
+        if not self._owns_session(provider, session):
+            return self._public(session)
+
+        homes = (
+            self.secrets._claude_homes_dir()
+            if provider == "claude"
+            else self.secrets._codex_homes_dir()
+        )
+        home_path = Path(home)
+        try:
+            validate_owned_home(homes, home_path)
+            credential_name = ".credentials.json" if provider == "claude" else "auth.json"
+            credential_path = home_path / credential_name
+            if credential_path.is_symlink():
+                raise ValueError("sign-in credential path is a symbolic link")
+            ambient_root = (
+                claude_ambient_dir() if provider == "claude" else codex_ambient_dir()
+            )
+            ambient_credential = ambient_root / credential_name
+            try:
+                if credential_path.exists() and ambient_credential.exists() and                         credential_path.samefile(ambient_credential):
+                    raise ValueError("sign-in credential path is the user's own sign-in")
+            except OSError:
+                pass
+        except Exception as error:
+            return self._start_error(provider, session, str(error))
+        if not self._owns_session(provider, session):
+            return self._public(session)
+
+        try:
+            env = self.env_for(provider, home)
+            binary = _resolve_signin_cli(cli, env)
+        except Exception as error:
+            return self._start_error(provider, session, str(error))
+        if not self._owns_session(provider, session):
+            return self._public(session)
+        if binary is None:
+            return self._start_error(
+                provider,
+                session,
+                f"{cli} CLI was not found on PATH or in ~/.local/bin, "
+                "/usr/local/bin, npm/nvm global bin",
+            )
+        launch_argv = [binary, *argv[1:]]
+        session["command"] = f"{var}={shlex.quote(home)} {shlex.join(launch_argv)}"
+
+        # Serialize the final ownership check, Popen, and process attachment
+        # with cancellation/replacement. A cancel that arrives during Popen
+        # waits for attachment and then terminates this process.
+        with self._lock:
+            if self._sessions.get(provider) is not session or session.get("cancelled"):
+                return self._public(session)
+            try:
+                process = subprocess.Popen(
+                    launch_argv,
+                    env=env,
+                    cwd=home,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+            except FileNotFoundError:
                 session["state"] = "failed"
                 session["error"] = f"{cli} CLI was not found at {binary}"
-            return self._public(session)
-        except Exception:
-            with self._lock:
+                return self._public(session)
+            except Exception:
                 session["state"] = "failed"
                 session["error"] = f"could not start {cli} sign-in at {binary}"
-            return self._public(session)
-        thread = threading.Thread(
-            target=self._read_process,
-            args=(provider, session, process),
-            daemon=True,
-        )
-        with self._lock:
+                return self._public(session)
             session["_process"] = process
-            replaced_or_cancelled = (
-                bool(session.get("cancelled"))
-                or self._sessions.get(provider) is not session
+            session["state"] = "running"
+            timer = threading.Timer(
+                SIGNIN_TIMEOUT_SECONDS,
+                self._timeout_session,
+                args=(provider, session),
             )
-            if replaced_or_cancelled:
-                session["cancelled"] = True
-                if session.get("state") not in {"done", "failed", "cancelled"}:
-                    session["state"] = "cancelled"
-                session["_thread"] = thread
-                timer = None
-            else:
-                if session.get("state") == "starting":
-                    session["state"] = "running"
-                timer = threading.Timer(
-                    SIGNIN_TIMEOUT_SECONDS,
-                    self._timeout_session,
-                    args=(provider, session),
-                )
-                timer.daemon = True
-                session["_timer"] = timer
-                session["_thread"] = thread
-        if replaced_or_cancelled:
-            self._terminate_process(process)
-            self._close_process_stdin(process)
-        else:
+            timer.daemon = True
+            session["_timer"] = timer
+            reader = threading.Thread(
+                target=self._read_process,
+                args=(provider, session, process),
+                daemon=True,
+            )
+            session["_thread"] = reader
+        try:
             timer.start()
-        thread.start()
-        if replaced_or_cancelled:
-            return self._public(session)
-        # Give a fast CLI (or a test double) a brief chance to emit its URL or
-        # device code before the start response is built; a slow browser login
-        # keeps running and is polled through the status endpoint.
+            reader.start()
+        except Exception:
+            with self._lock:
+                timer.cancel()
+                if (
+                    self._sessions.get(provider) is session
+                    and not session.get("cancelled")
+                ):
+                    session["state"] = "failed"
+                    session["error"] = f"could not monitor {cli} sign-in at {binary}"
+                self._terminate_process(process)
+                self._close_process_stdin(process)
+                return self._public(session)
+
         wait_seconds = min(0.5, max(0.0, SIGNIN_TIMEOUT_SECONDS * 0.5))
         wait_until = time.monotonic() + wait_seconds
         while time.monotonic() < wait_until:
             with self._lock:
                 if (
-                    session.get("url")
+                    self._sessions.get(provider) is not session
+                    or session.get("url")
                     or session.get("code")
                     or session.get("state") in {"done", "failed", "cancelled"}
                 ):
@@ -1824,16 +1888,22 @@ class CliSignInManager:
         if not text:
             return
         with self._lock:
+            submitted = str(session.get("_submitted_code") or "")
+            parse_text = text
+            if submitted:
+                parse_text = re.sub(
+                    re.escape(submitted), " ", parse_text, flags=re.IGNORECASE
+                )
             session["message"] = _redact_submitted_code(
-                _signin_safe_text(text), session
+                _signin_safe_text(parse_text), session
             )
-            for raw_url in _SIGNIN_URL_RE.findall(text):
+            for raw_url in _SIGNIN_URL_RE.findall(parse_text):
                 url = _clean_signin_url(provider, raw_url)
                 if url:
                     session["url"] = url
                     session["needsCode"] = _signin_url_needs_code(url)
                     break
-            code_text = _SIGNIN_URL_RE.sub(" ", text)
+            code_text = _SIGNIN_URL_RE.sub(" ", parse_text)
             match = _SIGNIN_CODE_RE.search(code_text)
             if match:
                 code = match.group(1).replace(" ", "-").upper()
@@ -1953,6 +2023,7 @@ class CliSignInManager:
                     "The CLI is no longer waiting for a code; start sign-in again"
                 ) from None
             session["_submitted_code"] = cleaned
+            session["code"] = ""
             session["needsCode"] = False
             session["codeSubmitted"] = True
             return self._public(session)
@@ -1992,31 +2063,7 @@ class CliSignInManager:
             session = self._sessions.get(provider)
             if not session:
                 return None
-            timer = session.get("_timer")
-            if timer is not None:
-                try:
-                    timer.cancel()
-                except Exception:
-                    pass
-            known_code = str(session.get("code") or "")
-            session["cancelled"] = True
-            session["url"] = ""
-            session["code"] = ""
-            session["message"] = _redact_submitted_code(
-                _redact_signin_codes(session.get("message") or "", known_code),
-                session,
-            )
-            if session.get("error"):
-                session["error"] = _redact_submitted_code(
-                    _redact_signin_codes(session["error"], known_code),
-                    session,
-                )
-            process = session.get("_process")
-            if session.get("state") not in {"done", "failed", "cancelled"}:
-                session["state"] = "cancelled"
-            if process is not None:
-                self._terminate_process(process)
-                self._close_process_stdin(process)
+            self._cancel_session_locked(session)
             return self._public(session)
 
     def cancel_all(self) -> None:
