@@ -4846,3 +4846,140 @@ class CliSignInRound3Tests(unittest.TestCase):
                 self.assertEqual(state["state"], "failed")
                 self.assertIn("timed out", state["error"])
                 self.assertEqual(state["expiresIn"], 0)
+
+
+class CliSignInRound5Tests(unittest.TestCase):
+    class FakeProcess:
+        def __init__(self) -> None:
+            self.returncode = None
+            self.terminated = False
+            self.done = threading.Event()
+            self.stdin = io.StringIO()
+            self.stdout = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.terminated = True
+            if self.returncode is None:
+                self.returncode = -15
+            self.done.set()
+
+        def wait(self, timeout=None):
+            self.done.wait(timeout if timeout is not None else 0.2)
+            return self.returncode
+
+    def _store(self, directory: Path) -> "server.SecretStore":
+        return server.SecretStore(
+            [{"id": "claude", "title": "Claude"}, {"id": "codex", "title": "Codex"}],
+            directory,
+        )
+
+    def test_cancel_during_start_terminates_the_spawned_process(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            process = self.FakeProcess()
+            entered = threading.Event()
+            release = threading.Event()
+            result = {}
+
+            def fake_popen(*args, **kwargs):
+                entered.set()
+                release.wait(5)
+                return process
+
+            def run():
+                result["state"] = manager.start("claude", account_id="acct-race")
+
+            with mock.patch.object(server, "_resolve_signin_cli", return_value="/fake/claude"), \
+                    mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen):
+                thread = threading.Thread(target=run)
+                thread.start()
+                self.assertTrue(entered.wait(5))
+                manager.cancel("claude")
+                release.set()
+                thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(process.terminated)
+            self.assertIn(result["state"]["state"], {"cancelled", "failed"})
+
+    def test_two_concurrent_starts_leave_one_live_process(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            processes = []
+            barrier = threading.Barrier(2, timeout=5)
+
+            def fake_popen(*args, **kwargs):
+                process = self.FakeProcess()
+                processes.append(process)
+                barrier.wait()
+                return process
+
+            results = [None, None]
+
+            def run(index):
+                results[index] = manager.start("claude", account_id="acct-double")
+
+            with mock.patch.object(server, "_resolve_signin_cli", return_value="/fake/claude"), \
+                    mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen):
+                threads = [threading.Thread(target=run, args=(index,)) for index in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(5)
+                try:
+                    self.assertEqual(len(processes), 2)
+                    self.assertEqual(len([p for p in processes if p.terminated]), 1)
+                    active = [p for p in processes if not p.terminated]
+                    self.assertEqual(len(active), 1)
+                    self.assertIn(manager.state("claude")["state"], {"running", "waiting"})
+                finally:
+                    manager.cancel("claude")
+                    self.assertTrue(all(p.terminated for p in processes))
+
+    def test_manual_claude_login_url_receives_code_through_stdin_pipe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            opaque = "z-" + "A" * 43
+            expected_url = f"https://claude.ai/oauth/authorize?{opaque}"
+            script = bin_dir / "claude"
+            script.write_text(
+                "#!/bin/sh\n"
+                "echo 'Opening browser to sign in...'\n"
+                "echo \"If the browser didn't open, visit:\"\n"
+                f"echo '{expected_url}'\n"
+                "printf 'Paste code here if prompted > '\n"
+                "IFS= read -r code\n"
+                "printf '%s' \"$code\" > \"$CLAUDE_CONFIG_DIR/code.txt\"\n"
+                "echo done\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }):
+                started = manager.start("claude", account_id="acct-manual")
+                self.assertEqual(started["state"], "waiting")
+                self.assertEqual(started["url"], expected_url)
+                self.assertTrue(started["needsCode"])
+                submitted = manager.submit_code("claude", "ABCD-1234-CODE")
+                self.assertTrue(submitted["codeSubmitted"])
+                self.assertFalse(submitted["needsCode"])
+                deadline = time.monotonic() + 3
+                state = submitted
+                while time.monotonic() < deadline:
+                    state = manager.state("claude")
+                    if state["state"] in {"done", "failed"}:
+                        break
+                    time.sleep(0.03)
+                self.assertEqual(state["state"], "done", state)
+                home = Path(state["home"])
+                self.assertEqual((home / "code.txt").read_text(encoding="utf-8"), "ABCD-1234-CODE")
+                self.assertNotIn("ABCD-1234-CODE", json.dumps(state))
+                self.assertNotIn("ABCD-1234-CODE", json.dumps(manager.snapshot()))

@@ -1386,6 +1386,7 @@ _SIGNIN_BOOL_PARAMS = frozenset({
     "id_token_add_organizations",
     "codex_cli_simplified_flow",
 })
+_SIGNIN_OPAQUE_QUERY_RE = re.compile(r"z-[A-Za-z0-9_-]{40,64}")
 _SIGNIN_CREDENTIAL_VALUE_RE = re.compile(
     r"(?i)(?:^|[?&#;])(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|"
     r"authorization[_-]?code|auth|code|secret|password|passwd|api[_-]?key|"
@@ -1416,8 +1417,10 @@ def _signin_value_has_credential(value: str) -> bool:
     return False
 
 
-def _signin_params_valid(component: str) -> bool:
+def _signin_params_valid(component: str, provider: str | None = None) -> bool:
     if not component:
+        return True
+    if provider == "claude" and _SIGNIN_OPAQUE_QUERY_RE.fullmatch(component):
         return True
     pairs = parse_qsl(component, keep_blank_values=True)
     if not pairs:
@@ -1458,6 +1461,16 @@ def _redact_signin_codes(text: object, known_code: str = "") -> str:
     )
 
 
+def _redact_submitted_code(text: object, session: dict) -> str:
+    cleaned = str(text or "")
+    submitted = str(session.get("_submitted_code") or "")
+    if submitted:
+        cleaned = re.sub(
+            re.escape(submitted), "[redacted]", cleaned, flags=re.IGNORECASE
+        )
+    return cleaned
+
+
 def _clean_signin_url(provider: str, raw: str) -> str:
     """Return a validated provider authorization URL, or an empty string."""
     candidate = str(raw or "").strip().rstrip(".,);]'\"")
@@ -1479,11 +1492,31 @@ def _clean_signin_url(provider: str, raw: str) -> str:
         return ""
     if any(part in path for part in _SIGNIN_SENSITIVE_PARAM_PARTS):
         return ""
-    if not _signin_params_valid(parsed.query):
+    if not _signin_params_valid(parsed.query, provider):
         return ""
     if not _signin_params_valid(parsed.fragment):
         return ""
     return candidate
+
+
+def _signin_url_needs_code(url: str) -> bool:
+    """Whether the CLI prints a manual-flow URL that needs a pasted code."""
+    try:
+        parsed = urlsplit(str(url or ""))
+    except ValueError:
+        return False
+    redirect = ""
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        if str(key).strip().lower().replace("-", "_") == "redirect_uri":
+            redirect = str(value or "").strip()
+            break
+    if not redirect:
+        return True
+    try:
+        target = urlsplit(redirect)
+    except ValueError:
+        return True
+    return (target.hostname or "").lower() not in {"localhost", "127.0.0.1", "::1"}
 
 
 def _signin_safe_text(text: str, limit: int = 200) -> str:
@@ -1604,6 +1637,8 @@ class CliSignInManager:
             public["expiresIn"] = max(0, math.ceil(deadline - time.monotonic()))
         else:
             public["expiresIn"] = 0
+        public["needsCode"] = bool(session.get("needsCode"))
+        public["codeSubmitted"] = bool(session.get("codeSubmitted"))
         return public
 
     def snapshot(self) -> dict[str, dict]:
@@ -1703,6 +1738,8 @@ class CliSignInManager:
             "error": "",
             "message": "",
             "returncode": None,
+            "needsCode": False,
+            "codeSubmitted": False,
             "_deadline": deadline,
         }
         with self._lock:
@@ -1712,7 +1749,7 @@ class CliSignInManager:
                 launch_argv,
                 env=env,
                 cwd=home,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -1730,26 +1767,42 @@ class CliSignInManager:
                 session["state"] = "failed"
                 session["error"] = f"could not start {cli} sign-in at {binary}"
             return self._public(session)
-        with self._lock:
-            session["_process"] = process
-            session["cancelled"] = False
-            if session.get("state") == "starting":
-                session["state"] = "running"
-        timer = threading.Timer(
-            SIGNIN_TIMEOUT_SECONDS,
-            self._timeout_session,
-            args=(provider, session),
-        )
-        timer.daemon = True
-        session["_timer"] = timer
-        timer.start()
         thread = threading.Thread(
             target=self._read_process,
             args=(provider, session, process),
             daemon=True,
         )
-        session["_thread"] = thread
+        with self._lock:
+            session["_process"] = process
+            replaced_or_cancelled = (
+                bool(session.get("cancelled"))
+                or self._sessions.get(provider) is not session
+            )
+            if replaced_or_cancelled:
+                session["cancelled"] = True
+                if session.get("state") not in {"done", "failed", "cancelled"}:
+                    session["state"] = "cancelled"
+                session["_thread"] = thread
+                timer = None
+            else:
+                if session.get("state") == "starting":
+                    session["state"] = "running"
+                timer = threading.Timer(
+                    SIGNIN_TIMEOUT_SECONDS,
+                    self._timeout_session,
+                    args=(provider, session),
+                )
+                timer.daemon = True
+                session["_timer"] = timer
+                session["_thread"] = thread
+        if replaced_or_cancelled:
+            self._terminate_process(process)
+            self._close_process_stdin(process)
+        else:
+            timer.start()
         thread.start()
+        if replaced_or_cancelled:
+            return self._public(session)
         # Give a fast CLI (or a test double) a brief chance to emit its URL or
         # device code before the start response is built; a slow browser login
         # keeps running and is polled through the status endpoint.
@@ -1771,11 +1824,14 @@ class CliSignInManager:
         if not text:
             return
         with self._lock:
-            session["message"] = _signin_safe_text(text)
+            session["message"] = _redact_submitted_code(
+                _signin_safe_text(text), session
+            )
             for raw_url in _SIGNIN_URL_RE.findall(text):
                 url = _clean_signin_url(provider, raw_url)
                 if url:
                     session["url"] = url
+                    session["needsCode"] = _signin_url_needs_code(url)
                     break
             code_text = _SIGNIN_URL_RE.sub(" ", text)
             match = _SIGNIN_CODE_RE.search(code_text)
@@ -1818,16 +1874,19 @@ class CliSignInManager:
                     timer.cancel()
                 except Exception:
                     pass
+            self._close_process_stdin(process)
             known_code = str(session.get("code") or "")
             session["returncode"] = returncode
             session["url"] = ""
             session["code"] = ""
-            session["message"] = _redact_signin_codes(
-                session.get("message") or "", known_code
+            session["message"] = _redact_submitted_code(
+                _redact_signin_codes(session.get("message") or "", known_code),
+                session,
             )
             if session.get("error"):
-                session["error"] = _redact_signin_codes(
-                    session["error"], known_code
+                session["error"] = _redact_submitted_code(
+                    _redact_signin_codes(session["error"], known_code),
+                    session,
                 )
             if session.get("_timed_out"):
                 session["state"] = "failed"
@@ -1837,13 +1896,66 @@ class CliSignInManager:
                 session["state"] = "done"
             else:
                 session["state"] = "failed"
-                reason = _redact_signin_codes(
-                    _signin_safe_text(last_line), known_code
+                reason = _redact_submitted_code(
+                    _redact_signin_codes(_signin_safe_text(last_line), known_code),
+                    session,
                 )
                 session["error"] = (
                     f"{self.PROVIDERS[provider][0]} sign-in exited with status "
                     f"{returncode}" + (f": {reason}" if reason else "")
                 )
+
+    @staticmethod
+    def _terminate_process(process: object) -> None:
+        try:
+            poll = getattr(process, "poll", None)
+            if poll is None or poll() is None:
+                process.terminate()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _close_process_stdin(process: object) -> None:
+        stdin = getattr(process, "stdin", None)
+        if stdin is not None:
+            try:
+                stdin.close()
+            except Exception:
+                pass
+
+    def submit_code(self, provider: str, code: str) -> dict:
+        if provider not in self.PROVIDERS:
+            raise ValueError("provider must be claude or codex")
+        if not isinstance(code, str):
+            raise ValueError("code must be a string")
+        cleaned = code.strip()
+        if not cleaned or len(cleaned) > 1024 or any(
+            ord(character) < 32 or ord(character) == 127 for character in cleaned
+        ):
+            raise ValueError("Enter the code from the browser on one line")
+        with self._lock:
+            session = self._sessions.get(provider)
+            if not session or session.get("state") not in {
+                "starting", "running", "waiting"
+            }:
+                raise ValueError("There is no active CLI sign-in")
+            if not session.get("needsCode"):
+                raise ValueError("This CLI sign-in does not accept a code")
+            process = session.get("_process")
+            stdin = getattr(process, "stdin", None) if process is not None else None
+            if stdin is None:
+                raise ValueError("The CLI is not ready for a code yet")
+            try:
+                stdin.write(cleaned + "\n")
+                stdin.flush()
+            except Exception:
+                raise ValueError(
+                    "The CLI is no longer waiting for a code; start sign-in again"
+                ) from None
+            session["_submitted_code"] = cleaned
+            session["needsCode"] = False
+            session["codeSubmitted"] = True
+            return self._public(session)
 
     def _timeout_session(self, provider: str, session: dict) -> None:
         with self._lock:
@@ -1862,8 +1974,9 @@ class CliSignInManager:
             session["_timed_out"] = True
             session["url"] = ""
             session["code"] = ""
-            session["message"] = _redact_signin_codes(
-                session.get("message") or "", known_code
+            session["message"] = _redact_submitted_code(
+                _redact_signin_codes(session.get("message") or "", known_code),
+                session,
             )
             session["state"] = "failed"
             session["error"] = (
@@ -1871,37 +1984,39 @@ class CliSignInManager:
             )
             process = session.get("_process")
             if process is not None:
-                try:
-                    if process.poll() is None:
-                        process.terminate()
-                except Exception:
-                    pass
+                self._terminate_process(process)
+                self._close_process_stdin(process)
 
     def cancel(self, provider: str) -> dict | None:
         with self._lock:
             session = self._sessions.get(provider)
             if not session:
                 return None
+            timer = session.get("_timer")
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
             known_code = str(session.get("code") or "")
             session["cancelled"] = True
             session["url"] = ""
             session["code"] = ""
-            session["message"] = _redact_signin_codes(
-                session.get("message") or "", known_code
+            session["message"] = _redact_submitted_code(
+                _redact_signin_codes(session.get("message") or "", known_code),
+                session,
             )
             if session.get("error"):
-                session["error"] = _redact_signin_codes(
-                    session["error"], known_code
+                session["error"] = _redact_submitted_code(
+                    _redact_signin_codes(session["error"], known_code),
+                    session,
                 )
             process = session.get("_process")
             if session.get("state") not in {"done", "failed", "cancelled"}:
                 session["state"] = "cancelled"
             if process is not None:
-                try:
-                    if process.poll() is None:
-                        process.terminate()
-                except Exception:
-                    pass
+                self._terminate_process(process)
+                self._close_process_stdin(process)
             return self._public(session)
 
     def cancel_all(self) -> None:
@@ -2666,6 +2781,11 @@ class Handler(BaseHTTPRequestHandler):
                     state = self.app.signins.cancel(provider)
                 elif action == "status":
                     state = self.app.signins.state(provider)
+                elif action in {"code", "input", "submit-code"}:
+                    code = payload.get("code", payload.get("input"))
+                    if not isinstance(code, str):
+                        raise ValueError("code must be a string")
+                    state = self.app.signins.submit_code(provider, code)
                 elif action == "start":
                     account_ref = payload.get("account")
                     if isinstance(account_ref, dict):
@@ -2685,7 +2805,7 @@ class Handler(BaseHTTPRequestHandler):
                         provider, account_id=account_id or None, title=title
                     )
                 else:
-                    raise ValueError("action must be start, cancel or status")
+                    raise ValueError("action must be start, code, cancel or status")
                 try:
                     if provider == "claude":
                         accounts = self.app.secrets.claude_accounts()
