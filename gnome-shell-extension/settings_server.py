@@ -1762,11 +1762,15 @@ class CliSignInManager:
         except Exception as error:
             return self._start_error(provider, session, str(error))
         home = str(account["home"])
-        session["home"] = home
-        session["accountId"] = str(account.get("id") or account_id.strip())
-        session["accountTitle"] = str(account.get("title") or title)
-        if not self._owns_session(provider, session):
-            return self._public(session)
+        with self._lock:
+            session["home"] = home
+            session["accountId"] = str(account.get("id") or account_id.strip())
+            session["accountTitle"] = str(account.get("title") or title)
+            if (
+                self._sessions.get(provider) is not session
+                or session.get("cancelled")
+            ):
+                return self._public(session)
 
         homes = (
             self.secrets._claude_homes_dir()
