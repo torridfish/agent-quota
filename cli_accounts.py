@@ -22,8 +22,8 @@ import re
 import secrets
 import shutil
 import time
-from pathlib import Path
 from collections.abc import Callable
+from pathlib import Path
 
 from go_accounts import check_title, key_fingerprint, parse_conf, read_conf
 from toml_edit import atomic_write_text, file_lock
@@ -493,13 +493,36 @@ def update_accounts(
                 raise ValueError("account ids must be unique")
             seen_ids.add(account_id)
 
-        # Validation is complete; now update directories and metadata.
-        keep_ids = set()
+        # Ask every removed account to stop before changing any title or
+        # deleting any directory. If one process cannot stop, the rendered
+        # account list remains valid for a retry.
+        keep_ids = {
+            item["existing"]["id"] if "existing" in item else item["new_id"]
+            for item in merged
+        }
+        removals: list[tuple[dict, Path]] = []
+        for account in current:
+            if account["id"] in keep_ids:
+                continue
+            home = Path(account["home"])
+            try:
+                resolved_root = homes_dir.resolve()
+                resolved_home = home.resolve()
+                resolved_home.relative_to(resolved_root)
+            except (OSError, ValueError):
+                continue
+            if resolved_home != resolved_root:
+                removals.append((account, home))
+        if before_remove is not None:
+            for account, _home in removals:
+                before_remove(account)
+
+        # Validation and process cancellation are complete; now update
+        # directories and metadata.
         next_order = _next_order(current)
         for position, item in enumerate(merged, 1):
             if "existing" in item:
                 account = item["existing"]
-                keep_ids.add(account["id"])
                 home = Path(account["home"])
                 validate_owned_home(homes_dir, home)
                 meta = read_metadata(home) or {
@@ -514,7 +537,6 @@ def update_accounts(
                 write_metadata(home, meta, root=homes_dir)
             else:
                 account_id = item["new_id"]
-                keep_ids.add(account_id)
                 home = owned_home_path(homes_dir, account_id)
                 home.mkdir(parents=True, exist_ok=True, mode=0o700)
                 try:
@@ -533,19 +555,8 @@ def update_accounts(
                     root=homes_dir,
                 )
                 next_order += 1
-        for account in current:
-            if account["id"] not in keep_ids:
-                home = Path(account["home"])
-                try:
-                    resolved_root = homes_dir.resolve()
-                    resolved_home = home.resolve()
-                    resolved_home.relative_to(resolved_root)
-                except (OSError, ValueError):
-                    continue
-                if resolved_home != resolved_root:
-                    if before_remove is not None:
-                        before_remove(account)
-                    shutil.rmtree(home, ignore_errors=True)
+        for _account, home in removals:
+            shutil.rmtree(home, ignore_errors=True)
         result[:] = layout_accounts(load_accounts(homes_dir), provider_title)
         return result
 

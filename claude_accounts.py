@@ -162,7 +162,9 @@ def load_saved_accounts(
     cli_accounts.migrate_legacy_accounts(
         homes_dir, legacy_conf, "claude", accounts_from_values
     )
-    return cli_accounts.load_accounts(homes_dir)
+    accounts = cli_accounts.load_accounts(homes_dir)
+    remember_ambient_refresh_fingerprint(homes_dir)
+    return accounts
 
 
 def account_titles(accounts: list[dict]) -> list[str]:
@@ -236,6 +238,7 @@ def update_claude_accounts(
         before_remove=before_remove,
     )
     clean_account_caches(homes)
+    remember_ambient_refresh_fingerprint(homes)
     return result
 
 
@@ -258,6 +261,7 @@ def save_claude_accounts(
         expected=expected,
     )
     clean_account_caches(homes)
+    remember_ambient_refresh_fingerprint(homes)
 
 
 def create_claude_account(
@@ -301,6 +305,7 @@ def create_claude_account(
             },
             root=homes,
         )
+    remember_ambient_refresh_fingerprint(homes)
     return {
         "id": new_id,
         "home": str(home),
@@ -332,6 +337,58 @@ def _requests_ambient_path(home_path: Path) -> bool:
     if _within_owned_homes(home_path):
         return False
     return True
+
+
+def _profile_account_uuid(home: Path | str, *, ambient: bool = False) -> str:
+    home_path = Path(home)
+    candidates = [home_path / ".claude.json"]
+    if ambient and not os.environ.get("CLAUDE_CONFIG_DIR", "").strip():
+        candidates.insert(0, Path.home() / ".claude.json")
+    elif ambient:
+        candidates.append(Path.home() / ".claude.json")
+    for profile_path in candidates:
+        if profile_path.is_symlink():
+            continue
+        try:
+            payload = json.loads(profile_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        account = payload.get("oauthAccount") if isinstance(payload, dict) else None
+        identity = account.get("accountUuid") if isinstance(account, dict) else None
+        if isinstance(identity, str) and identity.strip():
+            return identity.strip()
+    return ""
+
+
+def remember_ambient_refresh_fingerprint(homes_dir: Path | None = None) -> None:
+    """Remember the current ambient refresh-token fingerprint on owned accounts."""
+    homes = Path(homes_dir) if homes_dir is not None else homes_dir_default()
+    try:
+        ambient = read_credentials(ambient_dir_default())
+    except ValueError:
+        return
+    refresh = str(ambient.get("refreshToken") or "")
+    if not refresh:
+        return
+    fingerprint = key_fingerprint(refresh)
+    try:
+        with cli_accounts.file_lock(homes / cli_accounts.LOCK_NAME):
+            for account in cli_accounts.load_accounts(homes):
+                home = Path(account["home"])
+                metadata = cli_accounts.read_metadata(home)
+                values = metadata.get("ambient_refresh_fingerprints")
+                fingerprints = [
+                    value for value in values
+                    if isinstance(value, str)
+                ] if isinstance(values, list) else []
+                if fingerprint in fingerprints:
+                    continue
+                fingerprints = fingerprints + [fingerprint]
+                metadata["ambient_refresh_fingerprints"] = fingerprints
+                cli_accounts.write_metadata(home, metadata, root=homes)
+    except (OSError, ValueError):
+        # Failure to record the fingerprint must not block normal account edits.
+        return
 
 
 def _safe_credentials_path(home: Path | str) -> Path:
@@ -635,7 +692,18 @@ def refresh_saved_account(
                 ambient_refresh = ""
             else:
                 ambient_refresh = str(ambient_credential.get("refreshToken") or "")
-            if ambient_refresh and current_refresh == ambient_refresh:
+            metadata = cli_accounts.read_metadata(home)
+            known_ambient_fingerprints = metadata.get("ambient_refresh_fingerprints")
+            if not isinstance(known_ambient_fingerprints, list):
+                known_ambient_fingerprints = []
+            ambient_uuid = _profile_account_uuid(ambient_dir_default(), ambient=True)
+            owned_uuid = _profile_account_uuid(home)
+            shared_ambient_identity = bool(ambient_uuid and owned_uuid and ambient_uuid == owned_uuid)
+            if (
+                (ambient_refresh and current_refresh == ambient_refresh)
+                or key_fingerprint(current_refresh) in known_ambient_fingerprints
+                or shared_ambient_identity
+            ):
                 raise ClaudeAccountError(
                     "Claude refresh token matches the ambient CLI sign-in; "
                     "sign in separately in this directory"

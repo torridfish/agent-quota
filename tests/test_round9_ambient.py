@@ -1,5 +1,6 @@
 """Round 9 regressions for ambient CLI credential isolation."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from unittest import mock
 
 import claude_accounts
 import codex_accounts
+import cli_accounts
 from tests.isolated_home import IsolatedHome
 from tests.round9_helpers import remove_tree_or_link, write_claude, write_codex
 
@@ -74,12 +76,43 @@ class Round9AmbientTests(unittest.TestCase):
             self.assertFalse(codex_accounts.is_ambient_home(codex_home))
             with self.assertRaisesRegex(ValueError, "symbolic link"):
                 codex_accounts.read_auth_json(codex_home)
+
+    def test_failed_removal_callback_leaves_every_directory_and_title_unchanged(self) -> None:
+        kept = claude_accounts.create_claude_account("Keep")
+        removed_first = claude_accounts.create_claude_account("Remove first")
+        removed_second = claude_accounts.create_claude_account("Remove second")
+        accounts = claude_accounts.load_saved_accounts(claude_accounts.CLAUDE_HOMES_DIR)
+        expected = claude_accounts.layout_accounts(accounts)
+        calls = []
+
+        def refuse_second(account):
+            calls.append(account["id"])
+            if account["id"] == removed_second["id"]:
+                raise ValueError("account removal was cancelled")
+
+        with self.assertRaisesRegex(ValueError, "account removal was cancelled"):
+            claude_accounts.update_claude_accounts(
+                [{"index": 1, "title": "Renamed"}],
+                expected,
+                homes_dir=claude_accounts.CLAUDE_HOMES_DIR,
+                before_remove=refuse_second,
+            )
+        current = claude_accounts.load_saved_accounts(claude_accounts.CLAUDE_HOMES_DIR)
+        self.assertEqual(calls, [removed_first["id"], removed_second["id"]])
+        self.assertEqual(
+            [account["title"] for account in current],
+            ["Keep", "Remove first", "Remove second"],
+        )
+        for account in (kept, removed_first, removed_second):
+            self.assertTrue(Path(account["home"]).is_dir())
+
     def test_copied_ambient_refresh_token_is_not_exchanged(self) -> None:
         ambient_claude = claude_accounts.AMBIENT_CLAUDE_DIR
         ambient_claude.mkdir(parents=True, exist_ok=True)
         write_claude(ambient_claude, access="ambient-access", refresh="shared-refresh")
         owned_claude = claude_accounts.create_claude_account("Copy")
         write_claude(Path(owned_claude["home"]), access="copied-access", refresh="shared-refresh")
+        write_claude(ambient_claude, access="ambient-rotated", refresh="rotated-ambient-refresh")
         claude_snapshot = {
             **claude_accounts.load_saved_accounts(claude_accounts.CLAUDE_HOMES_DIR)[0],
             "access_token": "copied-access",
@@ -94,12 +127,27 @@ class Round9AmbientTests(unittest.TestCase):
             )
         self.assertEqual(claude_calls, [])
         self.assertEqual((Path(owned_claude["home"]) / ".credentials.json").read_bytes(), claude_before)
+        claude_home = Path(owned_claude["home"])
+        metadata = cli_accounts.read_metadata(claude_home)
+        metadata["ambient_refresh_fingerprints"] = []
+        cli_accounts.write_metadata(
+            claude_home, metadata, root=claude_accounts.CLAUDE_HOMES_DIR
+        )
+        profile = {"oauthAccount": {"accountUuid": "same-claude-account"}}
+        (Path.home() / ".claude.json").write_text(json.dumps(profile), encoding="utf-8")
+        (claude_home / ".claude.json").write_text(json.dumps(profile), encoding="utf-8")
+        with self.assertRaisesRegex(claude_accounts.ClaudeAccountError, "sign in separately"):
+            claude_accounts.refresh_saved_account(
+                claude_snapshot, lambda token: claude_calls.append(token)
+            )
+        self.assertEqual(claude_calls, [])
 
         ambient_codex = codex_accounts.AMBIENT_CODEX_DIR
         ambient_codex.mkdir(parents=True, exist_ok=True)
         write_codex(ambient_codex, access="ambient-access", refresh="shared-refresh")
         owned_codex = codex_accounts.create_codex_account("Copy")
         write_codex(Path(owned_codex["home"]), access="copied-access", refresh="shared-refresh")
+        write_codex(ambient_codex, access="ambient-rotated", refresh="rotated-ambient-refresh")
         codex_snapshot = {
             **codex_accounts.load_saved_accounts(codex_accounts.CODEX_HOMES_DIR)[0],
             "access_token": "copied-access",
@@ -114,3 +162,14 @@ class Round9AmbientTests(unittest.TestCase):
             )
         self.assertEqual(codex_calls, [])
         self.assertEqual((Path(owned_codex["home"]) / "auth.json").read_bytes(), codex_before)
+        codex_home = Path(owned_codex["home"])
+        metadata = cli_accounts.read_metadata(codex_home)
+        metadata["ambient_refresh_fingerprints"] = []
+        cli_accounts.write_metadata(
+            codex_home, metadata, root=codex_accounts.CODEX_HOMES_DIR
+        )
+        with self.assertRaisesRegex(codex_accounts.CodexAccountError, "sign in separately"):
+            codex_accounts.refresh_saved_account(
+                codex_snapshot, lambda token: codex_calls.append(token)
+            )
+        self.assertEqual(codex_calls, [])
