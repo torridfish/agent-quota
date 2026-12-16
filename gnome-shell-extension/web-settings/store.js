@@ -1641,25 +1641,9 @@ export function saveSetting(key, value) {
 }
 
 /**
- * Toggle one Codex workspace on the Providers page.  The new selection is
- * derived from the current `codex-workspaces` at call time, never from a value
- * captured at render time: saveSetting applies its value locally right away,
- * so a second toggle made before the first request finishes builds on the
- * first one instead of undoing it.  Returns null when the toggle would leave
- * no workspace visible (nothing is saved); otherwise the saveSetting promise,
- * which callers should catch.
- */
-export function toggleWorkspace(workspaceId, active) {
-    const available = workspaceOptions(state.data).map(option => option.id);
-    const configured = state.settings['codex-workspaces'] ?? [];
-    const next = selectionAfterWorkspaceToggle(available, configured, workspaceId, active);
-    return next === null ? null : saveSetting('codex-workspaces', next);
-}
-
-/**
  * Show or hide one saved account card of `providerId` (`hidden-accounts`) on
- * the Providers page.  Like toggleWorkspace, the new list is derived from the
- * current setting at call time.  Returns null when the toggle would hide the
+ * the Providers page. The new list is derived from the current setting at
+ * call time.  Returns null when the toggle would hide the
  * last shown account (nothing is saved); otherwise the saveSetting promise,
  * which callers should catch.
  */
@@ -2022,17 +2006,39 @@ export async function submitCliSignInCode(provider, code) {
 }
 
 export async function refreshCliSignIn(provider) {
-    const previous = state.data.cliSignIns?.[provider] ?? null;
     const result = await api.cliSignIn(provider, {action: 'status'});
     applyCliSignInAccounts(provider, result);
-    state.data.cliSignIns = {...(state.data.cliSignIns ?? {}), ...(result.signIns ?? {})};
-    const next = state.data.cliSignIns?.[provider] ?? result.signIn ?? null;
-    const changed = cliSignInSignature(previous) !== cliSignInSignature(next);
-    emit(changed ? 'cli-signin' : 'cli-signin-countdown', {
-        provider,
-        state: next,
-        changed,
-    });
+
+    // A status response contains the current sessions for both providers.
+    // Compare the live client snapshot immediately before merging so a poll
+    // for Codex can report a Claude transition that it observed first.
+    const before = {...(state.data.cliSignIns ?? {})};
+    const after = {...before, ...(result.signIns ?? {})};
+    if (result.signIn?.provider && !result.signIns?.[result.signIn.provider])
+        after[result.signIn.provider] = result.signIn;
+    state.data.cliSignIns = after;
+
+    const providers = new Set([...Object.keys(before), ...Object.keys(after)]);
+    let polledProviderChanged = false;
+    for (const changedProvider of providers) {
+        const next = after[changedProvider] ?? null;
+        if (cliSignInSignature(before[changedProvider]) === cliSignInSignature(next))
+            continue;
+        if (changedProvider === provider)
+            polledProviderChanged = true;
+        emit('cli-signin', {
+            provider: changedProvider,
+            state: next,
+            changed: true,
+        });
+    }
+    if (!polledProviderChanged) {
+        emit('cli-signin-countdown', {
+            provider,
+            state: after[provider] ?? result.signIn ?? null,
+            changed: false,
+        });
+    }
     return result.signIn;
 }
 

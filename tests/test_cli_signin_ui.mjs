@@ -397,6 +397,72 @@ test('each provider countdown updates its own panel when both are expanded', () 
     assert.match(codexStatus.textContent, /Codex Work · expires in 14:30/);
 });
 
+test('a Codex poll redraws Claude when its session ended in the merged snapshot', async () => {
+    const claudeBefore = {
+        provider: 'claude', accountId: 'claude-id', accountTitle: 'Claude Work',
+        state: 'running', url: '', code: '', message: '', error: '',
+    };
+    const codexCurrent = {
+        provider: 'codex', accountId: 'codex-id', accountTitle: 'Codex Work',
+        state: 'waiting', url: '', code: '', message: '', error: '',
+    };
+    const claudeAfter = {...claudeBefore, state: 'done', returncode: 0};
+    hydrateSignIn({cliSignIns: {claude: claudeBefore, codex: codexCurrent}});
+    globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+            signIn: codexCurrent,
+            signIns: {claude: claudeAfter, codex: codexCurrent},
+        }),
+    });
+    const events = [];
+    const off = store.subscribe('cli-signin', detail => events.push(detail));
+    await store.refreshCliSignIn('codex');
+    off();
+    assert.ok(events.some(event => event.provider === 'claude' && event.state.state === 'done'));
+});
+
+test('a Codex poll redraws Claude when its URL first appears in the merged snapshot', async () => {
+    const claudeBefore = {
+        provider: 'claude', accountId: 'claude-id', accountTitle: 'Claude Work',
+        state: 'running', url: '', code: '', needsCode: false, message: '', error: '',
+    };
+    const codexCurrent = {
+        provider: 'codex', accountId: 'codex-id', accountTitle: 'Codex Work',
+        state: 'waiting', url: '', code: '', message: '', error: '',
+    };
+    const claudeAfter = {
+        ...claudeBefore,
+        state: 'waiting',
+        url: 'https://claude.ai/oauth/authorize?state=cross-provider',
+        needsCode: true,
+    };
+    hydrateSignIn({cliSignIns: {claude: claudeBefore, codex: codexCurrent}});
+    globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+            signIn: codexCurrent,
+            signIns: {claude: claudeAfter, codex: codexCurrent},
+        }),
+    });
+    const events = [];
+    const off = store.subscribe('cli-signin', detail => events.push(detail));
+    await store.refreshCliSignIn('codex');
+    off();
+    assert.ok(events.some(event =>
+        event.provider === 'claude'
+        && event.state.url === 'https://claude.ai/oauth/authorize?state=cross-provider'));
+});
+
+test('changed sign-in events do not redraw the whole Providers page', () => {
+    const settings = readFileSync(
+        new URL('../gnome-shell-extension/web-settings/settings.js', import.meta.url),
+        'utf-8');
+    const subscriber = settings.match(/subscribe\('cli-signin',[\s\S]*?\n\}\);/)?.[0] ?? '';
+    assert.match(subscriber, /updateCliSignInPanel\(providerId\)/);
+    assert.doesNotMatch(subscriber, /render\(\)/);
+});
+
 test('leaving Providers stops polls and returning resumes active sign-in polling', async () => {
     hydrateSignIn({cliSignIns: {
         claude: {provider: 'claude', accountId: 'acct-1', state: 'running', expiresIn: 500},

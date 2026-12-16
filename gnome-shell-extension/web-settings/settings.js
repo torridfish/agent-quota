@@ -225,8 +225,8 @@ subscribe('cli-signin', detail => {
     if (!state.data || activeTab !== 'providers')
         return;
     const providerId = detail?.provider;
-    if (!providerId || !updateCliSignInPanel(providerId))
-        render();
+    if (providerId)
+        updateCliSignInPanel(providerId);
 });
 // Only the countdown changed: update the sign-in panel without touching
 // inputs elsewhere on the page.
