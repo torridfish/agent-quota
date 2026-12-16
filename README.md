@@ -347,7 +347,7 @@ gnome-extensions prefs agent-quota@torridfish
 The extension launches a local settings server and opens the settings page in your browser. The browser app has four sections:
 
 - **General** — override the `config.toml` provider set, choose which providers appear, reorder them, and set the refresh interval.
-- **Providers** — per-provider authentication and display options: CLI sign-in (copyable command plus browser URL or device code), cookie browser for the remaining cookie-based providers, CLI commands, Codex workspaces, write-only API keys, and displayed gauges.
+- **Providers** — per-provider authentication and display options: CLI sign-in (copyable command plus browser URL, device code or manual code entry), ambient and saved CLI accounts, cookie browser for the remaining cookie-based providers, write-only API keys, and displayed gauges.
 - **Layout** — the shared widget-grid editor. Drag cards, drag gauges, choose gauge columns, adjust grid columns/spacing/padding, undo/redo, reset, and import/export JSON.
 - **Appearance** — quota colours (stored in `[display]`, read by the CLI, no dconf copy), the top bar icon mode and gauge selection, gauge radius, percentage mode/offset/fonts, user/organisation header switches, and the Settings action.
 
