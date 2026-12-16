@@ -16,6 +16,7 @@ import {
     showToast,
     startCliSignIn,
     state,
+    submitCliSignInCode,
     toggleAccount,
     toggleWorkspace,
 } from './store.js';
@@ -413,6 +414,38 @@ export function cliSignInPanel(providerId) {
     }
     if (signIn?.error)
         details.push(row('Sign-in error', signIn.error, statusPill('Failed', 'warn')));
+    if (active && signIn?.needsCode && !signIn?.codeSubmitted) {
+        const codeInput = h('input', {
+            type: 'text',
+            placeholder: 'Paste the code from the browser',
+            autocomplete: 'off',
+            spellcheck: false,
+            'aria-label': 'Sign-in code',
+        });
+        const submit = button('Submit code', {
+            className: 'button primary',
+            onClick: async () => {
+                const value = codeInput.value.trim();
+                if (!value) {
+                    showToast('Paste the code from the browser first.', true);
+                    return;
+                }
+                try {
+                    await submitCliSignInCode(providerId, value);
+                    rerender();
+                } catch (_error) {
+                    // submitCliSignInCode already surfaced the error.
+                }
+            },
+        });
+        codeInput.addEventListener('keydown', event => {
+            if (event.key === 'Enter')
+                submit.click();
+        });
+        details.push(row('Sign-in code',
+            'Paste the code shown after signing in at the URL above. The CLI reads it from its input pipe.',
+            h('div', {class: 'secret-controls'}, codeInput, submit)));
+    }
     return h('div', {
         class: 'workspace-group',
         dataset: {cliSignInProvider: providerId},
@@ -1179,7 +1212,7 @@ function providerBody(provider) {
         // ambient sign-in; the workspace editor returns once they are gone.
         parts.push((state.data.codexAccounts ?? []).length
             ? row('Displayed workspaces',
-                'Saved Codex CLI accounts replace the ambient workspace cards. Remove the accounts above to bring the workspace selection back.')
+                'Only saved Codex CLI accounts are fetched while any are saved; remove them above to bring the ambient account and browser workspace selection back.')
             : workspaceEditor());
     }
     return h('div', {class: 'provider-body'}, parts);

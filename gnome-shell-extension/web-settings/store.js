@@ -2009,6 +2009,14 @@ export async function cancelCliSignIn(provider) {
     return result.signIn;
 }
 
+export async function submitCliSignInCode(provider, code) {
+    const result = await api.cliSignIn(provider, {action: 'code', code});
+    applyCliSignInAccounts(provider, result);
+    state.data.cliSignIns = {...(state.data.cliSignIns ?? {}), ...(result.signIns ?? {})};
+    emit('cli-signin', {provider, state: result.signIn, changed: true});
+    return result.signIn;
+}
+
 export async function refreshCliSignIn(provider) {
     const previous = state.data.cliSignIns?.[provider] ?? null;
     const result = await api.cliSignIn(provider, {action: 'status'});

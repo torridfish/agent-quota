@@ -236,6 +236,50 @@ test('a polled CLI sign-in event updates state and the page rerenders', async ()
     assert.doesNotMatch(providersSource, /subscribe\('cli-signin'/);
 });
 
+test('manual-flow CLI sign-in shows a code field and submits it', async () => {
+    const waiting = {
+        provider: 'claude', accountId: 'acct-manual', accountTitle: 'Work',
+        state: 'waiting', needsCode: true, codeSubmitted: false,
+        url: 'https://claude.ai/oauth/authorize?z-' + 'A'.repeat(43),
+        code: '', error: '', message: '', returncode: null,
+        command: 'CLAUDE_CONFIG_DIR=/tmp/home claude auth login',
+    };
+    hydrateSignIn({cliSignIns: {claude: waiting}});
+    const calls = [];
+    globalThis.fetch = async (path, {body = null} = {}) => {
+        const payload = JSON.parse(body);
+        calls.push({path, payload});
+        const updated = {...waiting, needsCode: false, codeSubmitted: true};
+        return {
+            ok: true,
+            json: async () => ({signIn: updated, signIns: {claude: updated}}),
+        };
+    };
+    const panel = providers.cliSignInPanel('claude');
+    assert.match(textOf(panel), /Sign-in code/);
+    let inputNode = null;
+    let submit = null;
+    walk(panel, node => {
+        if (node.tagName === 'INPUT')
+            inputNode = node;
+        if (node.tagName === 'BUTTON' && textOf(node) === 'Submit code')
+            submit = node;
+    });
+    assert.ok(inputNode);
+    assert.ok(submit);
+    inputNode.value = 'ABCD-1234-CODE';
+    submit.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const call = calls.find(entry => entry.path === '/api/cli-signin');
+    assert.ok(call);
+    assert.equal(call.payload.provider, 'claude');
+    assert.equal(call.payload.action, 'code');
+    assert.equal(call.payload.code, 'ABCD-1234-CODE');
+    assert.equal(store.state.data.cliSignIns.claude.codeSubmitted, true);
+    assert.equal(store.state.data.cliSignIns.claude.needsCode, false);
+});
+
 test('the CLI sign-in panel shows a countdown for the timeout', () => {
     hydrateSignIn();
     store.state.data.cliSignIns.claude.expiresIn = 900;
