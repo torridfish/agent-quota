@@ -216,5 +216,3 @@ def load_cookie_candidates(
 def load_cookies(domain: str, browsers: Iterable[str] | None = None) -> tuple[dict, str]:
     """Load cookies for a domain from the first available browser in order."""
     return _load_cookie_candidates(domain, browsers, first_only=True)[0]
-
-
