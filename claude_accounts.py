@@ -33,7 +33,7 @@ from cli_accounts import (
     layout_accounts as _layout_accounts,
 )
 from go_accounts import check_title, key_fingerprint
-from toml_edit import atomic_write_text, check_secret_value, file_lock
+from toml_edit import atomic_write_text, file_lock
 
 
 CLAUDE_CONFIG_PATH = Path("~/.config/agent-quota/claude.conf").expanduser()
@@ -60,10 +60,30 @@ def homes_dir_default() -> Path:
     return path
 
 
+def _within_owned_homes(path: Path | str) -> bool:
+    try:
+        candidate = Path(path).expanduser()
+        homes = homes_dir_default()
+        resolved = candidate.resolve()
+        root = homes.resolve()
+        if resolved == root or root in resolved.parents:
+            return True
+    except (OSError, RuntimeError):
+        pass
+    try:
+        candidate_abs = Path(os.path.abspath(str(Path(path).expanduser())))
+        homes_abs = Path(os.path.abspath(str(homes_dir_default())))
+        return candidate_abs == homes_abs or homes_abs in candidate_abs.parents
+    except OSError:
+        return False
+
+
 def ambient_dir_default() -> Path:
     override = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
     if override:
-        return Path(override).expanduser()
+        candidate = Path(override).expanduser()
+        if not _within_owned_homes(candidate):
+            return candidate
     path = Path(AMBIENT_CLAUDE_DIR)
     if path == _DEFAULT_AMBIENT_CLAUDE_DIR:
         return Path.home() / ".claude"
@@ -197,6 +217,7 @@ def update_claude_accounts(
     config_path: Path | None = None,
     *,
     homes_dir: Path | None = None,
+    before_remove=None,
 ) -> list[dict]:
     """Merge page edits into claude-homes under one lock and return the layout list."""
     if not isinstance(entries, list):
@@ -212,6 +233,7 @@ def update_claude_accounts(
         legacy_path=legacy_conf,
         legacy_parser=accounts_from_values,
         provider="claude",
+        before_remove=before_remove,
     )
     clean_account_caches(homes)
     return result
@@ -288,6 +310,10 @@ def create_claude_account(
 
 
 def _requests_ambient_path(home_path: Path) -> bool:
+    # Owned homes must never take the ambient fast path, even if an
+    # environment override or symlink alias points at one of them.
+    if _within_owned_homes(home_path):
+        return False
     ambient = ambient_dir_default()
     try:
         ambient_abs = Path(os.path.abspath(str(ambient)))
@@ -303,12 +329,8 @@ def _requests_ambient_path(home_path: Path) -> bool:
         return False
     if resolved_home != resolved_ambient or home_path.is_symlink():
         return False
-    try:
-        owned_abs = Path(os.path.abspath(str(homes_dir_default())))
-        if home_abs == owned_abs or owned_abs in home_abs.parents:
-            return False
-    except OSError:
-        pass
+    if _within_owned_homes(home_path):
+        return False
     return True
 
 
@@ -423,6 +445,8 @@ def clean_account_caches(homes_dir: Path | None = None) -> None:
 
 
 def is_ambient_home(home: Path | str) -> bool:
+    if _within_owned_homes(home):
+        return False
     try:
         return Path(home).resolve() == ambient_dir_default().resolve()
     except OSError:
@@ -605,6 +629,17 @@ def refresh_saved_account(
                 raise ClaudeAccountError(
                     "Claude credential has no refresh token; sign in again with the CLI"
                 )
+            try:
+                ambient_credential = read_credentials(ambient_dir_default())
+            except ValueError:
+                ambient_refresh = ""
+            else:
+                ambient_refresh = str(ambient_credential.get("refreshToken") or "")
+            if ambient_refresh and current_refresh == ambient_refresh:
+                raise ClaudeAccountError(
+                    "Claude refresh token matches the ambient CLI sign-in; "
+                    "sign in separately in this directory"
+                )
             if deadline is not None and deadline - time.monotonic() < REFRESH_RESERVE_SECONDS:
                 raise ClaudeRefreshDeferred(
                     "Claude account refresh was deferred because the fetch deadline was reached"
@@ -632,19 +667,21 @@ def refresh_saved_account(
                     if isinstance(new_refresh, str) and new_refresh.strip()
                     else current_refresh
                 )
-                if isinstance(expires_in, bool) or not isinstance(
-                    expires_in, (int, float)
-                ) or not math.isfinite(float(expires_in)) or expires_in <= 0:
-                    raise ClaudeAccountError(
-                        "Claude token refresh returned an invalid lifetime"
-                    )
                 try:
-                    check_secret_value(new_access)
-                    check_secret_value(new_refresh_value)
-                except ValueError:
-                    raise ClaudeAccountError(
-                        "the refreshed Claude credentials could not be saved"
-                    ) from None
+                    lifetime = float(expires_in)
+                    valid_lifetime = (
+                        not isinstance(expires_in, bool)
+                        and math.isfinite(lifetime)
+                        and lifetime > 0
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    valid_lifetime = False
+                    lifetime = 0.0
+                # The refresh token may be single use. Once the server returns
+                # rotated credentials, preserve them even if optional lifetime
+                # metadata is malformed.
+                if not valid_lifetime:
+                    lifetime = 28800.0
                 if _identity_snapshot(Path(home), account) != expected_identity:
                     return None
                 try:
@@ -666,7 +703,7 @@ def refresh_saved_account(
                 oauth["accessToken"] = new_access
                 oauth["refreshToken"] = new_refresh_value
                 oauth["expiresAt"] = int(
-                    time.time() * 1000 + float(expires_in) * 1000
+                    time.time() * 1000 + lifetime * 1000
                 )
                 data["claudeAiOauth"] = oauth
                 try:

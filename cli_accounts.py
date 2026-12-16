@@ -23,6 +23,7 @@ import secrets
 import shutil
 import time
 from pathlib import Path
+from collections.abc import Callable
 
 from go_accounts import check_title, key_fingerprint, parse_conf, read_conf
 from toml_edit import atomic_write_text, file_lock
@@ -391,6 +392,7 @@ def update_accounts(
     legacy_parser=None,
     provider: str = "",
     create_missing: bool = True,
+    before_remove: Callable[[dict], None] | None = None,
 ) -> list[dict]:
     """Apply a page edit to the per-account directories under one lock.
 
@@ -541,6 +543,8 @@ def update_accounts(
                 except (OSError, ValueError):
                     continue
                 if resolved_home != resolved_root:
+                    if before_remove is not None:
+                        before_remove(account)
                     shutil.rmtree(home, ignore_errors=True)
         result[:] = layout_accounts(load_accounts(homes_dir), provider_title)
         return result

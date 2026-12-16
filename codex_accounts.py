@@ -28,7 +28,7 @@ import cli_accounts
 import toml_edit
 from cli_accounts import MAX_ACCOUNTS, account_ids as _account_ids, account_titles as _account_titles
 from go_accounts import check_title, key_fingerprint
-from toml_edit import atomic_write_text, check_secret_value, file_lock, lock_dir
+from toml_edit import atomic_write_text, file_lock, lock_dir
 
 
 CODEX_CONFIG_PATH = Path("~/.config/agent-quota/codex.conf").expanduser()
@@ -55,10 +55,30 @@ def homes_dir_default() -> Path:
     return path
 
 
+def _within_owned_homes(path: Path | str) -> bool:
+    try:
+        candidate = Path(path).expanduser()
+        homes = homes_dir_default()
+        resolved = candidate.resolve()
+        root = homes.resolve()
+        if resolved == root or root in resolved.parents:
+            return True
+    except (OSError, RuntimeError):
+        pass
+    try:
+        candidate_abs = Path(os.path.abspath(str(Path(path).expanduser())))
+        homes_abs = Path(os.path.abspath(str(homes_dir_default())))
+        return candidate_abs == homes_abs or homes_abs in candidate_abs.parents
+    except OSError:
+        return False
+
+
 def ambient_dir_default() -> Path:
     override = os.environ.get("CODEX_HOME", "").strip()
     if override:
-        return Path(override).expanduser()
+        candidate = Path(override).expanduser()
+        if not _within_owned_homes(candidate):
+            return candidate
     path = Path(AMBIENT_CODEX_DIR)
     if path == _DEFAULT_AMBIENT_CODEX_DIR:
         return Path.home() / ".codex"
@@ -211,6 +231,7 @@ def update_codex_accounts(
     config_path: Path | None = None,
     *,
     homes_dir: Path | None = None,
+    before_remove=None,
 ) -> list[dict]:
     if not isinstance(entries, list):
         raise ValueError("accounts must be a list")
@@ -225,6 +246,7 @@ def update_codex_accounts(
         legacy_path=legacy_conf,
         legacy_parser=accounts_from_values,
         provider="codex",
+        before_remove=before_remove,
     )
     clean_account_caches(homes)
     return result
@@ -405,6 +427,8 @@ def clean_account_caches(homes_dir: Path | None = None) -> None:
 
 def is_ambient_home(home: Path | str) -> bool:
     """Whether a directory is the user's own read-only ``~/.codex``."""
+    if _within_owned_homes(home):
+        return False
     try:
         return Path(home).resolve() == ambient_dir_default().resolve()
     except OSError:
@@ -412,6 +436,10 @@ def is_ambient_home(home: Path | str) -> bool:
 
 
 def _requests_ambient_path(home_path: Path) -> bool:
+    # Owned homes must never take the ambient fast path, even if an
+    # environment override or symlink alias points at one of them.
+    if _within_owned_homes(home_path):
+        return False
     ambient = ambient_dir_default()
     try:
         ambient_abs = Path(os.path.abspath(str(ambient)))
@@ -427,12 +455,8 @@ def _requests_ambient_path(home_path: Path) -> bool:
         return False
     if resolved_home != resolved_ambient or home_path.is_symlink():
         return False
-    try:
-        owned_abs = Path(os.path.abspath(str(homes_dir_default())))
-        if home_abs == owned_abs or owned_abs in home_abs.parents:
-            return False
-    except OSError:
-        pass
+    if _within_owned_homes(home_path):
+        return False
     return True
 
 
@@ -782,6 +806,17 @@ def refresh_saved_account(
                 raise CodexAccountError(
                     "Codex auth.json has no refresh token; sign in again with the CLI"
                 )
+            try:
+                ambient_auth = read_auth_json(ambient_dir_default())
+            except ValueError:
+                ambient_refresh = ""
+            else:
+                ambient_refresh = str(ambient_auth.get("refresh_token") or "")
+            if ambient_refresh and refresh_token == ambient_refresh:
+                raise CodexAccountError(
+                    "Codex refresh token matches the ambient CLI sign-in; "
+                    "sign in separately in this directory"
+                )
             if deadline is not None and deadline - time.monotonic() < REFRESH_RESERVE_SECONDS:
                 raise CodexRefreshDeferred(
                     "Codex account refresh was deferred because the fetch deadline was reached"
@@ -789,7 +824,12 @@ def refresh_saved_account(
             reservation_path, reservation_owner = _acquire_reservation(refresh_token)
             try:
                 try:
-                    new_access, new_refresh = exchange(refresh_token)
+                    exchanged = exchange(refresh_token)
+                    if isinstance(exchanged, (tuple, list)) and len(exchanged) == 2:
+                        new_access, new_refresh = exchanged
+                        new_id_token = ""
+                    else:
+                        new_access, new_refresh, new_id_token = exchanged
                 except CodexAccountError:
                     raise
                 except Exception:
@@ -802,13 +842,11 @@ def refresh_saved_account(
                     if isinstance(new_refresh, str) and new_refresh.strip()
                     else refresh_token
                 )
-                try:
-                    check_secret_value(new_access)
-                    check_secret_value(new_refresh_value)
-                except ValueError:
-                    raise CodexAccountError(
-                        "the refreshed Codex credentials could not be saved"
-                    ) from None
+                new_id_token_value = (
+                    new_id_token.strip()
+                    if isinstance(new_id_token, str) and new_id_token.strip()
+                    else str(current.get("id_token") or "")
+                )
                 if _identity_snapshot(Path(home), account) != expected_identity:
                     return None
                 # CAS: an external CLI may rewrite auth.json without our lock.
@@ -831,6 +869,11 @@ def refresh_saved_account(
                 )
                 tokens[key_name] = new_access
                 tokens[refresh_key] = new_refresh_value
+                if new_id_token_value:
+                    if "id_token" in tokens or "idToken" not in tokens:
+                        tokens["id_token"] = new_id_token_value
+                    if "idToken" in tokens:
+                        tokens["idToken"] = new_id_token_value
                 data["tokens"] = tokens
                 data["last_refresh"] = datetime.now(timezone.utc).strftime(
                     "%Y-%m-%dT%H:%M:%SZ"
