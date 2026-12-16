@@ -910,7 +910,15 @@ def _account_ttl_for(data: list[dict]) -> int:
 
 
 def get_codex_account_usages(accounts: list[dict]) -> list[dict]:
-    """Fetch every saved Codex directory with a per-directory cache key."""
+    """Fetch every saved Codex directory under a stable per-directory name.
+
+    The cache name is built from the workspace id, display title and config
+    directory path, not the credential.  A cached item is accepted only when
+    its identity matches the configured title, immutable workspace id and the
+    exact digest of the current auth.json.  A mismatch, including a credential
+    replaced while a request is in flight, forces a ``ttl=0`` refetch and the
+    stale generation is never served.
+    """
     titles = account_titles(accounts)
     workspace_ids = account_ids(accounts)
     _clean_account_caches(accounts, titles, workspace_ids)
@@ -922,25 +930,26 @@ def get_codex_account_usages(accounts: list[dict]) -> list[dict]:
 
     def fetch_one(index: int) -> None:
         account, title, workspace_id = entries[index]
-        planned = (
-            str(account.get("title") or "").strip(),
-            workspace_id,
-            _account_digest(account),
-        )
-        # For a titled account the cached display plan is the configured title;
-        # for an untitled account it is read from the usage payload.
         cache_name = _account_cache_name(account, title, workspace_id)
-        fetched_identity: list[tuple[str, str, str]] = []
 
         def fetch() -> list[dict]:
-            data = _fetch_codex_account_usages_uncached(
+            return _fetch_codex_account_usages_uncached(
                 [account],
                 deadline_at=deadline_at,
                 deadline_seconds=ACCOUNTS_DEADLINE_SECONDS,
                 refreshing=tracker,
             )
-            fetched_identity[:] = [_expected_from_item(item) for item in data]
-            return data
+
+        def matches_current(data: object) -> bool:
+            expected = (
+                str(account.get("title") or "").strip(),
+                workspace_id,
+                _account_digest(account),
+            )
+            return _cache_matches(
+                [data[0]] if isinstance(data, list) and data else [],
+                [expected],
+            )
 
         try:
             data = get_cached_or_fetch(
@@ -950,18 +959,17 @@ def get_codex_account_usages(accounts: list[dict]) -> list[dict]:
                 ttl_for=_account_ttl_for,
                 wait_timeout=max(0.0, wait_until - time.monotonic()),
             )
-            if isinstance(data, list) and data:
-                expected_after = fetched_identity[0] if fetched_identity else planned
-                if not _cache_matches([data[0]], [expected_after]):
-                    expected = expected_after
-                    data = get_cached_or_fetch(
-                        cache_name,
-                        fetch,
-                        ttl=0,
-                        ttl_for=_account_ttl_for,
-                        policy_ttl=ACCOUNTS_CACHE_TTL,
-                        wait_timeout=max(0.0, wait_until - time.monotonic()),
-                    )
+            if not matches_current(data):
+                data = get_cached_or_fetch(
+                    cache_name,
+                    fetch,
+                    ttl=0,
+                    ttl_for=_account_ttl_for,
+                    policy_ttl=ACCOUNTS_CACHE_TTL,
+                    wait_timeout=max(0.0, wait_until - time.monotonic()),
+                )
+                if not matches_current(data):
+                    data = []
             if not isinstance(data, list) or not data:
                 raise _SafeError("Codex usage returned an invalid response")
             item = data[0]
