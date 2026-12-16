@@ -292,6 +292,21 @@ const ACCOUNT_EDITOR = {
 };
 
 const cliPollTimers = new Map();
+let cliPollingEnabled = true;
+
+export function setCliPollingEnabled(enabled) {
+    cliPollingEnabled = Boolean(enabled);
+    if (!cliPollingEnabled) {
+        for (const timer of cliPollTimers.values())
+            window.clearTimeout(timer);
+        cliPollTimers.clear();
+        return;
+    }
+    for (const [providerId, signIn] of Object.entries(state.data?.cliSignIns ?? {})) {
+        if (['starting', 'running', 'waiting'].includes(signIn?.state))
+            scheduleCliPoll(providerId);
+    }
+}
 
 function formatCliCountdown(seconds) {
     const total = Math.max(0, Math.floor(Number(seconds) || 0));
@@ -301,12 +316,12 @@ function formatCliCountdown(seconds) {
 }
 
 function scheduleCliPoll(providerId) {
-    if (cliPollTimers.has(providerId))
+    if (!cliPollingEnabled || cliPollTimers.has(providerId))
         return;
     const tick = async () => {
         cliPollTimers.delete(providerId);
         const active = state.data?.cliSignIns?.[providerId];
-        if (!active || !['starting', 'running', 'waiting'].includes(active.state))
+        if (!cliPollingEnabled || !active || !['starting', 'running', 'waiting'].includes(active.state))
             return;
         try {
             await refreshCliSignIn(providerId);
@@ -314,7 +329,7 @@ function scheduleCliPoll(providerId) {
             // A failed poll leaves the last known state; the user can retry.
         }
         const next = state.data?.cliSignIns?.[providerId];
-        if (next && ['starting', 'running', 'waiting'].includes(next.state)) {
+        if (cliPollingEnabled && next && ['starting', 'running', 'waiting'].includes(next.state)) {
             if (next.expiresIn !== undefined && next.expiresIn !== null
                 && Number.isFinite(Number(next.expiresIn)) && Number(next.expiresIn) <= 0) {
                 try {
@@ -330,10 +345,32 @@ function scheduleCliPoll(providerId) {
     cliPollTimers.set(providerId, window.setTimeout(tick, 800));
 }
 
+function cliSignInStatus(providerId) {
+    const title = providerId === 'claude' ? 'Claude' : 'Codex';
+    const signIn = state.data?.cliSignIns?.[providerId] ?? null;
+    const active = signIn && ['starting', 'running', 'waiting'].includes(signIn.state);
+    const countdown = active && Number.isFinite(Number(signIn.expiresIn)) && Number(signIn.expiresIn) > 0
+        ? ` · expires in ${formatCliCountdown(signIn.expiresIn)}`
+        : '';
+    return signIn
+        ? `CLI sign-in ${signIn.state}${signIn.accountTitle ? ` for ${signIn.accountTitle}` : ''}${countdown}`
+        : `Sign in with the official CLI in its own ${providerId === 'claude' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME'} directory. No browser cookie or pasted token is used.`;
+}
+
+export function updateCliSignInCountdown(providerId) {
+    if (typeof document.querySelector !== 'function')
+        return false;
+    const status = document.querySelector('[data-cli-signin-countdown]');
+    if (!status)
+        return false;
+    status.textContent = cliSignInStatus(providerId);
+    return true;
+}
+
 export function updateCliSignInPanel(providerId) {
     if (typeof document.querySelector !== 'function')
         return false;
-    const existing = document.querySelector(`[data-cli-signin-provider="${providerId}"]`);
+    const existing = document.querySelector(`[data-cli-sign-in-provider="${providerId}"]`);
     if (!existing)
         return false;
     const fresh = cliSignInPanel(providerId);
@@ -379,12 +416,7 @@ export function cliSignInPanel(providerId) {
         })
         : null;
     const active = signIn && ['starting', 'running', 'waiting'].includes(signIn.state);
-    const countdown = active && Number.isFinite(Number(signIn.expiresIn)) && Number(signIn.expiresIn) > 0
-        ? ` · expires in ${formatCliCountdown(signIn.expiresIn)}`
-        : '';
-    const status = signIn
-        ? `CLI sign-in ${signIn.state}${signIn.accountTitle ? ` for ${signIn.accountTitle}` : ''}${countdown}`
-        : `Sign in with the official CLI in its own ${envVar} directory. No browser cookie or pasted token is used.`;
+    const status = cliSignInStatus(providerId);
     const details = [];
     if (signIn?.url) {
         details.push(h('div', {class: 'row sub-row'},
@@ -450,7 +482,15 @@ export function cliSignInPanel(providerId) {
         class: 'workspace-group',
         dataset: {cliSignInProvider: providerId},
     },
-        row(`${title} CLI sign-in`, status, h('div', {class: 'secret-controls'}, cancel)),
+        h('div', {class: 'row'},
+            h('div', {class: 'row-copy'},
+                h('div', {class: 'row-title', text: `${title} CLI sign-in`}),
+                h('div', {class: 'row-desc'},
+                    h('span', {
+                        dataset: {cliSigninCountdown: '1'},
+                        text: status,
+                    }))),
+            h('div', {class: 'row-control secret-controls'}, cancel)),
         row('Sign-in command',
             'Run the CLI in this account directory, or use Sign in on an account row or Add account to start it and surface its URL or device code.',
             button('Copy command', {
@@ -1208,12 +1248,12 @@ function providerBody(provider) {
     if (provider.id === 'gemini')
         parts.push(geminiAccountsEditor(), geminiLabelsEditor());
     if (provider.id === 'codex') {
-        // Saved Codex CLI accounts replace the workspace cards of the
-        // ambient sign-in; the workspace editor returns once they are gone.
+        // Saved Codex CLI directories take precedence over the ambient account.
         parts.push((state.data.codexAccounts ?? []).length
-            ? row('Displayed workspaces',
-                'Only saved Codex CLI accounts are fetched while any are saved; remove them above to bring the ambient account and browser workspace selection back.')
-            : workspaceEditor());
+            ? row('Ambient Codex account',
+                'Saved directories are shown while any are present. Remove them above to use the read-only account from CODEX_HOME or ~/.codex.')
+            : row('Ambient Codex account',
+                'The read-only account from CODEX_HOME or ~/.codex is shown while no saved account directories exist.'));
     }
     return h('div', {class: 'provider-body'}, parts);
 }
