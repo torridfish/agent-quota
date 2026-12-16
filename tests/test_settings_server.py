@@ -5182,3 +5182,71 @@ class CliSignInRound6Tests(unittest.TestCase):
                 self.assertEqual(timed_out["state"], "failed")
                 self.assertNotIn(url, json.dumps(timed_out))
                 self.assertNotIn("PRIVATE-URL-981", json.dumps(timed_out))
+
+
+class CliSignInRound7Tests(unittest.TestCase):
+    def _store(self, directory: Path) -> "server.SecretStore":
+        return server.SecretStore(
+            [{"id": "claude", "title": "Claude"}, {"id": "codex", "title": "Codex"}],
+            directory,
+        )
+
+    def test_submitted_code_is_removed_before_diagnostic_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            code = "ABCD-1234-ECHO"
+            script = bin_dir / "claude"
+            script.write_text(
+                "#!/bin/sh\n"
+                "echo 'Open https://claude.ai/oauth/authorize?z-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'\n"
+                "IFS= read -r code\n"
+                "printf '%0190d%s\n' 0 \"$code\"\n"
+                "exit 3\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }):
+                started = manager.start("claude", account_id="acct-prefix")
+                self.assertTrue(started["needsCode"])
+                manager.submit_code("claude", code)
+                deadline = time.monotonic() + 3
+                state = manager.state("claude")
+                while time.monotonic() < deadline:
+                    state = manager.state("claude")
+                    if state["state"] == "failed":
+                        break
+                    time.sleep(0.02)
+            self.assertEqual(state["state"], "failed")
+            encoded = json.dumps(state)
+            self.assertNotIn(code, encoded)
+            self.assertNotIn(code[:9], encoded)
+
+    def test_uppercase_https_url_is_parsed_and_removed_from_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            url = "HTTPS://claude.ai/oauth/authorize?state=UPPER-CASE-STATE"
+            script = bin_dir / "claude"
+            script.write_text(
+                "#!/bin/sh\n"
+                f"echo '{url}'\n"
+                "exec /bin/sleep 20\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            manager = server.CliSignInManager(self._store(root / "config"))
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }):
+                state = manager.start("claude", account_id="acct-uppercase")
+                self.assertEqual(state["url"], url)
+                self.assertNotIn(url, state["message"])
+                cancelled = manager.cancel("claude")
+            self.assertNotIn(url, json.dumps(cancelled))
+            self.assertNotIn("UPPER-CASE-STATE", json.dumps(cancelled))

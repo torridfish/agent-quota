@@ -1328,7 +1328,7 @@ SIGNIN_ENV_REMOVE = frozenset({
     "OPENAI_PROJECT_ID",
     "CODEX_API_KEY",
 })
-_SIGNIN_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+_SIGNIN_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _SIGNIN_CODE_VALUE = (
     r"(?:[A-Z]{4}-[A-Z]{4}|(?=[A-Z0-9-]*\d)[A-Z0-9]{4,}(?:-[A-Z0-9]{4,})?)"
 )
@@ -1640,10 +1640,12 @@ class CliSignInManager:
             _signin_safe_text(session.get("message") or ""), session
         )
         deadline = session.get("_deadline")
-        if isinstance(deadline, (int, float)) and session.get("state") in {
-            "starting", "running", "waiting"
-        }:
-            public["expiresIn"] = max(0, math.ceil(deadline - time.monotonic()))
+        if session.get("state") in {"starting", "running", "waiting"}:
+            public["expiresIn"] = (
+                max(0, math.ceil(deadline - time.monotonic()))
+                if isinstance(deadline, (int, float))
+                else SIGNIN_TIMEOUT_SECONDS
+            )
         else:
             public["expiresIn"] = 0
         public["needsCode"] = bool(session.get("needsCode"))
@@ -1747,7 +1749,7 @@ class CliSignInManager:
             "needsCode": False,
             "codeSubmitted": False,
             "cancelled": False,
-            "_deadline": time.monotonic() + SIGNIN_TIMEOUT_SECONDS,
+            "_deadline": None,
         }
         with self._lock:
             previous = self._sessions.get(provider)
@@ -1789,7 +1791,11 @@ class CliSignInManager:
             )
             ambient_credential = ambient_root / credential_name
             try:
-                if credential_path.exists() and ambient_credential.exists() and                         credential_path.samefile(ambient_credential):
+                if (
+                    credential_path.exists()
+                    and ambient_credential.exists()
+                    and credential_path.samefile(ambient_credential)
+                ):
                     raise ValueError("sign-in credential path is the user's own sign-in")
             except OSError:
                 pass
@@ -1844,6 +1850,7 @@ class CliSignInManager:
                 return self._public(session)
             session["_process"] = process
             session["state"] = "running"
+            session["_deadline"] = time.monotonic() + SIGNIN_TIMEOUT_SECONDS
             timer = threading.Timer(
                 SIGNIN_TIMEOUT_SECONDS,
                 self._timeout_session,
@@ -1970,9 +1977,11 @@ class CliSignInManager:
                 session["state"] = "done"
             else:
                 session["state"] = "failed"
+                reason = _signin_safe_text(
+                    _redact_submitted_code(last_line, session), limit=200
+                )
                 reason = _redact_submitted_code(
-                    _redact_signin_codes(_signin_safe_text(last_line), known_code),
-                    session,
+                    _redact_signin_codes(reason, known_code), session
                 )
                 session["error"] = (
                     f"{self.PROVIDERS[provider][0]} sign-in exited with status "
