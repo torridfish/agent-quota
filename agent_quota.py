@@ -1657,6 +1657,7 @@ _AUTH_HINTS = (
 # hint above (e.g. a "404" caused by an API shape change, not credentials).
 _NET_HINTS = (
     "endpoint unavailable",
+    "could not reach",
     # Gemini: a CLI safety check, not a credential problem ("token" above).
     "reported token use",
 )
@@ -2304,6 +2305,7 @@ STATE_SCHEMA_VERSION = 1
 # on every provider never adding a secret, so the contract names its fields.
 _EXPORTED_IDENTITY_FIELDS = (
     "plan",
+    "api_plan",
     "team_name",
     "organization_id",
     "organization_billing_type",
