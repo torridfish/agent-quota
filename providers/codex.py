@@ -190,7 +190,9 @@ def _exchange_refresh_token(
                 f"Codex token refresh failed (HTTP {code}): the refresh token "
                 "was rejected. Sign in again with the CLI."
             )
-        raise CodexRefreshTransient(f"Codex token refresh failed (HTTP {code})")
+        raise CodexRefreshTransient(
+            f"Codex token refresh endpoint unavailable (HTTP {code})"
+        )
     try:
         payload = response.json()
     except Exception:
@@ -381,7 +383,7 @@ def _refresh_account(
             )
         except CodexRefreshTransient as error:
             if attempts >= ACCOUNTS_REQUEST_ATTEMPTS - 1:
-                raise _FatalAccountError(str(error)) from None
+                raise _SafeError(str(error)) from None
             attempts += 1
             _sleep_within_budget(deadline, attempts)
             continue
@@ -637,15 +639,22 @@ def _identity(
     identity = _extract_codex_identity(usage_data, {})
     configured_title = str(account.get("title") or "").strip()
     digest = _account_digest(account, auth)
+    api_plan = str(identity.get("plan") or "").strip()
+    identity["api_plan"] = api_plan
     identity["workspace_id"] = workspace_id
     identity["account_title"] = configured_title
     identity["credential_digest"] = digest
-    identity["key_fingerprint"] = digest
+    identity["key_fingerprint"] = str(
+        account.get("id") or account.get("card_id") or workspace_id or ""
+    )
     identity["source"] = "codex-home"
     identity["account"] = not account.get("ambient")
-    identity.setdefault("plan", "")
     if configured_title:
         identity["plan"] = configured_title
+    elif api_plan:
+        identity["plan"] = format_plan_value(api_plan)
+    else:
+        identity["plan"] = ""
     return identity
 
 
@@ -663,7 +672,9 @@ def _failed_identity(
             "workspace_id": workspace_id,
             "account_title": configured_title,
             "credential_digest": digest,
-            "key_fingerprint": digest,
+            "key_fingerprint": str(
+                account.get("id") or account.get("card_id") or workspace_id or ""
+            ),
             "source": "codex-home",
             "account": not account.get("ambient"),
         }
@@ -859,6 +870,7 @@ def _clean_account_caches(accounts: list[dict], titles: list[str], workspace_ids
         _account_cache_name(account, title, workspace_id)
         for account, title, workspace_id in zip(accounts, titles, workspace_ids)
     }
+    keep.add(codex_accounts.ambient_cache_name())
     try:
         for pattern in ("codex-home-*.json", "codex-home-*.updating"):
             for path in common.CACHE_DIR.glob(pattern):
@@ -1015,7 +1027,11 @@ def get_codex_account_usages(accounts: list[dict]) -> list[dict]:
 def load_codex_accounts(
     config_path=None, *, homes_dir: Path | None = None, fallback_to_browser: bool = True
 ) -> list[dict]:
-    """Codex accounts from codex-homes, or the user's own ``~/.codex`` fallback."""
+    """Codex accounts from codex-homes, or the user's own ``~/.codex`` fallback.
+
+    Saved directories replace the ambient fallback whenever any exist; the
+    ambient fallback is read-only and never refreshed or written.
+    """
     if config_path is not None and homes_dir is None:
         if str(config_path).endswith(".conf"):
             legacy = Path(config_path)
@@ -1026,17 +1042,14 @@ def load_codex_accounts(
         accounts = load_saved_accounts(homes_dir)
     else:
         accounts = load_saved_accounts()
-    if not fallback_to_browser:
+    if not fallback_to_browser or accounts:
         return accounts
     ambient_dir = codex_accounts.ambient_dir_default()
-    ambient_has_login = (ambient_dir / "auth.json").is_file()
-    if accounts and not ambient_has_login:
-        return accounts
     ambient = {
         "id": "cli",
         "card_id": "cli",
-        "title": "Codex CLI" if accounts else "",
-        "index": len(accounts) + 1,
+        "title": "",
+        "index": 1,
         "home": str(ambient_dir),
         "path": str(ambient_dir),
         "source": "cli",
@@ -1211,7 +1224,10 @@ def adapt_codex(raw: dict) -> list[Metric]:
         )
     credit = codex_credit_metric(raw)
     identity = extract_codex_identity(raw)
-    plan = str(identity.get("plan") or raw.get("plan_type") or "").strip().lower()
+    api_plan = identity.get("api_plan")
+    if api_plan in (None, ""):
+        api_plan = identity.get("plan")
+    plan = str(api_plan or raw.get("plan_type") or "").strip().lower()
     if plan == "self_serve_business_usage_based":
         return [credit] if credit is not None else metrics
     if credit is not None and credit.pct is not None:
@@ -1221,15 +1237,18 @@ def adapt_codex(raw: dict) -> list[Metric]:
 
 def plan_codex(raw: dict) -> str:
     identity = raw.get("identity") or {}
-    value = identity.get("plan")
-    if identity.get("account") and value not in (None, ""):
-        return str(value)
+    value = identity.get("api_plan")
+    if value in (None, ""):
+        value = identity.get("plan")
     if value in (None, ""):
         session = raw.get("_session") or {}
         account = session.get("account") or {}
         value = raw.get("plan_type") or account.get("planType")
     if identity.get("account_kind") == "personal":
         value = identity.get("account_plan") or value
+    account_title = str(identity.get("account_title") or "").strip()
+    if identity.get("account") and account_title:
+        return account_title
     if str(value or "").strip().lower() in {
         "team",
         "self_serve_business_prolite",
