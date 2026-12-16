@@ -825,7 +825,7 @@ def _fetch_codex_account_usages_uncached(
         remaining = max(0.0, deadline_at - time.monotonic())
         if fetch.done.wait(remaining) and fetch.outcome is not None:
             outcomes[index] = fetch.outcome
-    _ACTIVE_REFRESHES.wait(ACCOUNTS_REFRESH_GRACE_SECONDS)
+    tracker.wait(ACCOUNTS_REFRESH_GRACE_SECONDS)
 
     usages: list[dict] = []
     for index, (account, title, workspace_id) in enumerate(entries):
