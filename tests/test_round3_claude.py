@@ -2,6 +2,7 @@
 
 import json
 import os
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -240,6 +241,70 @@ class ClaudeRound3Tests(unittest.TestCase):
             out = claude._fetch_session_usages_uncached(accounts)
         self.assertEqual(out[0]["identity"]["plan"], "Max")
         self.assertEqual(out[0]["identity"]["workspace_id"], "")
+
+    def test_in_flight_credential_change_refetches_and_discards_stale_generation(self) -> None:
+        created = claude_accounts.create_claude_account("Work")
+        home = Path(created["home"])
+        _write_claude_creds(
+            home,
+            accessToken="generation-n-access",
+            refreshToken="generation-n-refresh",
+            expiresAt=int(time.time() * 1000) + 3600_000,
+        )
+        accounts = claude_accounts.load_saved_accounts(claude_accounts.CLAUDE_HOMES_DIR)
+        initial_digest = claude_accounts.read_credentials(home)["_digest"]
+        first_started = threading.Event()
+        release_first = threading.Event()
+        seen_headers: list[str] = []
+
+        class SlowSession:
+            def get(self, url, headers=None, timeout=None):
+                auth = headers["Authorization"]
+                seen_headers.append(auth)
+                if auth == "Bearer generation-n-access":
+                    first_started.set()
+                    if not release_first.wait(5):
+                        raise AssertionError("timed out waiting to release the first response")
+                    return FakeResponse(200, {"five_hour": {"utilization": 11}})
+                if auth == "Bearer generation-n-access-2":
+                    return FakeResponse(200, {"five_hour": {"utilization": 22}})
+                return FakeResponse(500)
+
+        result: dict[str, object] = {}
+
+        def run() -> None:
+            result["out"] = claude._get_session_usages(accounts)
+
+        with mock.patch.object(claude.requests, "Session", lambda: SlowSession()):
+            thread = threading.Thread(target=run)
+            thread.start()
+            self.assertTrue(first_started.wait(5))
+            _write_claude_creds(
+                home,
+                accessToken="generation-n-access-2",
+                refreshToken="generation-n-refresh-2",
+                expiresAt=int(time.time() * 1000) + 3600_000,
+            )
+            live_digest = claude_accounts.read_credentials(home)["_digest"]
+            self.assertNotEqual(live_digest, initial_digest)
+            release_first.set()
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+        out = result["out"]
+        self.assertNotIn("_error", out[0])
+        self.assertEqual(out[0]["five_hour"]["utilization"], 22)
+        self.assertEqual(out[0]["identity"]["credential_digest"], live_digest)
+        self.assertNotEqual(out[0]["identity"]["credential_digest"], initial_digest)
+        self.assertEqual(seen_headers, [
+            "Bearer generation-n-access",
+            "Bearer generation-n-access-2",
+        ])
+        cache_files = list(common.CACHE_DIR.glob("claude-home-*.json"))
+        self.assertEqual(len(cache_files), 1)
+        cached = json.loads(cache_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(cached[0]["five_hour"]["utilization"], 22)
+        self.assertEqual(cached[0]["identity"]["credential_digest"], live_digest)
+        self.assertNotIn('"utilization": 11', cache_files[0].read_text(encoding="utf-8"))
 
     def test_cache_events_and_orphan_cache_cleanup(self) -> None:
         created = claude_accounts.create_claude_account("Work")

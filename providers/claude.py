@@ -1012,11 +1012,14 @@ def _clean_account_caches(accounts: list[dict], titles: list[str], workspace_ids
 
 
 def _get_session_usages(accounts: list[dict]) -> list[dict]:
-    """Fetch all accounts, caching each directory under its own key.
+    """Fetch all accounts, caching each directory under a stable name.
 
-    The cache key includes the account directory id and credential digest, so
-    two directories never share a cache entry and a changed credential
-    (re-sign-in or token rotation) invalidates that account immediately.
+    The cache name is built from the workspace id, display title and config
+    directory path, not the credential.  A cached item is accepted only when
+    its identity matches the configured title, immutable workspace id and the
+    exact digest of the current credential file.  A mismatch, including a
+    credential replaced while a request is in flight, forces a ``ttl=0``
+    refetch and the stale generation is never served.
     """
     deadline_seconds = _account_deadline()
     deadline_at = time.monotonic() + deadline_seconds
@@ -1030,28 +1033,20 @@ def _get_session_usages(accounts: list[dict]) -> list[dict]:
     def fetch_one(index: int) -> None:
         account, title, workspace_id = entries[index]
         cache_name = _account_cache_name(account, title, workspace_id)
-        planned = _cache_identity(account, title, workspace_id)
-        fetched_identity: list[dict[str, str]] = []
 
         def fetch() -> list[dict]:
-            data = _fetch_session_usages_uncached(
+            return _fetch_session_usages_uncached(
                 [account],
                 deadline_at=deadline_at,
                 deadline_seconds=deadline_seconds,
             )
-            fetched_identity[:] = [
-                {
-                    "workspaceId": str((item.get("identity") or {}).get("workspace_id") or ""),
-                    "title": str(
-                        (item.get("identity") or {}).get("account_title")
-                        if "account_title" in (item.get("identity") or {})
-                        else (item.get("identity") or {}).get("plan") or ""
-                    ),
-                    "digest": str((item.get("identity") or {}).get("credential_digest") or ""),
-                }
-                for item in data
-            ]
-            return data
+
+        def matches_current(data: object) -> bool:
+            current = _cache_identity(account, title, workspace_id)
+            return _cache_matches(
+                [data[0]] if isinstance(data, list) and data else [],
+                [(current["title"], current["workspaceId"], current["digest"])],
+            )
 
         try:
             data = get_cached_or_fetch(
@@ -1061,8 +1056,7 @@ def _get_session_usages(accounts: list[dict]) -> list[dict]:
                 ttl_for=_ttl_for,
                 wait_timeout=max(0.0, wait_until - time.monotonic()),
             )
-            expected = fetched_identity[0] if fetched_identity else planned
-            if not _cache_matches([data[0]] if data else [], [(expected["title"], expected["workspaceId"], expected["digest"])]):
+            if not matches_current(data):
                 data = get_cached_or_fetch(
                     cache_name,
                     fetch,
@@ -1071,6 +1065,8 @@ def _get_session_usages(accounts: list[dict]) -> list[dict]:
                     policy_ttl=CACHE_TTL,
                     wait_timeout=max(0.0, wait_until - time.monotonic()),
                 )
+                if not matches_current(data):
+                    data = []
             if isinstance(data, list) and data:
                 item = data[0]
                 events = common.take_cache_events()
