@@ -1640,6 +1640,7 @@ class CliSignInManager:
         self.secrets = secrets_store
         self._lock = threading.RLock()
         self._sessions: dict[str, dict] = {}
+        self._retired_sessions: dict[tuple[str, str], list[dict]] = {}
 
     def _public(self, session: dict) -> dict:
         submitted = str(session.get("_submitted_code") or "")
@@ -1701,6 +1702,33 @@ class CliSignInManager:
         env[var] = str(home)
         return env
 
+    def _remember_retired_session_locked(self, provider: str, session: dict) -> None:
+        process = session.get("_process")
+        if process is None:
+            return
+        try:
+            if process.poll() is not None:
+                return
+        except Exception:
+            pass
+        account_id = str(session.get("accountId") or "")
+        if not account_id:
+            return
+        key = (provider, account_id)
+        retired = self._retired_sessions.setdefault(key, [])
+        if session not in retired:
+            retired.append(session)
+
+    def _forget_retired_session_locked(self, provider: str, session: dict) -> None:
+        account_id = str(session.get("accountId") or "")
+        key = (provider, account_id)
+        retired = self._retired_sessions.get(key)
+        if not retired:
+            return
+        self._retired_sessions[key] = [item for item in retired if item is not session]
+        if not self._retired_sessions[key]:
+            self._retired_sessions.pop(key, None)
+
     def _cancel_session_locked(self, session: dict) -> None:
         timer = session.get("_timer")
         if timer is not None:
@@ -1708,6 +1736,7 @@ class CliSignInManager:
                 timer.cancel()
             except Exception:
                 pass
+        already_cancelled = bool(session.get("cancelled"))
         known_code = str(session.get("code") or "")
         session["cancelled"] = True
         session["url"] = ""
@@ -1724,7 +1753,7 @@ class CliSignInManager:
         if session.get("state") not in {"done", "failed", "cancelled"}:
             session["state"] = "cancelled"
         process = session.get("_process")
-        if process is not None:
+        if process is not None and not already_cancelled:
             self._terminate_process(process)
             self._close_process_stdin(process)
 
@@ -1782,6 +1811,7 @@ class CliSignInManager:
             previous = self._sessions.get(provider)
             if previous is not None:
                 self._cancel_session_locked(previous)
+                self._remember_retired_session_locked(provider, previous)
             self._sessions[provider] = session
 
         try:
@@ -2014,6 +2044,7 @@ class CliSignInManager:
                     f"{self.PROVIDERS[provider][0]} sign-in exited with status "
                     f"{returncode}" + (f": {reason}" if reason else "")
                 )
+            self._forget_retired_session_locked(provider, session)
 
     @staticmethod
     def _terminate_process(process: object) -> None:
@@ -2107,19 +2138,39 @@ class CliSignInManager:
             return self._public(session)
 
     def cancel_all(self) -> None:
-        for provider in list(self._sessions):
-            self.cancel(provider)
+        with self._lock:
+            current = [
+                (provider, str(session.get("accountId") or ""))
+                for provider, session in self._sessions.items()
+            ]
+            retired = list(self._retired_sessions)
+        for provider, account_id in current + retired:
+            if account_id:
+                self.cancel_account_and_wait(provider, account_id)
+            else:
+                self.cancel(provider)
 
     def cancel_account_and_wait(self, provider: str, account_id: str) -> None:
-        """Stop a removed account's CLI and wait before its directory is deleted."""
+        """Stop all CLI sessions for an account before its directory is deleted."""
+        key = (provider, account_id)
         with self._lock:
-            session = self._sessions.get(provider)
-            if not session or str(session.get("accountId") or "") != account_id:
-                return
-            self._cancel_session_locked(session)
-            process = session.get("_process")
-            reader = session.get("_thread")
-        if process is not None:
+            sessions = list(self._retired_sessions.get(key, []))
+            current = self._sessions.get(provider)
+            if current is not None and str(current.get("accountId") or "") == account_id:
+                sessions.append(current)
+            unique_sessions = []
+            seen: set[int] = set()
+            for session in sessions:
+                if id(session) not in seen:
+                    seen.add(id(session))
+                    unique_sessions.append(session)
+                    self._cancel_session_locked(session)
+            processes = [session.get("_process") for session in unique_sessions]
+            readers = [session.get("_thread") for session in unique_sessions]
+
+        for process in processes:
+            if process is None:
+                continue
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -2130,7 +2181,7 @@ class CliSignInManager:
                 try:
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    raise RuntimeError(
+                    raise ValueError(
                         "the CLI sign-in process did not stop; account removal was cancelled"
                     ) from None
             except Exception:
@@ -2138,18 +2189,21 @@ class CliSignInManager:
                 try:
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    raise RuntimeError(
+                    raise ValueError(
                         "the CLI sign-in process did not stop; account removal was cancelled"
                     ) from None
             if process.poll() is None:
-                raise RuntimeError(
+                raise ValueError(
                     "the CLI sign-in process is still running; account removal was cancelled"
                 )
-        if reader is not None and reader is not threading.current_thread():
-            reader.join(timeout=2)
+        for reader in readers:
+            if reader is not None and reader is not threading.current_thread():
+                reader.join(timeout=2)
+        with self._lock:
+            self._retired_sessions.pop(key, None)
 
     def cancel_if_removed(self, provider: str, accounts: list[dict]) -> None:
-        """Cancel an active sign-in whose account was removed from the list."""
+        """Cancel active and replaced sign-ins for accounts removed from the list."""
         passed = {
             str(account.get("workspaceId") or "")
             for account in accounts
@@ -2174,11 +2228,13 @@ class CliSignInManager:
                 live.add(account_id)
                 live.add(card_id)
         with self._lock:
+            tracked = set(self._retired_sessions)
             session = self._sessions.get(provider)
-            if not session:
-                return
-            if str(session.get("accountId") or "") not in live:
-                self.cancel(provider)
+            if session is not None:
+                tracked.add((provider, str(session.get("accountId") or "")))
+        for tracked_provider, account_id in tracked:
+            if tracked_provider == provider and account_id and account_id not in live:
+                self.cancel_account_and_wait(provider, account_id)
 
 
 class App:

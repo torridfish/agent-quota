@@ -3690,6 +3690,22 @@ class SettingsErrorHttpTests(unittest.TestCase):
         self.assertEqual(status, 500)
         self.assertIs(payload["persisted"], False)
 
+    def test_account_removal_wait_failure_is_returned_to_the_page(self) -> None:
+        app = mock.Mock()
+        app.secrets.set_claude_accounts.side_effect = (
+            lambda entries, expected, before_remove: before_remove({"id": "remove-me"})
+        )
+        app.signins.cancel_account_and_wait.side_effect = ValueError(
+            "the CLI sign-in process did not stop; account removal was cancelled"
+        )
+        status, payload = self.post(
+            app,
+            "/api/claude-accounts",
+            {"accounts": [], "expected": [{"index": 1, "title": "Work"}]},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("account removal was cancelled", payload["error"])
+
     def test_credential_error_is_a_500_that_does_not_claim_dconf(self) -> None:
         app = mock.Mock()
         app.secrets.set.side_effect = server.CredentialFileError("/x/zai.conf could not be read: nope")
@@ -5346,3 +5362,57 @@ class CliSignInRound9Tests(unittest.TestCase):
                     self.assertEqual(updated, [])
                     self.assertFalse(home.exists())
                     self.assertEqual(manager.state(provider)["state"], "cancelled")
+
+    def test_removing_replaced_signin_waits_for_the_old_process(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            store = self._store(root / "config")
+            manager = server.CliSignInManager(store)
+            for provider in ("claude", "codex"):
+                saved = (
+                    store.set_claude_accounts([{"title": "Old"}, {"title": "Current"}], [])
+                    if provider == "claude"
+                    else store.set_codex_accounts([{"title": "Old"}, {"title": "Current"}], [])
+                )
+                old_id = saved[0]["workspaceId"]
+                current_id = saved[1]["workspaceId"]
+                homes = store._claude_homes_dir() if provider == "claude" else store._codex_homes_dir()
+                old_home = homes / old_id
+                cli = "claude" if provider == "claude" else "codex"
+                env_var = "CLAUDE_CONFIG_DIR" if provider == "claude" else "CODEX_HOME"
+                credential = ".credentials.json" if provider == "claude" else "auth.json"
+                script = bin_dir / cli
+                script.write_text(
+                    "#!/bin/sh\n"
+                    f"trap '/bin/sleep 1; mkdir -p \"${env_var}\"; printf late > \"${env_var}/{credential}\"; exit 0' TERM\n"
+                    "echo ready\n"
+                    "while :; do /bin/sleep 0.05; done\n",
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+                try:
+                    with mock.patch.dict(os.environ, {
+                        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    }):
+                        old_state = manager.start(provider, account_id=old_id)
+                        self.assertIn(old_state["state"], {"running", "waiting"})
+                        current_state = manager.start(provider, account_id=current_id)
+                        self.assertIn(current_state["state"], {"running", "waiting"})
+                        self.assertTrue(old_home.exists())
+                        keep = [{"index": 2, "title": "Current", "workspaceId": current_id}]
+                        before_remove = lambda account, provider_id=provider: manager.cancel_account_and_wait(
+                            provider_id, str(account.get("id") or "")
+                        )
+                        updated = (
+                            store.set_claude_accounts(keep, saved, before_remove=before_remove)
+                            if provider == "claude"
+                            else store.set_codex_accounts(keep, saved, before_remove=before_remove)
+                        )
+                        self.assertEqual([account["workspaceId"] for account in updated], [current_id])
+                        self.assertFalse(old_home.exists())
+                        time.sleep(0.1)
+                        self.assertFalse(old_home.exists())
+                finally:
+                    manager.cancel_all()
