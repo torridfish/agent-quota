@@ -59,6 +59,7 @@ OAUTH_CLIENT_ID = os.environ.get(
     "CLAUDE_CODE_OAUTH_CLIENT_ID", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 )
 CLAUDE_REFRESH_ATTEMPTS = 3
+CLAUDE_REFRESH_GRACE_SECONDS = 2.0
 
 CACHE_TTL = 120
 ERROR_TTL = 15
@@ -1101,6 +1102,9 @@ def _get_session_usages(accounts: list[dict]) -> list[dict]:
         thread.start()
     for thread in threads:
         thread.join(timeout=max(0.0, deadline_at - time.monotonic()))
+    # Let a refresh that started before its reserve finish persisting its
+    # single-use token rotation before a one-shot caller exits.
+    _ACTIVE_REFRESHES.wait(CLAUDE_REFRESH_GRACE_SECONDS)
     usages: list[dict] = []
     for index, (account, title, workspace_id) in enumerate(entries):
         result = results[index]
