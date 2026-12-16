@@ -1641,6 +1641,7 @@ class CliSignInManager:
         self._lock = threading.RLock()
         self._sessions: dict[str, dict] = {}
         self._retired_sessions: dict[tuple[str, str], list[dict]] = {}
+        self._shutdown_errors: list[str] = []
 
     def _public(self, session: dict) -> dict:
         submitted = str(session.get("_submitted_code") or "")
@@ -2044,6 +2045,26 @@ class CliSignInManager:
                     f"{self.PROVIDERS[provider][0]} sign-in exited with status "
                     f"{returncode}" + (f": {reason}" if reason else "")
                 )
+            try:
+                still_running = process.poll() is None
+            except Exception:
+                still_running = True
+            if still_running:
+                reaper = threading.Thread(
+                    target=self._wait_for_retired_process,
+                    args=(provider, session, process),
+                    daemon=True,
+                )
+                reaper.start()
+            else:
+                self._forget_retired_session_locked(provider, session)
+
+    def _wait_for_retired_process(self, provider: str, session: dict, process) -> None:
+        try:
+            process.wait()
+        except Exception:
+            return
+        with self._lock:
             self._forget_retired_session_locked(provider, session)
 
     @staticmethod
@@ -2144,11 +2165,18 @@ class CliSignInManager:
                 for provider, session in self._sessions.items()
             ]
             retired = list(self._retired_sessions)
+        failures = []
         for provider, account_id in current + retired:
-            if account_id:
-                self.cancel_account_and_wait(provider, account_id)
-            else:
-                self.cancel(provider)
+            try:
+                if account_id:
+                    self.cancel_account_and_wait(provider, account_id)
+                else:
+                    self.cancel(provider)
+            except ValueError as error:
+                failures.append(str(error))
+            except Exception:
+                failures.append("could not stop a CLI sign-in process")
+        self._shutdown_errors.extend(failures)
 
     def cancel_account_and_wait(self, provider: str, account_id: str) -> None:
         """Stop all CLI sessions for an account before its directory is deleted."""

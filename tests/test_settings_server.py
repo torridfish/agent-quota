@@ -5370,6 +5370,10 @@ class CliSignInRound9Tests(unittest.TestCase):
             bin_dir.mkdir()
             store = self._store(root / "config")
             manager = server.CliSignInManager(store)
+            app = mock.Mock()
+            app.secrets = store
+            app.signins = manager
+
             for provider in ("claude", "codex"):
                 saved = (
                     store.set_claude_accounts([{"title": "Old"}, {"title": "Current"}], [])
@@ -5401,18 +5405,86 @@ class CliSignInRound9Tests(unittest.TestCase):
                         current_state = manager.start(provider, account_id=current_id)
                         self.assertIn(current_state["state"], {"running", "waiting"})
                         self.assertTrue(old_home.exists())
-                        keep = [{"index": 2, "title": "Current", "workspaceId": current_id}]
-                        before_remove = lambda account, provider_id=provider: manager.cancel_account_and_wait(
-                            provider_id, str(account.get("id") or "")
+                        keep = [{
+                            "index": 2,
+                            "title": "Current",
+                            "workspaceId": current_id,
+                        }]
+                        started_at = time.monotonic()
+                        status, payload = SettingsBatchHttpTests().post(
+                            app,
+                            f"/api/{provider}-accounts",
+                            {"accounts": keep, "expected": saved},
                         )
-                        updated = (
-                            store.set_claude_accounts(keep, saved, before_remove=before_remove)
-                            if provider == "claude"
-                            else store.set_codex_accounts(keep, saved, before_remove=before_remove)
-                        )
-                        self.assertEqual([account["workspaceId"] for account in updated], [current_id])
-                        self.assertFalse(old_home.exists())
-                        time.sleep(0.1)
+                        elapsed = time.monotonic() - started_at
+                        self.assertEqual(status, 200, payload)
+                        self.assertGreaterEqual(elapsed, 0.3)
+                        self.assertEqual(payload["accounts"][0]["workspaceId"], current_id)
+                        deadline = time.monotonic() + 1.3
+                        while time.monotonic() < deadline and old_home.exists():
+                            time.sleep(0.02)
                         self.assertFalse(old_home.exists())
                 finally:
                     manager.cancel_all()
+
+
+class CliSignInRound10Tests(unittest.TestCase):
+    def _store(self, directory: Path) -> "server.SecretStore":
+        return server.SecretStore(
+            [{"id": "claude", "title": "Claude"}, {"id": "codex", "title": "Codex"}],
+            directory,
+        )
+
+    class StuckProcess:
+        def __init__(self):
+            self.stdin = io.StringIO()
+            self.terminated = False
+            self.killed = False
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            raise server.subprocess.TimeoutExpired("cli", timeout)
+
+    def test_cancel_account_wait_raises_value_error_if_child_does_not_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = server.CliSignInManager(self._store(Path(tmp) / "config"))
+            process = self.StuckProcess()
+            manager._sessions["claude"] = {
+                "accountId": "stuck-account",
+                "state": "running",
+                "message": "",
+                "url": "",
+                "code": "",
+                "_process": process,
+            }
+            with self.assertRaisesRegex(ValueError, "account removal was cancelled"):
+                manager.cancel_account_and_wait("claude", "stuck-account")
+            self.assertTrue(process.terminated)
+            self.assertTrue(process.killed)
+
+    def test_cancel_all_continues_after_one_cli_fails_to_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = server.CliSignInManager(self._store(Path(tmp) / "config"))
+            manager._sessions = {
+                "claude": {"accountId": "claude-stuck"},
+                "codex": {"accountId": "codex-stop"},
+            }
+            calls = []
+
+            def stop(provider, account_id):
+                calls.append((provider, account_id))
+                if provider == "claude":
+                    raise ValueError("the CLI sign-in process did not stop")
+
+            with mock.patch.object(manager, "cancel_account_and_wait", side_effect=stop):
+                manager.cancel_all()
+            self.assertEqual(set(calls), {("claude", "claude-stuck"), ("codex", "codex-stop")})
+            self.assertEqual(manager._shutdown_errors, ["the CLI sign-in process did not stop"])
