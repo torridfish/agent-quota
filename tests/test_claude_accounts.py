@@ -20,15 +20,51 @@ from tests.isolated_home import IsolatedHome
 
 
 _HOME = IsolatedHome()
-setUpModule = _HOME.start
-tearDownModule = _HOME.stop
+def setUpModule() -> None:
+    _HOME.start()
 
 
 def _clear_cache():
-    if common.CACHE_DIR.exists():
-        for item in common.CACHE_DIR.iterdir():
+    try:
+        items = list(common.CACHE_DIR.iterdir())
+    except FileNotFoundError:
+        return
+    for item in items:
+        try:
             if item.is_file():
-                item.unlink()
+                item.unlink(missing_ok=True)
+        except FileNotFoundError:
+            # A short-lived worker may have completed cache cleanup after the
+            # directory snapshot was taken.
+            pass
+
+
+def _drain_account_workers(timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        with claude._ACCOUNT_FETCHES_LOCK:
+            fetches = list(claude._ACCOUNT_FETCHES.values())
+        for fetch in fetches:
+            if fetch.thread is not None:
+                fetch.thread.join(max(0.0, min(0.05, deadline - time.monotonic())))
+            else:
+                fetch.done.wait(max(0.0, min(0.05, deadline - time.monotonic())))
+        idle = claude._ACTIVE_REFRESHES.wait(
+            max(0.0, min(0.05, deadline - time.monotonic()))
+        )
+        with claude._ACCOUNT_FETCHES_LOCK:
+            pending = bool(claude._ACCOUNT_FETCHES)
+        if not pending and idle:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError("Claude account worker threads did not drain")
+
+
+def tearDownModule() -> None:
+    try:
+        _drain_account_workers()
+    finally:
+        _HOME.stop()
 
 
 def _write_creds(home: Path, **overrides):
@@ -43,6 +79,11 @@ def _write_creds(home: Path, **overrides):
     (home / ".credentials.json").write_text(
         json.dumps({"claudeAiOauth": oauth}), encoding="utf-8"
     )
+
+
+class ClaudeWorkerDrainTestCase(unittest.TestCase):
+    def tearDown(self) -> None:
+        _drain_account_workers()
 
 
 class FakeResponse:
@@ -65,7 +106,7 @@ class FakeSession:
         return self.script(url, headers)
 
 
-class ClaudeMigrationTests(unittest.TestCase):
+class ClaudeMigrationTests(ClaudeWorkerDrainTestCase):
     def test_legacy_conf_becomes_directories_with_old_card_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -126,7 +167,7 @@ class ClaudeMigrationTests(unittest.TestCase):
                 self.assertEqual(claude_accounts.workspace_ids(claude_accounts.load_saved_accounts())[0], old_id)
 
 
-class ClaudeStoreTests(unittest.TestCase):
+class ClaudeStoreTests(ClaudeWorkerDrainTestCase):
     def setUp(self) -> None:
         _clear_cache()
 
@@ -164,7 +205,7 @@ class ClaudeStoreTests(unittest.TestCase):
                 )
 
 
-class ClaudeFetchTests(unittest.TestCase):
+class ClaudeFetchTests(ClaudeWorkerDrainTestCase):
     def setUp(self) -> None:
         _clear_cache()
         import shutil
@@ -340,7 +381,7 @@ class ClaudeFetchTests(unittest.TestCase):
             self.assertNotEqual(changed["digest"], identity["digest"])
 
 
-class ClaudeLinkedCredentialDigestTests(unittest.TestCase):
+class ClaudeLinkedCredentialDigestTests(ClaudeWorkerDrainTestCase):
     def setUp(self) -> None:
         _clear_cache()
         import shutil
@@ -420,7 +461,7 @@ class ClaudeLinkedCredentialDigestTests(unittest.TestCase):
         self.assertEqual(failed[0]["identity"]["credential_digest"], "")
 
 
-class ClaudeStatusTests(unittest.TestCase):
+class ClaudeStatusTests(ClaudeWorkerDrainTestCase):
     def test_two_accounts_become_two_cards_and_failed_keeps_id(self) -> None:
         raw = [
             {"identity": {"plan": "Personal", "workspace_id": "fp1"}, "limits": [{"kind": "session", "percent": 10}]},
@@ -435,7 +476,7 @@ class ClaudeStatusTests(unittest.TestCase):
         self.assertEqual(statuses[1].state, "auth_err")
 
 
-class ClaudeCacheInvalidationTests(unittest.TestCase):
+class ClaudeCacheInvalidationTests(ClaudeWorkerDrainTestCase):
     def setUp(self) -> None:
         _clear_cache()
         import shutil
@@ -517,7 +558,7 @@ class ClaudeCacheInvalidationTests(unittest.TestCase):
         self.assertEqual(cache_files[0].stat().st_mode & 0o777, 0o600)
 
 
-class ClaudeWindowMergeTests(unittest.TestCase):
+class ClaudeWindowMergeTests(ClaudeWorkerDrainTestCase):
     def test_mixed_flat_and_scoped_windows_keep_primary_gauges(self) -> None:
         usage = {
             "five_hour": {"utilization": 10},
@@ -553,7 +594,7 @@ class ClaudeWindowMergeTests(unittest.TestCase):
         self.assertEqual([label for label, _ in mixed], ["5h"])
 
 
-class ClaudeSuccessfulResponseRedactionTests(unittest.TestCase):
+class ClaudeSuccessfulResponseRedactionTests(ClaudeWorkerDrainTestCase):
     def setUp(self) -> None:
         _clear_cache()
 
@@ -582,7 +623,7 @@ class ClaudeSuccessfulResponseRedactionTests(unittest.TestCase):
         self.assertNotIn("debug_token", out[0])
 
 
-class ClaudeAliasSecurityTests(unittest.TestCase):
+class ClaudeAliasSecurityTests(ClaudeWorkerDrainTestCase):
     def setUp(self) -> None:
         _clear_cache()
 
@@ -626,7 +667,7 @@ class ClaudeAliasSecurityTests(unittest.TestCase):
             self.assertFalse((ambient / "account.json").exists())
 
 
-class ClaudeRestoredRegressionTests(unittest.TestCase):
+class ClaudeRestoredRegressionTests(ClaudeWorkerDrainTestCase):
     def setUp(self) -> None:
         _clear_cache()
         import shutil
@@ -757,7 +798,14 @@ class ClaudeRestoredRegressionTests(unittest.TestCase):
         self.assertNotIn("k", claude._ACCOUNT_FETCHES)
 
 
-class ClaudeCommonCachePermissionTests(unittest.TestCase):
+class ClaudeCommonCachePermissionTests(ClaudeWorkerDrainTestCase):
+    def test_clear_cache_ignores_a_marker_removed_after_directory_scan(self) -> None:
+        common.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        marker = common.CACHE_DIR / "claude-home-racing.json"
+        marker.write_text("[]", encoding="utf-8")
+        with mock.patch.object(Path, "unlink", side_effect=FileNotFoundError):
+            _clear_cache()
+
     def test_rewriting_a_permissive_cache_makes_it_private(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp)

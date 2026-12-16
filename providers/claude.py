@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import threading
@@ -58,7 +59,6 @@ OAUTH_CLIENT_ID = os.environ.get(
     "CLAUDE_CODE_OAUTH_CLIENT_ID", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 )
 CLAUDE_REFRESH_ATTEMPTS = 3
-CLAUDE_REFRESH_GRACE_SECONDS = 2.0
 
 CACHE_TTL = 120
 ERROR_TTL = 15
@@ -204,11 +204,18 @@ def _exchange_refresh_token(
     rotated = payload.get("refresh_token")
     refresh = rotated.strip() if isinstance(rotated, str) and rotated.strip() else ""
     raw_lifetime = payload.get("expires_in", 28800)
-    if isinstance(raw_lifetime, bool) or not isinstance(raw_lifetime, (int, float)):
-        raise ClaudeAccountError("Claude token refresh returned an invalid lifetime")
-    lifetime = float(raw_lifetime)
-    if lifetime <= 0:
-        raise ClaudeAccountError("Claude token refresh returned an invalid lifetime")
+    try:
+        lifetime = float(raw_lifetime)
+        valid_lifetime = (
+            not isinstance(raw_lifetime, bool)
+            and math.isfinite(lifetime)
+            and lifetime > 0
+        )
+    except (TypeError, ValueError, OverflowError):
+        valid_lifetime = False
+        lifetime = 0.0
+    if not valid_lifetime:
+        lifetime = 28800.0
     return access.strip(), refresh, lifetime
 
 
@@ -969,8 +976,6 @@ def _fetch_session_usages_uncached(
         remaining = max(0.0, deadline_at - time.monotonic())
         if fetch.done.wait(remaining) and fetch.outcome is not None:
             outcomes[index] = fetch.outcome
-    _ACTIVE_REFRESHES.wait(CLAUDE_REFRESH_GRACE_SECONDS)
-
     usages: list[dict] = []
     for index, (account, title, workspace_id) in enumerate(entries):
         outcome = outcomes.get(index)
