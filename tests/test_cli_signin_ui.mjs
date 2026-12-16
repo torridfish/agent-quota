@@ -329,9 +329,11 @@ test('countdown updates through the actual DOM attribute and preserves code inpu
     inputNode.value = 'not submitted';
     document.activeElement = inputNode;
     let expiresIn = 901;
+    let messageNumber = 0;
     globalThis.fetch = async () => {
         expiresIn -= 1;
-        const next = {...waiting, expiresIn};
+        messageNumber += 1;
+        const next = {...waiting, expiresIn, message: `CLI prompt ${messageNumber}`};
         return {ok: true, json: async () => ({signIn: next, signIns: {claude: next}})};
     };
     const off = store.subscribe('cli-signin-countdown', () => {

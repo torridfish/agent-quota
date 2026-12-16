@@ -1976,6 +1976,10 @@ function cliSignInSignature(signIn) {
         return JSON.stringify(signIn ?? null);
     const copy = {...signIn};
     delete copy.expiresIn;
+    // CLI output diagnostics do not affect the visible sign-in controls. In
+    // particular, later prompt lines must not replace an input the user is
+    // still filling in.
+    delete copy.message;
     return JSON.stringify(copy);
 }
 
