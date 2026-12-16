@@ -4817,6 +4817,7 @@ class CliSignInRound3Tests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HOME": str(home), "PATH": "/usr/bin:/bin"}):
                 resolved = server._resolve_signin_cli("claude", manager.env_for("claude", str(root)))
                 self.assertEqual(resolved, str(script))
+                manager.secrets.set_claude_accounts([{"id": "acct-fallback"}], [])
                 state = manager.start("claude", account_id="acct-fallback")
                 self.assertEqual(state["state"], "waiting")
                 self.assertIn(str(script), state["command"])
@@ -4835,6 +4836,7 @@ class CliSignInRound3Tests(unittest.TestCase):
             with mock.patch.dict(os.environ, {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }), mock.patch.object(server, "SIGNIN_TIMEOUT_SECONDS", 0.3):
+                manager.secrets.set_claude_accounts([{"id": "acct-timeout"}], [])
                 state = manager.start("claude", account_id="acct-timeout")
                 self.assertEqual(state["state"], "running")
                 self.assertGreater(state["expiresIn"], 0)
@@ -4877,6 +4879,9 @@ class CliSignInRound5Tests(unittest.TestCase):
             directory,
         )
 
+    def _add_claude_account(self, manager, account_id):
+        manager.secrets.set_claude_accounts([{"id": account_id}], [])
+
     def test_cancel_during_start_terminates_the_spawned_process(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -4885,6 +4890,7 @@ class CliSignInRound5Tests(unittest.TestCase):
             entered = threading.Event()
             release = threading.Event()
             result = {}
+            self._add_claude_account(manager, "acct-race")
 
             def fake_popen(*args, **kwargs):
                 entered.set()
@@ -4922,6 +4928,7 @@ class CliSignInRound5Tests(unittest.TestCase):
             resolver_entered = threading.Event()
             release_resolver = threading.Event()
             real_popen = server.subprocess.Popen
+            self._add_claude_account(manager, "acct-double")
             count = 0
             count_lock = threading.Lock()
             script = root / "claude"
@@ -4985,6 +4992,7 @@ class CliSignInRound5Tests(unittest.TestCase):
             )
             script.chmod(0o755)
             manager = server.CliSignInManager(self._store(root / "config"))
+            self._add_claude_account(manager, "acct-manual")
             with mock.patch.dict(os.environ, {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }):
@@ -5016,10 +5024,16 @@ class CliSignInRound6Tests(unittest.TestCase):
             directory,
         )
 
+    def _add_claude_accounts(self, manager, *account_ids):
+        manager.secrets.set_claude_accounts(
+            [{"id": account_id} for account_id in account_ids], []
+        )
+
     def test_delayed_resolver_cannot_replace_newer_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             manager = server.CliSignInManager(self._store(root / "config"))
+            self._add_claude_accounts(manager, "acct-race")
             script = root / "claude"
             script.write_text("#!/bin/sh\nexec /bin/sleep 60\n", encoding="utf-8")
             script.chmod(0o755)
@@ -5116,6 +5130,7 @@ class CliSignInRound6Tests(unittest.TestCase):
             )
             script.chmod(0o755)
             manager = server.CliSignInManager(self._store(root / "config"))
+            self._add_claude_accounts(manager, "acct-echo")
             code = "ABCD-1234-ECHO"
             with mock.patch.dict(os.environ, {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -5144,6 +5159,9 @@ class CliSignInRound6Tests(unittest.TestCase):
             url = "https://claude.ai/oauth/authorize?unknown_secret=PRIVATE-URL-981"
             script = bin_dir / "claude"
             manager = server.CliSignInManager(self._store(root / "config"))
+            self._add_claude_accounts(
+                manager, "acct-exit-url", "acct-cancel-url", "acct-timeout-url"
+            )
 
             def make_script(lines: str):
                 script.write_text("#!/bin/sh\n" + lines, encoding="utf-8")
@@ -5191,6 +5209,9 @@ class CliSignInRound7Tests(unittest.TestCase):
             directory,
         )
 
+    def _add_claude_account(self, manager, account_id):
+        manager.secrets.set_claude_accounts([{"id": account_id}], [])
+
     def test_submitted_code_is_removed_before_diagnostic_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -5208,6 +5229,7 @@ class CliSignInRound7Tests(unittest.TestCase):
             )
             script.chmod(0o755)
             manager = server.CliSignInManager(self._store(root / "config"))
+            self._add_claude_account(manager, "acct-prefix")
             with mock.patch.dict(os.environ, {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }):
@@ -5242,6 +5264,7 @@ class CliSignInRound7Tests(unittest.TestCase):
             )
             script.chmod(0o755)
             manager = server.CliSignInManager(self._store(root / "config"))
+            self._add_claude_account(manager, "acct-uppercase")
             with mock.patch.dict(os.environ, {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }):
@@ -5253,3 +5276,73 @@ class CliSignInRound7Tests(unittest.TestCase):
                 cancelled = manager.cancel("claude")
             self.assertNotIn(url, json.dumps(cancelled))
             self.assertNotIn("UPPER-CASE-STATE", json.dumps(cancelled))
+
+
+class CliSignInRound9Tests(unittest.TestCase):
+    def _store(self, directory: Path) -> "server.SecretStore":
+        return server.SecretStore(
+            [{"id": "claude", "title": "Claude"}, {"id": "codex", "title": "Codex"}],
+            directory,
+        )
+
+    def test_start_for_removed_account_does_not_recreate_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = self._store(root / "config")
+            manager = server.CliSignInManager(store)
+            for provider in ("claude", "codex"):
+                homes = store._claude_homes_dir() if provider == "claude" else store._codex_homes_dir()
+                missing = "removed-account"
+                with mock.patch.object(server, "_resolve_signin_cli", return_value=None):
+                    state = manager.start(provider, account_id=missing)
+                self.assertEqual(state["state"], "failed")
+                self.assertIn("account not found", state["error"])
+                self.assertFalse((homes / missing).exists())
+
+    def test_removing_account_waits_for_cli_exit_before_deleting_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            store = self._store(root / "config")
+            manager = server.CliSignInManager(store)
+
+            for provider in ("claude", "codex"):
+                saved = (
+                    store.set_claude_accounts([{"title": "Remove me"}], [])
+                    if provider == "claude"
+                    else store.set_codex_accounts([{"title": "Remove me"}], [])
+                )
+                account_id = saved[0]["workspaceId"]
+                homes = store._claude_homes_dir() if provider == "claude" else store._codex_homes_dir()
+                home = homes / account_id
+                cli = "claude" if provider == "claude" else "codex"
+                env_var = "CLAUDE_CONFIG_DIR" if provider == "claude" else "CODEX_HOME"
+                script = bin_dir / cli
+                credential = ".credentials.json" if provider == "claude" else "auth.json"
+                script.write_text(
+                    "#!/bin/sh\n"
+                    f"trap 'mkdir -p \"${env_var}\"; printf live > \"${env_var}/{credential}\"; exit 0' TERM\n"
+                    "echo ready\n"
+                    "while :; do /bin/sleep 0.05; done\n",
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+                with mock.patch.dict(os.environ, {
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                }):
+                    state = manager.start(provider, account_id=account_id)
+                    self.assertIn(state["state"], {"running", "waiting"})
+                    self.assertTrue(home.is_dir())
+                    before_remove = lambda account, provider_id=provider: manager.cancel_account_and_wait(
+                        provider_id, str(account.get("id") or "")
+                    )
+                    expected = saved
+                    updated = (
+                        store.set_claude_accounts([], expected, before_remove=before_remove)
+                        if provider == "claude"
+                        else store.set_codex_accounts([], expected, before_remove=before_remove)
+                    )
+                    self.assertEqual(updated, [])
+                    self.assertFalse(home.exists())
+                    self.assertEqual(manager.state(provider)["state"], "cancelled")

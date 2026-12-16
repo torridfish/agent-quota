@@ -39,7 +39,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -73,7 +73,10 @@ from toml_edit import (  # noqa: E402
     toml_string,
     toml_value,
 )
-from cli_accounts import validate_owned_home as validate_owned_home  # noqa: E402
+from cli_accounts import (  # noqa: E402
+    valid_account_id as _valid_account_id,
+    validate_owned_home as validate_owned_home,
+)
 from claude_accounts import (  # noqa: E402
     ambient_dir_default as claude_ambient_dir,
     create_claude_account,
@@ -585,7 +588,13 @@ class SecretStore:
             ) from error
         return layout_claude_accounts(accounts)
 
-    def set_claude_accounts(self, entries: object, expected: object = None) -> list[dict]:
+    def set_claude_accounts(
+        self,
+        entries: object,
+        expected: object = None,
+        *,
+        before_remove: Callable[[dict], None] | None = None,
+    ) -> list[dict]:
         """Edit the Claude CLI config directory list under one lock.
 
         Each existing entry keeps its directory by ``index`` and changes only
@@ -599,7 +608,12 @@ class SecretStore:
         with WRITE_LOCK:
             ensure_private_dir(self.directory)
             try:
-                return update_claude_accounts(entries, expected, self._claude_path())
+                return update_claude_accounts(
+                    entries,
+                    expected,
+                    self._claude_path(),
+                    before_remove=before_remove,
+                )
             except SecretFileUnreadable as error:
                 raise CredentialFileError(str(error)) from error
 
@@ -621,7 +635,13 @@ class SecretStore:
             ) from error
         return codex_layout_accounts(accounts)
 
-    def set_codex_accounts(self, entries: object, expected: object = None) -> list[dict]:
+    def set_codex_accounts(
+        self,
+        entries: object,
+        expected: object = None,
+        *,
+        before_remove: Callable[[dict], None] | None = None,
+    ) -> list[dict]:
         """Edit the Codex CLI config directory list under one lock.
 
         Each existing entry keeps its directory by ``index`` and changes only
@@ -635,7 +655,12 @@ class SecretStore:
         with WRITE_LOCK:
             ensure_private_dir(self.directory)
             try:
-                return update_codex_accounts(entries, expected, self._codex_path())
+                return update_codex_accounts(
+                    entries,
+                    expected,
+                    self._codex_path(),
+                    before_remove=before_remove,
+                )
             except SecretFileUnreadable as error:
                 raise CredentialFileError(str(error)) from error
 
@@ -681,12 +706,12 @@ class SecretStore:
                             "path": str(account["path"]),
                             "title": str(account.get("title") or ""),
                         }
-                return creator(
-                    title,
-                    homes_dir=homes,
-                    account_id=wanted,
-                    legacy_conf=legacy,
-                )
+                if not _valid_account_id(wanted):
+                    raise ValueError("invalid account id")
+                candidate = homes / wanted
+                if candidate.is_symlink():
+                    validate_owned_home(homes, candidate)
+                raise ValueError("account not found; reload the account list")
             return creator(title, homes_dir=homes, legacy_conf=legacy)
 
     def zen_workspaces(self) -> list[dict]:
@@ -2085,6 +2110,44 @@ class CliSignInManager:
         for provider in list(self._sessions):
             self.cancel(provider)
 
+    def cancel_account_and_wait(self, provider: str, account_id: str) -> None:
+        """Stop a removed account's CLI and wait before its directory is deleted."""
+        with self._lock:
+            session = self._sessions.get(provider)
+            if not session or str(session.get("accountId") or "") != account_id:
+                return
+            self._cancel_session_locked(session)
+            process = session.get("_process")
+            reader = session.get("_thread")
+        if process is not None:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(
+                        "the CLI sign-in process did not stop; account removal was cancelled"
+                    ) from None
+            except Exception:
+                self._terminate_process(process)
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(
+                        "the CLI sign-in process did not stop; account removal was cancelled"
+                    ) from None
+            if process.poll() is None:
+                raise RuntimeError(
+                    "the CLI sign-in process is still running; account removal was cancelled"
+                )
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=2)
+
     def cancel_if_removed(self, provider: str, accounts: list[dict]) -> None:
         """Cancel an active sign-in whose account was removed from the list."""
         passed = {
@@ -2922,16 +2985,34 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"accounts": accounts})
                 return
             if route == "/api/claude-accounts":
+                before_remove = (
+                    lambda account: self.app.signins.cancel_account_and_wait(
+                        "claude", str(account.get("id") or "")
+                    )
+                    if hasattr(self.app, "signins")
+                    else None
+                )
                 accounts = self.app.secrets.set_claude_accounts(
-                    payload.get("accounts"), payload.get("expected")
+                    payload.get("accounts"),
+                    payload.get("expected"),
+                    before_remove=before_remove,
                 )
                 if hasattr(self.app, "signins"):
                     self.app.signins.cancel_if_removed("claude", accounts)
                 self._json(HTTPStatus.OK, {"accounts": accounts})
                 return
             if route == "/api/codex-accounts":
+                before_remove = (
+                    lambda account: self.app.signins.cancel_account_and_wait(
+                        "codex", str(account.get("id") or "")
+                    )
+                    if hasattr(self.app, "signins")
+                    else None
+                )
                 accounts = self.app.secrets.set_codex_accounts(
-                    payload.get("accounts"), payload.get("expected")
+                    payload.get("accounts"),
+                    payload.get("expected"),
+                    before_remove=before_remove,
                 )
                 if hasattr(self.app, "signins"):
                     self.app.signins.cancel_if_removed("codex", accounts)
