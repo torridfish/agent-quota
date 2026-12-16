@@ -254,11 +254,9 @@ Google documents this OAuth flow, but it does not publish `retrieveUserQuotaSumm
 
 The settings server exposes saved account titles and fingerprints at `GET/POST /api/gemini-accounts`. Refresh tokens and client secrets are write-only and are never returned by the API, CLI JSON, or state file.
 
-### Codex workspaces and seats
+### Codex plans and usage
 
-Standard-seat Codex reports its included 5-hour and 7-day windows. When workspace spend controls expose one, it also shows the monthly credit allowance used after included usage is exhausted. Legacy usage-based Codex seats have no included windows, so the workspace credit allowance replaces them. Both seat types use `Business (<workspace name>)` for the plan label.
-
-After Codex has loaded once, open **Providers → Codex → Displayed workspaces** in the browser settings page to choose which ChatGPT workspaces appear in the popup. Leaving every detected workspace selected preserves the default behaviour and automatically includes newly discovered workspaces.
+Standard-seat Codex reports its included 5-hour and 7-day windows. When workspace spend controls expose one, it also shows the monthly credit allowance used after included usage is exhausted. Legacy usage-based Codex seats have no included windows, so the workspace credit allowance replaces them. Both seat types use `Business (<workspace name>)` for the plan label. Each saved CLI directory is shown as its own account card. When no saved directories exist, the extension shows the read-only ambient account from `CODEX_HOME`, or `~/.codex` when that variable is unset.
 
 ### Codex accounts
 
@@ -272,7 +270,7 @@ The CLI writes `<dir>/auth.json`. agent-quota reads `tokens.access_token`, `toke
 
 On an expired or rejected token in a directory agent-quota owns, it exchanges the refresh token under the shared credential-file lock. The exchange runs before the fetch deadline reserve, so a one-shot run does not exit in the middle of a rotation, and two processes never exchange the same single-use refresh token twice. The new tokens are written back to `auth.json` only when the file still holds the snapshot that started the refresh (compare-and-swap), with private `0600` permissions and every other field preserved.
 
-The account that your own Codex CLI uses in `~/.codex` is read only. agent-quota reads its access token only, never refreshes it and never writes its files. If that token is expired or rejected, the card says to sign in again with the CLI.
+When `CODEX_HOME` is set in the user's shell, agent-quota reads that directory as the ambient Codex account. Otherwise it reads `~/.codex`. Ambient accounts are read only. agent-quota never refreshes or writes their files. If an ambient token is expired or rejected, the card says to sign in again with the CLI.
 
 **Adding and removing accounts.** **Providers → Codex** in the GNOME settings page adds a directory, starts `codex login` for it, and shows the CLI's browser URL or device code with copy and open controls. It does not embed a browser. Each directory becomes its own card, titled by you; the title is stored in the directory's private `account.json`. Removing an account removes its directory. `agent-quota setup` can also create an empty directory and prints the sign-in command.
 
@@ -288,9 +286,9 @@ Each Claude account is a directory owned by agent-quota under `~/.config/agent-q
 CLAUDE_CONFIG_DIR=~/.config/agent-quota/claude-homes/<id> claude auth login
 ```
 
-The CLI writes `<dir>/.credentials.json`. agent-quota reads the `claudeAiOauth` access token and calls `GET https://api.anthropic.com/api/oauth/usage` with the Claude Code OAuth beta header. The endpoint needs the `user:profile` scope; a sign-in that lacks it gets a message that tells you to sign in again with the CLI. The provider tolerates optional response fields: missing 5-hour or 7-day windows, scoped weekly `limits`, credits and extra usage are all optional. Claude Code itself refreshes the token in its directory; agent-quota reads `expiresAt` and does not attempt a separate refresh. An expired token shows a hint to sign in again with the CLI in that directory.
+The CLI writes `<dir>/.credentials.json`. agent-quota reads the `claudeAiOauth` access token and calls `GET https://api.anthropic.com/api/oauth/usage` with the Claude Code OAuth beta header. The endpoint needs the `user:profile` scope; a sign-in that lacks it gets a message that tells you to sign in again with the CLI. The provider tolerates optional response fields: missing 5-hour or 7-day windows, scoped weekly `limits`, credits and extra usage are all optional. For directories that agent-quota owns, it refreshes an expired or rejected access token at `https://platform.claude.com/v1/oauth/token`. It saves rotated credentials under the shared file lock after it verifies the account metadata and credential snapshot. An ambient account is read only and is never refreshed or written.
 
-The account that your own Claude CLI uses in `~/.claude` is read only. agent-quota never refreshes it and never writes it; an expired token says to sign in again with the CLI.
+When `CLAUDE_CONFIG_DIR` is set in the user's shell, agent-quota reads that directory as the ambient Claude account. Otherwise it reads `~/.claude`. If an ambient token is expired or rejected, the card says to sign in again with the CLI. For sign-in, the settings page searches the inherited `PATH` and common CLI install directories, including `~/.local/bin`, `/usr/local/bin`, npm, nvm, bun, volta, pnpm and fnm locations.
 
 **Adding and removing accounts.** **Providers → Claude** in the GNOME settings page adds a directory, starts `claude auth login` for it, and surfaces the CLI's browser URL or device code with copy and open controls. Each directory becomes its own card, titled by you. Removing an account removes its directory. `agent-quota setup` can also create an empty directory and prints the sign-in command.
 
