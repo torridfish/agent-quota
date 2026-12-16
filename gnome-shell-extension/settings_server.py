@@ -1328,7 +1328,9 @@ SIGNIN_ENV_REMOVE = frozenset({
     "OPENAI_PROJECT_ID",
     "CODEX_API_KEY",
 })
-_SIGNIN_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_SIGNIN_URL_RE = re.compile(
+    r"[a-z][a-z0-9+.-]*://[^\s<>\"']+", re.IGNORECASE
+)
 _SIGNIN_CODE_VALUE = (
     r"(?:[A-Z]{4}-[A-Z]{4}|(?=[A-Z0-9-]*\d)[A-Z0-9]{4,}(?:-[A-Z0-9]{4,})?)"
 )

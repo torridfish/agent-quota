@@ -5236,6 +5236,7 @@ class CliSignInRound7Tests(unittest.TestCase):
             script.write_text(
                 "#!/bin/sh\n"
                 f"echo '{url}'\n"
+                "echo 'ftp://user:password@example.com/credential-path'\n"
                 "exec /bin/sleep 20\n",
                 encoding="utf-8",
             )
@@ -5247,6 +5248,8 @@ class CliSignInRound7Tests(unittest.TestCase):
                 state = manager.start("claude", account_id="acct-uppercase")
                 self.assertEqual(state["url"], url)
                 self.assertNotIn(url, state["message"])
+                self.assertNotIn("ftp://", state["message"])
+                self.assertNotIn("password@example.com", state["message"])
                 cancelled = manager.cancel("claude")
             self.assertNotIn(url, json.dumps(cancelled))
             self.assertNotIn("UPPER-CASE-STATE", json.dumps(cancelled))
