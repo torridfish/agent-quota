@@ -86,9 +86,12 @@ export const api = {
     // `expected` is the list the page rendered, so the server can refuse a stale edit.
     goAccounts: (accounts, expected) => request('/api/go-accounts', {method: 'POST', body: {accounts, expected}}),
     claudeAccounts: (accounts, expected) => request('/api/claude-accounts', {method: 'POST', body: {accounts, expected}}),
-    // Same replace-all contract as goAccounts, for the Codex accounts in codex.conf.
+    // Same replace-all contract as goAccounts, for the Codex CLI config directories.
     codexAccounts: (accounts, expected) => request('/api/codex-accounts', {method: 'POST', body: {accounts, expected}}),
     geminiAccounts: (accounts, expected) => request('/api/gemini-accounts', {method: 'POST', body: {accounts, expected}}),
+    // Start, cancel or poll one official CLI sign-in in its own config directory.
+    cliSignIn: (provider, options = {}) =>
+        request('/api/cli-signin', {method: 'POST', body: {provider, ...options}}),
     zenWorkspaces: (workspaces, expected) => request('/api/zen-workspaces', {method: 'POST', body: {workspaces, expected}}),
     // Both Gemini labels at once; an empty value removes that label.
     geminiLabels: labels => request('/api/gemini-labels', {method: 'POST', body: {labels}}),

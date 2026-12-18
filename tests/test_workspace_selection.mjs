@@ -125,6 +125,24 @@ test('failed Codex statuses are always kept by the filter', () => {
     assert.deepEqual(filterCodexStatuses(statuses, ['a', 'b'], ['a']), statuses);
 });
 
+test('ambient Codex statuses survive saved workspace selections in both states', () => {
+    const statuses = [
+        {key: 'codex', state: 'ok', workspace_id: '', account: false, source: 'codex-home'},
+        {key: 'codex', state: 'ok', workspace_id: 'cli', account: false, source: 'codex-home'},
+        {key: 'codex', state: 'ok', workspace_id: 'ws-a', account: false},
+    ];
+    for (const selected of [[], ['ws-a'], ['cli']]) {
+        const filtered = filterCodexStatuses(statuses, ['ws-a'], selected);
+        assert.ok(filtered.includes(statuses[0]));
+        assert.ok(filtered.includes(statuses[1]));
+    }
+    // A stale remembered "cli" entry is not needed once the ambient status has
+    // the empty workspace id; browser workspace filtering is unchanged.
+    assert.deepEqual(
+        filterCodexStatuses([statuses[2]], ['ws-a'], ['ws-a']),
+        [statuses[2]]);
+});
+
 test('the toggle baseline is the displayed selection, also for stale-only ids', () => {
     // codex-workspaces=['old'] with remembered a, b displays both on.
     assert.deepEqual(effectiveWorkspaceIds(['a', 'b'], ['old']), ['a', 'b']);

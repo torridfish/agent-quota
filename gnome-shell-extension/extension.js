@@ -89,9 +89,9 @@ const PROVIDER_NAMES = {
     deepseek: 'DeepSeek',
     moonshot: 'Kimi',
 };
-// Providers whose cookie-auth backend still honours --browser.  OpenCode Go
-// migrated to the official API (opencode auth login) and ignores it.
-const BROWSER_PROVIDER_KEYS = new Set(['claude', 'codex', 'copilot', 'zen']);
+// Providers whose cookie-auth backend still honours --browser.  Claude and
+// Codex use per-account CLI config directories; OpenCode Go uses its API.
+const BROWSER_PROVIDER_KEYS = new Set(['copilot', 'zen']);
 
 function commandArgs(extensionDir) {
     // The installed extension bundles the Python backend. This keeps the
@@ -853,7 +853,8 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // the remembered list or the workspace selection.
         const fresh = statuses
             .filter(status => status.key === 'codex' && status.state === 'ok'
-                && status.workspace_id && status.account !== true)
+                && status.workspace_id && status.account !== true
+                && status.source !== 'codex-home')
             .map(status => ({
                 id: status.workspace_id,
                 label: [status.plan, status.user].filter(Boolean).join(' · ') || status.workspace_id,
@@ -861,7 +862,15 @@ class AgentQuotaIndicator extends PanelMenu.Button {
         // Merge rather than replace: a workspace whose fetch failed this cycle
         // has no workspace_id, so it must stay listed in the settings page.
         const current = this._settings.get_strv('codex-workspace-options');
-        const options = mergeWorkspaceOptions(current, fresh);
+        // Older builds remembered the ambient CLI card as the workspace "cli".
+        const cleaned = current.filter(entry => {
+            try {
+                return JSON.parse(entry)?.id !== 'cli';
+            } catch (_error) {
+                return entry !== 'cli';
+            }
+        });
+        const options = mergeWorkspaceOptions(cleaned, fresh);
         if (current.length !== options.length || current.some((value, index) => value !== options[index]))
             this._settings.set_strv('codex-workspace-options', options);
     }

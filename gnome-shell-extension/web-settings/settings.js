@@ -14,7 +14,7 @@ import {
     subscribe,
 } from './store.js';
 import {errorBox, h, uiIcon} from './ui.js';
-import {renderProviders} from './providers.js';
+import {renderProviders, setCliPollingEnabled, updateCliSignInCountdown, updateCliSignInPanel} from './providers.js';
 import {renderLayout} from './layout-editor.js';
 import {disposeAppearance, renderAppearance} from './appearance.js';
 
@@ -157,6 +157,7 @@ function wireNavigation() {
             slot.replaceWith(uiIcon(slot.dataset.icon, 'nav-icon'));
         item.addEventListener('click', () => {
             activeTab = item.dataset.tab;
+            setCliPollingEnabled(activeTab === 'providers');
             // Keep the token query string; only the fragment names the tab.
             history.replaceState(null, '', `${window.location.search}#${activeTab}`);
             render();
@@ -165,6 +166,7 @@ function wireNavigation() {
     }
     window.addEventListener('hashchange', () => {
         activeTab = tabFromHash();
+        setCliPollingEnabled(activeTab === 'providers');
         render();
     });
     document.getElementById('refresh')?.addEventListener('click', () => {
@@ -218,11 +220,27 @@ subscribe('rollback', () => {
         render();
 });
 subscribe('config-error', renderConfigBanner);
+// Server sign-in state can gain a URL or device code while the CLI waits.
+subscribe('cli-signin', detail => {
+    if (!state.data || activeTab !== 'providers')
+        return;
+    const providerId = detail?.provider;
+    if (providerId)
+        updateCliSignInPanel(providerId);
+});
+// Only the countdown changed: update the sign-in panel without touching
+// inputs elsewhere on the page.
+subscribe('cli-signin-countdown', detail => {
+    if (!state.data || activeTab !== 'providers')
+        return;
+    updateCliSignInCountdown(detail?.provider);
+});
 subscribe('reload', () => {
     if (state.error)
         return;
     render();
 });
 
+setCliPollingEnabled(activeTab === 'providers');
 wireNavigation();
 load();

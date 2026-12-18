@@ -14,7 +14,7 @@
   <sub><strong>CLI</strong> — scriptable terminal tables &nbsp;&nbsp;·&nbsp;&nbsp; <strong>GNOME popup</strong> — a shared gauge grid in the top panel</sub>
 </p>
 
-`agent-quota` displays subscription windows, rate limits, credits, and prepaid balances. The supported providers are **Claude**, **OpenAI Codex**, **GitHub Copilot**, **Z.ai**, **Gemini (Antigravity)**, **OpenCode**, **OpenRouter**, **DeepSeek**, and **Kimi (Moonshot AI)**. It reuses browser cookies, API keys, local CLI credentials, and the output of official CLIs. It never stores passwords.
+`agent-quota` displays subscription windows, rate limits, credits, and prepaid balances. The supported providers are **Claude**, **OpenAI Codex**, **GitHub Copilot**, **Z.ai**, **Gemini (Antigravity)**, **OpenCode**, **OpenRouter**, **DeepSeek**, and **Kimi (Moonshot AI)**. It reuses per-account CLI config directories, browser cookies for the remaining cookie-based providers, API keys, local CLI credentials, and the output of official CLIs. It never stores passwords.
 
 ## Why
 
@@ -22,7 +22,7 @@
 - **Two surfaces, one rulebook.** The terminal table, the GNOME popup, and the top-bar icon share the provider adapters, the cache, the credential handling, and the warning/critical thresholds in `config.toml`, so they cannot disagree about what is amber or red.
 - **Credit balances.** The CLI and popup show balances for Codex workspace credits, OpenCode Zen, OpenRouter, DeepSeek, and Kimi.
 - **Make the popup yours.** Arrange provider cards on a shared grid, reorder gauges, and tune spacing, padding, gauge size, and percentage display.
-- **Privacy-first.** Credentials stay in local config files or browser sessions. The GNOME settings page runs on localhost and writes API keys write-only.
+- **Privacy-first.** Credentials stay in local config files, CLI config directories, or browser sessions. The GNOME settings page runs on localhost and writes API keys write-only.
 
 ## Install
 
@@ -84,7 +84,7 @@ Open **Settings** at the bottom of the popup, or run `gnome-extensions prefs age
 ### CLI
 
 - Terminal tables for usage windows and pay-as-you-go balances, with colour thresholds, reset countdowns, and optional plan/user metadata.
-- Watch mode, provider subsets, usage/payg views, JSON output, atomic state-file writing for panel widgets, and per-provider cookie-browser selection.
+- Watch mode, provider subsets, usage/payg views, JSON output, atomic state-file writing for panel widgets, and per-provider cookie-browser selection where a provider still uses cookies.
 - Stable cache files under `~/.cache/agent-quota/`, safe for concurrent one-shot and watch runs.
 
 ### Other desktop environments
@@ -105,8 +105,8 @@ The backend is desktop-independent; the GNOME extension is one frontend among se
 
 | Provider | Source | What it shows |
 |---|---|---|
-| **Claude** | Browser cookies, or several session keys in `claude.conf` | Plan/team/user metadata and reported 5-hour and 7-day windows per account |
-| **OpenAI Codex** | Browser cookies, or several accounts in `codex.conf` | Standard-seat 5-hour/7-day windows; workspace credit allowance when spend controls expose it; legacy usage-based seats show credits only |
+| **Claude** | One CLI config directory per account (`claude-homes`, `CLAUDE_CONFIG_DIR`) | Reported 5-hour, 7-day and scoped weekly windows per account |
+| **OpenAI Codex** | One CLI config directory per account (`codex-homes`, `CODEX_HOME`) | Standard-seat 5-hour/7-day windows; workspace credit allowance when spend controls expose it; legacy usage-based seats show credits only |
 | **GitHub Copilot** | GitHub PAT or browser cookies | Monthly included Copilot quota and remaining allowance |
 | **Z.ai** | API token (web JWT or GLM Coding Plan key) | Quota windows and remaining allowance |
 | **Gemini (Antigravity)** | `agy -p /usage` (or saved OAuth accounts) | 5-hour and 7-day windows for Gemini, C/C, and other supported pools |
@@ -122,8 +122,8 @@ Pay-as-you-go balances are secondary to subscription windows, but remain first-c
 
 | Provider | Authentication |
 |---|---|
-| Claude | Be logged into [claude.ai](https://claude.ai) in any supported browser. For several accounts, add session keys to `~/.config/agent-quota/claude.conf` (see below). |
-| Codex | Be logged into [chatgpt.com](https://chatgpt.com). For several accounts, add access tokens to `~/.config/agent-quota/codex.conf` (see below). |
+| Claude | Sign in with the official Claude CLI in each account directory: `CLAUDE_CONFIG_DIR=~/.config/agent-quota/claude-homes/<id> claude auth login`. The account in `~/.claude` is read only (see below). |
+| Codex | Sign in with the official Codex CLI in each account directory: `CODEX_HOME=~/.config/agent-quota/codex-homes/<id> codex login`. The account in `~/.codex` is read only (see below). |
 | Copilot | Put a GitHub PAT with **Plan (read)** permission in `~/.config/agent-quota/copilot.conf`, or be logged into github.com for org-managed Copilot. |
 | Z.ai | Put a web JWT or GLM Coding Plan API key in `~/.config/agent-quota/zai.conf`. |
 | Gemini (Antigravity) | Install the `agy` CLI and run `agy` once to sign in. Optionally, write the plan and user labels or saved OAuth accounts in `~/.config/agent-quota/gemini.conf` (see below). |
@@ -133,14 +133,14 @@ Pay-as-you-go balances are secondary to subscription windows, but remain first-c
 | DeepSeek | Put an API key in `~/.config/agent-quota/deepseek.conf`. |
 | Kimi | Put an API key in `~/.config/agent-quota/moonshot.conf`. |
 
-Supported cookie sources: `chrome`, `chromium`, `brave`, `edge`, `firefox`, `helium`. The first one with a valid session wins. Override the order with `--browser <name>` (repeatable), or for one provider with `--provider-browser KEY=NAME` (repeatable), for example:
+Supported cookie sources for the remaining cookie-based providers (Copilot and OpenCode Zen): `chrome`, `chromium`, `brave`, `edge`, `firefox`, `helium`. The first one with a valid session wins. Override the order with `--browser <name>` (repeatable), or for one provider with `--provider-browser KEY=NAME` (repeatable), for example:
 
 ```bash
 agent-quota --browser firefox
-agent-quota --browser firefox --provider-browser claude=chrome
+agent-quota --browser firefox --provider-browser copilot=chrome
 ```
 
-Cookie-authenticated providers cache per browser preference, so switching browsers never returns another browser's cached account.
+Claude and Codex no longer use browser cookies; each account is a CLI config directory with its own cache identity.
 
 ## Configuration
 
@@ -254,38 +254,47 @@ Google documents this OAuth flow, but it does not publish `retrieveUserQuotaSumm
 
 The settings server exposes saved account titles and fingerprints at `GET/POST /api/gemini-accounts`. Refresh tokens and client secrets are write-only and are never returned by the API, CLI JSON, or state file.
 
-### Codex workspaces and seats
+### Codex plans and usage
 
-Standard-seat Codex reports its included 5-hour and 7-day windows. When workspace spend controls expose one, it also shows the monthly credit allowance used after included usage is exhausted. Legacy usage-based Codex seats have no included windows, so the workspace credit allowance replaces them. Both seat types use `Business (<workspace name>)` for the plan label.
-
-After Codex has loaded once, open **Providers → Codex → Displayed workspaces** in the browser settings page to choose which ChatGPT workspaces appear in the popup. Leaving every detected workspace selected preserves the default behaviour and automatically includes newly discovered workspaces.
+Standard-seat Codex reports its included 5-hour and 7-day windows. When workspace spend controls expose one, it also shows the monthly credit allowance used after included usage is exhausted. Legacy usage-based Codex seats have no included windows, so the workspace credit allowance replaces them. Both seat types use `Business (<workspace name>)` for the plan label. Each saved CLI directory is shown as its own account card. When no saved directories exist, the extension shows the read-only ambient account from `CODEX_HOME`, or `~/.codex` when that variable is unset.
 
 ### Codex accounts
 
-The Codex CLI holds one sign-in at a time: `codex login` replaces `~/.codex/auth.json`. To show several ChatGPT accounts at once (separate sign-ins, not organizations within one account), list each account in `~/.config/agent-quota/codex.conf`:
+Each Codex account is a directory owned by agent-quota under `~/.config/agent-quota/codex-homes/<id>/`. Sign in with the official Codex CLI in that directory:
 
-```ini
-CODEX_ACCESS_TOKEN_1=eyJ...
-CODEX_REFRESH_TOKEN_1=...
-CODEX_TITLE_1=Personal
-CODEX_ID_1=4f2a91c0d3e7
-CODEX_ACCESS_TOKEN_2=eyJ...
-CODEX_TITLE_2=Work
+```bash
+CODEX_HOME=~/.config/agent-quota/codex-homes/<id> codex login
 ```
 
-`CODEX_ACCESS_TOKEN_<n>` is the account's ChatGPT access token. Copy it from the `tokens.access_token` field of that account's `~/.codex/auth.json` (sign in with `codex login`, copy the file aside, sign in as the second account), or read it from a ChatGPT session. `CODEX_REFRESH_TOKEN_<n>` is optional: when the access token is rejected, agent-quota exchanges it for a fresh access token through the same OAuth endpoint and client id the Codex CLI uses. The new access token and any rotated refresh token are written back to `codex.conf` immediately, under the credential-file lock, so the card keeps working without another paste, and two processes cannot spend the same single-use refresh token at once. An automatic refresh rewrites only that account's token and id lines: other entries, including sparse or hand-written ones, are left exactly as they are. A refresh that cannot finish before the fetch deadline is not started, so a one-shot run never exits in the middle of an exchange. `CODEX_ACCOUNT_ID_<n>` is optional and adds the `ChatGPT-Account-Id` header. `CODEX_TITLE_<n>` is the card title and must be unique; without it a card without a title shows the plan the usage endpoint reports, and a failed card shows the first free `Codex N`. No two accounts may share an access token or a non-empty refresh token.
+The CLI writes `<dir>/auth.json`. agent-quota reads `tokens.access_token`, `tokens.refresh_token` and `tokens.account_id` (or recovers the account id from the token JWT) and calls `GET https://chatgpt.com/backend-api/wham/usage` with the `ChatGPT-Account-Id` header. OpenAI API keys (`OPENAI_API_KEY`) and personal access tokens (`personal_access_token`) are distinguished from OAuth and are refused for `wham/usage` with a message that tells you to run `codex login`.
 
-`CODEX_ID_<n>` is the card's immutable identity. The tool writes it on the next save, using the fingerprint of the account's current secret so an existing layout keeps its card. It never changes on its own, so a token rotation, a replaced access token or a rename does not move the card. Delete the line and the next save derives a new id from the current secret (a new card with a default layout).
+On an expired or rejected token in a directory agent-quota owns, it exchanges the refresh token under the shared credential-file lock. The exchange runs before the fetch deadline reserve, so a one-shot run does not exit in the middle of a rotation, and two processes never exchange the same single-use refresh token twice. The new tokens are written back to `auth.json` only when the file still holds the snapshot that started the refresh (compare-and-swap), with private `0600` permissions and every other field preserved.
 
-Sharing a refresh token with an active Codex CLI installation or another tool is risky: a rotating refresh token can be valid only once, so whichever program exchanges it first may invalidate the copy held by the other. Use separate sign-ins for agent-quota and the CLI when possible, or paste a fresh access token when a card reports a rejected token.
+When `CODEX_HOME` is set in the user's shell, agent-quota reads that directory as the ambient Codex account. Otherwise it reads `~/.codex`. Ambient accounts are read only. agent-quota never refreshes or writes their files. If an ambient token is expired or rejected, the card says to sign in again with the CLI.
 
-Each saved account becomes its own card. `agent-quota setup`, or **Providers → Codex** in the GNOME settings page, writes this file for you and asks for a token and a title with every account. The editors add up to 10 accounts; more entries in the file are still shown. Stale spellings such as `CODEX_ACCESS_TOKEN_0` are ignored and removed on the next save.
+**Adding and removing accounts.** **Providers → Codex** in the GNOME settings page adds a directory, starts `codex login` for it, and shows the CLI's browser URL or device code with copy and open controls. It does not embed a browser. Each directory becomes its own card, titled by you; the title is stored in the directory's private `account.json`. Removing an account removes its directory. `agent-quota setup` can also create an empty directory and prints the sign-in command.
 
-Accounts are fetched independently and with a bounded deadline, so one slow or rejected account gets its own error card while the healthy accounts stay visible.
+**Card identity.** A card's layout id is its directory id and never changes when you rename the account or rotate tokens. New directories get a random immutable id.
 
-With saved accounts, the browser sign-in is not fetched and the **Displayed workspaces** selection does not apply; remove the saved accounts to bring the workspaces back. A layout saved for a browser workspace is kept while accounts are active, so removing the accounts restores that workspace card with its position, gauges and label. In the GNOME extension, each saved account has its own card on the **Layout** page, so you can set its position and gauges separately. With two or more accounts, the **Show** switch on each account row (**Providers → Codex**) hides or shows that card in the popup; you can also drag a card to the tray on the Layout page. At least one account stays visible while Codex is on.
+**Migration from `codex.conf`.** Releases before this one read pasted tokens from `~/.config/agent-quota/codex.conf`. On first run, each saved legacy account becomes an empty directory named from its old card id (`CODEX_ID_<n>` when present, otherwise the refresh/access token fingerprint). Its old card id is kept so the layout card, gauge columns and hidden state survive. The old `codex.conf` file stays readable for one release, but its pasted tokens are never copied into the new directory. The card shows a migration message that tells you to re-authenticate with the CLI in that directory; after you sign in there, the card uses the same id. Pasted `CODEX_ACCESS_TOKEN_<n>` and `CODEX_REFRESH_TOKEN_<n>` accounts are no longer accepted by the settings page or setup.
 
-A card's layout follows `CODEX_ID_<n>`, so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing both tokens keeps the same card because the id is separate from the credentials.
+### Claude accounts
+
+Each Claude account is a directory owned by agent-quota under `~/.config/agent-quota/claude-homes/<id>/`. Sign in with the official Claude CLI in that directory:
+
+```bash
+CLAUDE_CONFIG_DIR=~/.config/agent-quota/claude-homes/<id> claude auth login
+```
+
+The CLI writes `<dir>/.credentials.json`. agent-quota reads the `claudeAiOauth` access token and calls `GET https://api.anthropic.com/api/oauth/usage` with the Claude Code OAuth beta header. The endpoint needs the `user:profile` scope; a sign-in that lacks it gets a message that tells you to sign in again with the CLI. The provider tolerates optional response fields: missing 5-hour or 7-day windows, scoped weekly `limits`, credits and extra usage are all optional. For directories that agent-quota owns, it refreshes an expired or rejected access token at `https://platform.claude.com/v1/oauth/token`. It saves rotated credentials under the shared file lock after it verifies the account metadata and credential snapshot. An ambient account is read only and is never refreshed or written.
+
+When `CLAUDE_CONFIG_DIR` is set in the user's shell, agent-quota reads that directory as the ambient Claude account. Otherwise it reads `~/.claude`. If an ambient token is expired or rejected, the card says to sign in again with the CLI. For sign-in, the settings page searches the inherited `PATH` and common CLI install directories, including `~/.local/bin`, `/usr/local/bin`, npm, nvm, bun, volta, pnpm and fnm locations.
+
+**Adding and removing accounts.** **Providers → Claude** in the GNOME settings page adds a directory, starts `claude auth login` for it, and surfaces the CLI's browser URL or device code with copy and open controls. Each directory becomes its own card, titled by you. Removing an account removes its directory. `agent-quota setup` can also create an empty directory and prints the sign-in command.
+
+**Card identity.** A card's layout id is its directory id and never changes when you rename the account or sign in again.
+
+**Migration from `claude.conf`.** On first run, each legacy `CLAUDE_SESSION_KEY_<n>` account in `~/.config/agent-quota/claude.conf` becomes an empty directory named from its session-key fingerprint, which was its old card id. The old card id is kept so the layout survives. The old `claude.conf` stays readable for one release, but its pasted session keys are never copied into the new directory. The card shows a migration message that asks you to re-authenticate with the CLI in that directory; after you sign in there, the card uses the same id. Pasted session keys are no longer accepted by the settings page or setup.
 
 ### OpenCode Go accounts
 
@@ -301,23 +310,6 @@ GO_TITLE_2=Work
 Each key becomes its own card. `GO_TITLE_<n>` is the card title and must be unique; without it the first free `Go N` is used. `agent-quota setup`, or **Providers → OpenCode** in the GNOME settings page, writes this file for you and asks for a title with every key. The editors add up to 10 accounts; more keys in the file are still shown. Stale spellings such as `GO_API_KEY_0` or `GO_API_KEY_01` are ignored and removed on the next save.
 
 In the GNOME extension, each saved account has its own card on the **Layout** page, so you can set its position and gauges separately. With two or more accounts, the **Show** switch on each account row (**Providers → OpenCode**) hides or shows that card in the popup; you can also drag a card to the tray on the Layout page. At least one account stays visible while OpenCode Go is on. A card's layout follows its API key, so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing the key gives it a new card.
-
-### Claude accounts
-
-A browser holds one signed-in claude.ai session at a time, so browser cookies show one Claude account. To show several accounts at once, save each account's session key in `~/.config/agent-quota/claude.conf`:
-
-```ini
-CLAUDE_SESSION_KEY_1=<session key for account 1>
-CLAUDE_TITLE_1=Personal
-CLAUDE_SESSION_KEY_2=<session key for account 2>
-CLAUDE_TITLE_2=Work
-```
-
-The session key is the value of the `sessionKey` cookie for claude.ai in the browser profile that is signed in to that account. In Firefox or a Chromium browser, open the developer tools, choose **Application → Cookies → claude.ai**, and copy `sessionKey`.
-
-A session key that belongs to more than one organization shows the first organization listed by Claude, so one account makes one card.
-
-Each key becomes its own card. `CLAUDE_TITLE_<n>` is the card title and must be unique; without it the first free `Claude N` is used. With no saved keys the provider keeps the original behaviour and reads the cookies of the signed-in browser. `agent-quota setup`, or **Providers → Claude** in the GNOME settings page, adds, renames and removes these accounts, and the same Show switch, Layout page and card rules as OpenCode Go apply. A card's layout follows the session key, so renaming an account keeps its position, gauge columns, gauge order and hidden state. Replacing the key gives it a new card.
 
 ### OpenCode Zen workspaces
 
@@ -355,7 +347,7 @@ gnome-extensions prefs agent-quota@torridfish
 The extension launches a local settings server and opens the settings page in your browser. The browser app has four sections:
 
 - **General** — override the `config.toml` provider set, choose which providers appear, reorder them, and set the refresh interval.
-- **Providers** — per-provider authentication and display options: cookie browser, sign-in links, CLI commands, Codex accounts and workspaces, write-only API keys, and displayed gauges.
+- **Providers** — per-provider authentication and display options: CLI sign-in (copyable command plus browser URL, device code or manual code entry), ambient and saved CLI accounts, cookie browser for the remaining cookie-based providers, write-only API keys, and displayed gauges.
 - **Layout** — the shared widget-grid editor. Drag cards, drag gauges, choose gauge columns, adjust grid columns/spacing/padding, undo/redo, reset, and import/export JSON.
 - **Appearance** — quota colours (stored in `[display]`, read by the CLI, no dconf copy), the top bar icon mode and gauge selection, gauge radius, percentage mode/offset/fonts, user/organisation header switches, and the Settings action.
 
@@ -373,11 +365,12 @@ If the widget layout ever throws while rendering, the popup shows a plain "Canno
 
 ## Caching
 
-Agent Quota caches results in `~/.cache/agent-quota/<provider>.json`. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai, Codex accounts, OpenCode Go, OpenCode Zen, Gemini, and saved Gemini accounts. A saved Gemini result with an error lasts 15 seconds. Refreshed Gemini access tokens use one private file for each stable account id. Concurrent runs coordinate through `.updating` marker files. If a cache write fails, the CLI warns once on stderr and the reported freshness still uses the fetch time.
+Agent Quota caches results in `~/.cache/agent-quota/`. Claude and Codex cache each account separately under a key derived from its config directory id, title and directory path; the cached identity also records a credential-file digest, so a changed credential invalidates that account while other accounts stay cached. The cache lasts 60 seconds for most providers and 120 seconds for Z.ai, Codex accounts, OpenCode Go, OpenCode Zen, Gemini, and saved Gemini accounts. A saved Gemini result with an error lasts 15 seconds. Refreshed Gemini access tokens use one private file for each stable account id. Concurrent runs coordinate through `.updating` marker files. If a cache write fails, the CLI warns once on stderr and the reported freshness still uses the fetch time.
 
 ## Privacy
 
-- Browser cookies, API keys, local CLI credentials, and OAuth refresh tokens are reused; no passwords are stored. Saved Gemini accounts also store the user's OAuth client ID and secret in `gemini.conf` with mode 0600.
+- Browser cookies (for providers that still use them), API keys, local CLI credentials, and OAuth refresh tokens are reused; no passwords are stored. Saved Gemini accounts also store the user's OAuth client ID and secret in `gemini.conf` with mode 0600.
+- Claude and Codex accounts live in `~/.config/agent-quota/claude-homes/<id>/` and `~/.config/agent-quota/codex-homes/<id>/`; the user's own `~/.claude` and `~/.codex` sign-ins are read only.
 - API keys live only in `~/.config/agent-quota/*.conf` with restrictive permissions.
 - The GNOME settings page is served only on `127.0.0.1`, requires a per-launch token, and never exposes saved secret values.
 - `agent-quota` reads a small set of known credential, cache, and config locations. It does not crawl the filesystem or scan shell history.

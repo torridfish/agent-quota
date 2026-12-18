@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-import common
+import browser_cookies
 
 
 def _fake_jar(items: dict[str, str]) -> list[Cookie]:
@@ -27,7 +27,7 @@ class CookieFilePrecheckTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.home = Path(self._tmp.name)
         self._env = mock.patch.dict(os.environ, {"HOME": str(self.home)})
-        self._plat = mock.patch.object(common.sys, "platform", "linux")
+        self._plat = mock.patch.object(browser_cookies.sys, "platform", "linux")
         self._env.start()
         self._plat.start()
 
@@ -50,15 +50,15 @@ class CookieFilePrecheckTests(unittest.TestCase):
         (self.home / ".config/chromium/Default").mkdir(parents=True)
 
         with mock.patch.object(
-            common.browser_cookie3,
+            browser_cookies.browser_cookie3,
             "chrome",
             return_value=_fake_jar({"session": "tok"}),
         ) as chrome_loader, mock.patch.object(
-            common.browser_cookie3,
+            browser_cookies.browser_cookie3,
             "chromium",
             side_effect=AssertionError("chromium loader must not be called"),
         ) as chromium_loader:
-            candidates = common.load_cookie_candidates(
+            candidates = browser_cookies.load_cookie_candidates(
                 "chatgpt.com", ["chrome", "chromium"]
             )
 
@@ -70,25 +70,25 @@ class CookieFilePrecheckTests(unittest.TestCase):
         self._touch(".config/chromium/Profile 1/Cookies")
 
         with mock.patch.object(
-            common.browser_cookie3,
+            browser_cookies.browser_cookie3,
             "chromium",
             return_value=_fake_jar({"sid": "123"}),
         ) as chromium_loader:
-            candidates = common.load_cookie_candidates("chatgpt.com", ["chromium"])
+            candidates = browser_cookies.load_cookie_candidates("chatgpt.com", ["chromium"])
 
         self.assertEqual(candidates, [({"sid": "123"}, "chromium")])
         chromium_loader.assert_called_once_with(domain_name="chatgpt.com")
 
     def test_helium_does_not_call_chromium_loader_when_cookie_file_absent(self) -> None:
         with mock.patch.object(
-            common.browser_cookie3,
+            browser_cookies.browser_cookie3,
             "chromium",
             side_effect=AssertionError("chromium loader must not be called"),
         ) as chromium_loader:
-            with self.assertRaises(common.browser_cookie3.BrowserCookieError):
-                common.helium(domain_name="chatgpt.com")
+            with self.assertRaises(browser_cookies.browser_cookie3.BrowserCookieError):
+                browser_cookies.helium(domain_name="chatgpt.com")
             with self.assertRaises(RuntimeError):
-                common.load_cookie_candidates("chatgpt.com", ["helium"])
+                browser_cookies.load_cookie_candidates("chatgpt.com", ["helium"])
 
         chromium_loader.assert_not_called()
 
@@ -97,15 +97,15 @@ class CookieFilePrecheckTests(unittest.TestCase):
         self._touch(".config/chromium/Default/Cookies")
 
         with mock.patch.object(
-            common.browser_cookie3,
+            browser_cookies.browser_cookie3,
             "chrome",
             return_value=_fake_jar({"auth": "ok"}),
         ) as chrome_loader, mock.patch.object(
-            common.browser_cookie3,
+            browser_cookies.browser_cookie3,
             "chromium",
             side_effect=AssertionError("chromium loader must not be called after chrome matched"),
         ) as chromium_loader:
-            cookies, browser_name = common.load_cookies(
+            cookies, browser_name = browser_cookies.load_cookies(
                 "opencode.ai", ["chrome", "chromium"]
             )
 
@@ -119,15 +119,15 @@ class CookieFilePrecheckTests(unittest.TestCase):
         self._touch(".config/BraveSoftware/Brave-Browser/Default/Cookies")
 
         with mock.patch.object(
-            common.browser_cookie3,
+            browser_cookies.browser_cookie3,
             "chrome",
             return_value=_fake_jar({}),
         ) as chrome_loader, mock.patch.object(
-            common.browser_cookie3,
+            browser_cookies.browser_cookie3,
             "brave",
             return_value=_fake_jar({"auth": "brave-tok"}),
         ) as brave_loader:
-            cookies, browser_name = common.load_cookies(
+            cookies, browser_name = browser_cookies.load_cookies(
                 "github.com", ["chrome", "brave"]
             )
 
@@ -139,11 +139,11 @@ class CookieFilePrecheckTests(unittest.TestCase):
         profile_cookie = self._touch(".config/net.imput.helium/Profile 1/Cookies")
 
         with mock.patch.object(
-            common.browser_cookie3,
+            browser_cookies.browser_cookie3,
             "chromium",
             return_value=_fake_jar({"sid": "helium-profile"}),
         ) as chromium_loader:
-            candidates = common.load_cookie_candidates("chatgpt.com", ["helium"])
+            candidates = browser_cookies.load_cookie_candidates("chatgpt.com", ["helium"])
 
         self.assertEqual(candidates, [({"sid": "helium-profile"}, "helium")])
         chromium_loader.assert_called_once_with(
@@ -153,15 +153,15 @@ class CookieFilePrecheckTests(unittest.TestCase):
         )
 
     def test_arc_skipped_on_linux_without_keyring_lookup(self) -> None:
-        self.assertFalse(common._has_cookie_file("arc"))
+        self.assertFalse(browser_cookies._has_cookie_file("arc"))
 
         with mock.patch.object(
-            common.browser_cookie3,
+            browser_cookies.browser_cookie3,
             "arc",
             side_effect=AssertionError("arc loader must not be called on Linux"),
         ) as arc_loader:
             with self.assertRaises(RuntimeError):
-                common.load_cookie_candidates("chatgpt.com", ["arc"])
+                browser_cookies.load_cookie_candidates("chatgpt.com", ["arc"])
 
         arc_loader.assert_not_called()
 
@@ -176,11 +176,11 @@ class CookieFilePrecheckTests(unittest.TestCase):
             ("opera", ".config/opera/Cookies"),
         )
         for browser_name, _ in cases:
-            self.assertFalse(common._has_cookie_file(browser_name))
+            self.assertFalse(browser_cookies._has_cookie_file(browser_name))
 
         for browser_name, rel_path in cases:
             self._touch(rel_path)
-            self.assertTrue(common._has_cookie_file(browser_name))
+            self.assertTrue(browser_cookies._has_cookie_file(browser_name))
 
 
 if __name__ == "__main__":

@@ -108,8 +108,6 @@
       <summary>Show organization names in Team/Business plans</summary>
       <description>Append the Claude or Codex workspace name to Team/Business plan labels. Turn off to show only the plan family.</description>
     </key>
-    <key name="browser-claude" type="s"><default>''</default><summary>Claude cookie browser</summary></key>
-    <key name="browser-codex" type="s"><default>''</default><summary>Codex cookie browser</summary></key>
     <key name="browser-copilot" type="s"><default>''</default><summary>Copilot cookie browser</summary></key>
     <key name="browser-zen" type="s"><default>''</default><summary>OpenCode Zen cookie browser</summary></key>
     <key name="circle-metric-spacing" type="i">

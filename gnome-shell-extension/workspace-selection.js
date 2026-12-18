@@ -38,6 +38,7 @@ export function filterCodexStatuses(statuses, rememberedIds, configuredIds) {
     // workspace: the codex-workspaces selection chooses workspaces of the
     // browser sign-in only.
     return statuses.filter(status => status.key !== 'codex' || status.account === true
+        || status.source === 'codex-home' || !status.workspace_id
         || status.state !== 'ok' || shown.has(status.workspace_id));
 }
 

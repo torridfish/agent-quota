@@ -26,21 +26,25 @@ from __future__ import annotations
 import argparse
 import atexit
 import json
+import math
 import mimetypes
 import os
 import re
 import secrets
+import shlex
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
 import tomllib
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import SplitResult, parse_qs, urlsplit
+from urllib.parse import SplitResult, parse_qs, parse_qsl, urlsplit
 
 # toml_edit.py sits next to this file once installed, and at the repository
 # root (one level up) when running from a checkout.
@@ -51,6 +55,7 @@ for _candidate in (_HERE, _HERE.parent):
             sys.path.insert(0, str(_candidate))
         break
 
+from common import redact_secrets as _redact_shared_secrets  # noqa: E402
 from toml_edit import (  # noqa: E402
     SecretFileUnreadable,
     atomic_write_text,
@@ -68,7 +73,13 @@ from toml_edit import (  # noqa: E402
     toml_string,
     toml_value,
 )
+from cli_accounts import (  # noqa: E402
+    valid_account_id as _valid_account_id,
+    validate_owned_home as validate_owned_home,
+)
 from claude_accounts import (  # noqa: E402
+    ambient_dir_default as claude_ambient_dir,
+    create_claude_account,
     layout_accounts as layout_claude_accounts,
     load_saved_accounts as load_saved_claude_accounts,
     update_claude_accounts,
@@ -84,6 +95,8 @@ from go_accounts import (  # noqa: E402
     update_go_accounts,
 )
 from codex_accounts import (  # noqa: E402
+    ambient_dir_default as codex_ambient_dir,
+    create_codex_account,
     layout_accounts as codex_layout_accounts,
     load_saved_accounts as load_codex_saved_accounts,
     update_codex_accounts,
@@ -118,11 +131,13 @@ SCHEMA_ID = "org.gnome.shell.extensions.agent-quota"
 # the per-card custom title in popup-layout, the pool-split layout and
 # hidden-pools settings from #61, the Claude accounts endpoint from #63,
 # the Codex accounts endpoint from #62, the zenWorkspaces state plus
-# /api/zen-workspaces endpoint, and the geminiAccounts state plus
-# /api/gemini-accounts endpoint.
+# /api/zen-workspaces endpoint, the geminiAccounts state plus
+# /api/gemini-accounts endpoint, and the per-account CLI config directories
+# (claude-homes/codex-homes) plus the /api/cli-signin sign-in state/endpoint
+# from #67.
 # Merge sequence: main 11 -> #61:13 -> #63:14 -> #62:15 -> #64:none
-# -> #65:16 -> #66:17.
-SERVER_VERSION = 17
+# -> #65:16 -> #66:17 -> #67:18.
+SERVER_VERSION = 18
 CLI_CONFIG_NAME = "config.toml"
 # Serialises every read-modify-write of config.toml, the credential files and
 # the info file: ThreadingHTTPServer handles requests concurrently.
@@ -558,8 +573,11 @@ class SecretStore:
         return self._file("claude")
 
     def claude_accounts(self) -> list[dict]:
-        """Saved Claude session-key accounts, titles and layout workspace ids
-        resolved, keys never included."""
+        """Claude CLI config directories, titles and layout ids resolved.
+
+        Credentials stay inside each directory; this returns only public
+        identity and title fields.
+        """
         if "claude" not in self.by_id:
             return []
         try:
@@ -570,26 +588,32 @@ class SecretStore:
             ) from error
         return layout_claude_accounts(accounts)
 
-    def set_claude_accounts(self, entries: object, expected: object = None) -> list[dict]:
-        """Replace the saved Claude session-key account list.
+    def set_claude_accounts(
+        self,
+        entries: object,
+        expected: object = None,
+        *,
+        before_remove: Callable[[dict], None] | None = None,
+    ) -> list[dict]:
+        """Edit the Claude CLI config directory list under one lock.
 
-        Each entry keeps an existing account by ``index`` (with a new title),
-        or adds one with a new ``key``.  Accounts not listed are removed, and
-        their lines are deleted from claude.conf.  An empty list reverts the
-        provider to the signed-in browser session.  Keys are never returned.
-
-        ``expected`` is the account list the page rendered (index and title).
-        When it no longer matches the file, the request is refused instead of
-        applying an index-based edit to a different account.  The merge runs
-        inside the credential-file lock, so a concurrent CLI write cannot be
-        overwritten by a stale read.
+        Each existing entry keeps its directory by ``index`` and changes only
+        its title.  A new entry creates an empty directory for the CLI
+        sign-in.  Entries not listed have their directories removed.  Pasted
+        session keys are refused.  ``expected`` is the list the page rendered;
+        a stale snapshot is refused.
         """
         if "claude" not in self.by_id:
             raise ValueError("claude is not a known provider")
         with WRITE_LOCK:
             ensure_private_dir(self.directory)
             try:
-                return update_claude_accounts(entries, expected, self._claude_path())
+                return update_claude_accounts(
+                    entries,
+                    expected,
+                    self._claude_path(),
+                    before_remove=before_remove,
+                )
             except SecretFileUnreadable as error:
                 raise CredentialFileError(str(error)) from error
 
@@ -597,8 +621,10 @@ class SecretStore:
         return self._file("codex")
 
     def codex_accounts(self) -> list[dict]:
-        """Saved Codex accounts, titles and layout workspace ids resolved,
-        tokens never included."""
+        """Codex CLI config directories, titles and layout ids resolved.
+
+        Credentials stay inside each directory; tokens are never returned.
+        """
         if "codex" not in self.by_id:
             return []
         try:
@@ -609,30 +635,84 @@ class SecretStore:
             ) from error
         return codex_layout_accounts(accounts)
 
-    def set_codex_accounts(self, entries: object, expected: object = None) -> list[dict]:
-        """Replace the saved Codex account list.
+    def set_codex_accounts(
+        self,
+        entries: object,
+        expected: object = None,
+        *,
+        before_remove: Callable[[dict], None] | None = None,
+    ) -> list[dict]:
+        """Edit the Codex CLI config directory list under one lock.
 
-        Each entry keeps an existing account by ``index`` (with a new title),
-        or adds one with a new access ``key`` (plus its optional
-        ``refresh_token`` and ``account_id``).  Accounts not listed are
-        removed, and their lines are deleted from codex.conf.  An empty list
-        reverts the provider to the browser-cookie sign-in.  Tokens are never
-        returned.
-
-        ``expected`` is the account list the page rendered (index and title).
-        When it no longer matches the file, the request is refused instead of
-        applying an index-based edit to a different account.  The merge runs
-        inside the credential-file lock, so a concurrent CLI write cannot be
-        overwritten by a stale read.
+        Each existing entry keeps its directory by ``index`` and changes only
+        its title.  A new entry creates an empty directory for the CLI
+        sign-in.  Entries not listed have their directories removed.  Pasted
+        tokens are refused.  ``expected`` is the list the page rendered; a
+        stale snapshot is refused.
         """
         if "codex" not in self.by_id:
             raise ValueError("codex is not a known provider")
         with WRITE_LOCK:
             ensure_private_dir(self.directory)
             try:
-                return update_codex_accounts(entries, expected, self._codex_path())
+                return update_codex_accounts(
+                    entries,
+                    expected,
+                    self._codex_path(),
+                    before_remove=before_remove,
+                )
             except SecretFileUnreadable as error:
                 raise CredentialFileError(str(error)) from error
+
+    def _claude_homes_dir(self) -> Path:
+        return self._claude_path().parent / "claude-homes"
+
+    def _codex_homes_dir(self) -> Path:
+        return self._codex_path().parent / "codex-homes"
+
+    def prepare_account(
+        self, provider: str, *, title: str = "", account_id: str | None = None
+    ) -> dict:
+        """Return or create one CLI config directory for a sign-in."""
+        if provider not in {"claude", "codex"}:
+            raise ValueError("provider must be claude or codex")
+        if provider not in self.by_id:
+            raise ValueError(f"{provider} is not a known provider")
+        with WRITE_LOCK:
+            ensure_private_dir(self.directory)
+            if provider == "claude":
+                loader = load_saved_claude_accounts
+                legacy = self._claude_path()
+                creator = create_claude_account
+                homes = self._claude_homes_dir()
+            else:
+                loader = load_codex_saved_accounts
+                legacy = self._codex_path()
+                creator = create_codex_account
+                homes = self._codex_homes_dir()
+            # Migrate any legacy conf for this config directory first.
+            accounts = loader(legacy)
+            if account_id not in (None, ""):
+                wanted = str(account_id)
+                for account in accounts:
+                    card_id = str(account.get("card_id") or account.get("id") or "")
+                    if account.get("id") == wanted or card_id == wanted:
+                        home_path = Path(account["home"])
+                        validate_owned_home(homes, home_path)
+                        return {
+                            "id": str(account.get("id") or wanted),
+                            "card_id": card_id,
+                            "home": str(account["home"]),
+                            "path": str(account["path"]),
+                            "title": str(account.get("title") or ""),
+                        }
+                if not _valid_account_id(wanted):
+                    raise ValueError("invalid account id")
+                candidate = homes / wanted
+                if candidate.is_symlink():
+                    validate_owned_home(homes, candidate)
+                raise ValueError("account not found; reload the account list")
+            return creator(title, homes_dir=homes, legacy_conf=legacy)
 
     def zen_workspaces(self) -> list[dict]:
         """Return only the numbered Zen workspaces saved in zen.conf."""
@@ -1254,6 +1334,937 @@ def remove_info_file(path: Path, pid: int, token: str) -> None:
             pass
 
 
+SIGNIN_TIMEOUT_SECONDS = 15 * 60.0
+SIGNIN_ENV_REMOVE = frozenset({
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_KEY",
+    "OPENAI_ADMIN_KEY",
+    "OPENAI_ORG_ID",
+    "OPENAI_PROJECT_ID",
+    "CODEX_API_KEY",
+})
+_SIGNIN_URL_RE = re.compile(
+    r"[a-z][a-z0-9+.-]*://[^\s<>\"']+", re.IGNORECASE
+)
+_SIGNIN_CODE_VALUE = (
+    r"(?:[A-Z]{4}-[A-Z]{4}|(?=[A-Z0-9-]*\d)[A-Z0-9]{4,}(?:-[A-Z0-9]{4,})?)"
+)
+_SIGNIN_CODE_RE = re.compile(
+    r"(?i:device\s+code|user\s+code|code)"
+    r"(?:\s*\([^)]*\))?\s*[:=]?\s*(" + _SIGNIN_CODE_VALUE + r")"
+)
+_SIGNIN_BARE_CODE_RE = re.compile(r"^\s*(" + _SIGNIN_CODE_VALUE + r")\s*$")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+_SIGNIN_URL_HOSTS = {
+    "claude": {
+        "claude.ai",
+        "www.claude.ai",
+        "claude.com",
+        "www.claude.com",
+        "console.anthropic.com",
+        "platform.claude.com",
+    },
+    "codex": {
+        "auth.openai.com",
+        "chatgpt.com",
+        "www.chatgpt.com",
+        "platform.openai.com",
+    },
+}
+_SIGNIN_SENSITIVE_PARAM_PARTS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "session",
+    "cookie",
+    "authorization",
+    "credential",
+)
+
+
+_SIGNIN_ALLOWED_PARAMS = frozenset({
+    "client_id",
+    "response_type",
+    "redirect_uri",
+    "scope",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+    "code",
+    "id_token_add_organizations",
+    "codex_cli_simplified_flow",
+    "originator",
+})
+_SIGNIN_BOOL_PARAMS = frozenset({
+    "id_token_add_organizations",
+    "codex_cli_simplified_flow",
+})
+_SIGNIN_OPAQUE_QUERY_RE = re.compile(r"z-[A-Za-z0-9_-]{40,64}")
+_SIGNIN_CREDENTIAL_VALUE_RE = re.compile(
+    r"(?i)(?:^|[?&#;])(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|"
+    r"authorization[_-]?code|auth|code|secret|password|passwd|api[_-]?key|"
+    r"session|cookie|credential)[=:]"
+)
+_SIGNIN_CREDENTIAL_SHAPE_RE = re.compile(
+    r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+|\bsk-[A-Za-z0-9_-]{8,}|"
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+)
+
+
+def _signin_value_has_credential(value: str) -> bool:
+    text = str(value or "")
+    if _SIGNIN_CREDENTIAL_VALUE_RE.search(text):
+        return True
+    if _SIGNIN_CREDENTIAL_SHAPE_RE.search(text):
+        return True
+    if "://" in text:
+        try:
+            nested = urlsplit(text)
+        except ValueError:
+            return True
+        if nested.username is not None or nested.password is not None:
+            return True
+        for component in (nested.query, nested.fragment):
+            if component and not _signin_params_valid(component):
+                return True
+    return False
+
+
+def _signin_params_valid(component: str, provider: str | None = None) -> bool:
+    if not component:
+        return True
+    if provider == "claude" and _SIGNIN_OPAQUE_QUERY_RE.fullmatch(component):
+        return True
+    pairs = parse_qsl(component, keep_blank_values=True)
+    if not pairs:
+        return False
+    for key, value in pairs:
+        normalized = str(key or "").strip().lower().replace("-", "_")
+        if normalized not in _SIGNIN_ALLOWED_PARAMS:
+            return False
+        if normalized == "code":
+            if str(value).strip().lower() not in {"true", "false"}:
+                return False
+            continue
+        if normalized == "response_type":
+            if str(value).strip().lower() != "code":
+                return False
+            continue
+        if normalized in _SIGNIN_BOOL_PARAMS:
+            if str(value).strip().lower() not in {"true", "false"}:
+                return False
+            continue
+        if _signin_value_has_credential(str(value)):
+            return False
+    return True
+
+
+def _signin_component_has_credential(component: str) -> bool:
+    return bool(component) and not _signin_params_valid(component)
+
+
+def _redact_signin_codes(text: object, known_code: str = "") -> str:
+    cleaned = str(text or "")
+    if known_code:
+        cleaned = re.sub(re.escape(known_code), "[redacted]", cleaned, flags=re.IGNORECASE)
+    return re.sub(
+        _SIGNIN_CODE_RE,
+        lambda match: match.group(0)[: match.start(1) - match.start(0)] + "[redacted]",
+        cleaned,
+    )
+
+
+def _redact_submitted_code(text: object, session: dict) -> str:
+    cleaned = str(text or "")
+    submitted = str(session.get("_submitted_code") or "")
+    if submitted:
+        cleaned = re.sub(
+            re.escape(submitted), "[redacted]", cleaned, flags=re.IGNORECASE
+        )
+    return cleaned
+
+
+def _clean_signin_url(provider: str, raw: str) -> str:
+    """Return a validated provider authorization URL, or an empty string."""
+    candidate = str(raw or "").strip().rstrip(".,);]'\"")
+    if not candidate:
+        return ""
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return ""
+    if parsed.scheme != "https":
+        return ""
+    host = (parsed.hostname or "").lower()
+    if host not in _SIGNIN_URL_HOSTS.get(provider, set()):
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    path = parsed.path.lower()
+    if not any(part in path for part in ("oauth", "authorize", "login", "signin", "device")):
+        return ""
+    if any(part in path for part in _SIGNIN_SENSITIVE_PARAM_PARTS):
+        return ""
+    if not _signin_params_valid(parsed.query, provider):
+        return ""
+    if not _signin_params_valid(parsed.fragment):
+        return ""
+    return candidate
+
+
+def _signin_url_needs_code(url: str) -> bool:
+    """Whether the CLI prints a manual-flow URL that needs a pasted code."""
+    try:
+        parsed = urlsplit(str(url or ""))
+    except ValueError:
+        return False
+    redirect = ""
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        if str(key).strip().lower().replace("-", "_") == "redirect_uri":
+            redirect = str(value or "").strip()
+            break
+    if not redirect:
+        return True
+    try:
+        target = urlsplit(redirect)
+    except ValueError:
+        return True
+    return (target.hostname or "").lower() not in {"localhost", "127.0.0.1", "::1"}
+
+
+def _signin_safe_text(text: str, limit: int = 200) -> str:
+    """One bounded diagnostic line with all URLs and credentials removed."""
+    cleaned = _ANSI_RE.sub("", str(text))
+    cleaned = _SIGNIN_URL_RE.sub("[URL omitted]", cleaned)
+    cleaned = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+", "Bearer [redacted]", cleaned)
+    cleaned = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}", "[redacted]", cleaned)
+    cleaned = re.sub(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "[redacted]", cleaned)
+    cleaned = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1[redacted]@", cleaned)
+    cleaned = re.sub(
+        r"(?i)([?&#](?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|code|"
+        r"secret|password|passwd|api[_-]?key|session|cookie|authorization|credential)"
+        r"[^=\s&#]*=)[^&\s#'\"]*",
+        r"\1[redacted]",
+        cleaned,
+    )
+    try:
+        cleaned = _redact_shared_secrets(cleaned)
+    except Exception:
+        pass
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:limit]
+
+
+def _signin_cli_candidates(cli: str) -> list[Path]:
+    home = Path.home()
+    candidates = [
+        home / ".local" / "bin" / cli,
+        Path("/usr/local/bin") / cli,
+        Path("/opt/homebrew/bin") / cli,
+        Path("/usr/bin") / cli,
+        Path("/snap/bin") / cli,
+        home / ".npm-global" / "bin" / cli,
+        home / ".npm" / "bin" / cli,
+        Path("/usr/local/lib/node_modules/.bin") / cli,
+        home / ".bun" / "bin" / cli,
+        home / ".volta" / "bin" / cli,
+        home / ".local" / "share" / "pnpm" / cli,
+        home / ".asdf" / "shims" / cli,
+        home / ".local" / "share" / "fnm" / "aliases" / "default" / "bin" / cli,
+        home / ".fnm" / "aliases" / "default" / "bin" / cli,
+    ]
+    for base in (
+        home / ".nvm" / "versions" / "node",
+        home / ".config" / "nvm" / "versions" / "node",
+        home / ".local" / "share" / "nvm" / "versions" / "node",
+    ):
+        try:
+            candidates.extend(sorted(base.glob("*/bin/" + cli), reverse=True))
+        except OSError:
+            pass
+    for base in (
+        home / ".local" / "share" / "fnm" / "node-versions",
+        home / ".fnm" / "node-versions",
+    ):
+        try:
+            candidates.extend(sorted(base.glob("*/installation/bin/" + cli), reverse=True))
+        except OSError:
+            pass
+    return candidates
+
+
+def _resolve_signin_cli(cli: str, env: Mapping[str, str]) -> str | None:
+    search_path = env.get("PATH", "")
+    if search_path:
+        found = shutil.which(cli, path=search_path)
+        if found:
+            return found
+    for candidate in _signin_cli_candidates(cli):
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
+class CliSignInManager:
+    """Runs one official CLI sign-in per provider and surfaces its URL/code.
+
+    The settings page only displays the URL/device code and a copyable command;
+    it never embeds a browser.  No raw CLI output is exposed: parsed URL/code
+    and a bounded redacted message are the only fields in the API, so a CLI
+    printing credential material cannot leak it into JSON or logs.
+    """
+
+    PROVIDERS = {
+        "claude": ("claude", "CLAUDE_CONFIG_DIR", ["claude", "auth", "login"]),
+        "codex": ("codex", "CODEX_HOME", ["codex", "login"]),
+    }
+
+    def __init__(self, secrets_store: SecretStore):
+        self.secrets = secrets_store
+        self._lock = threading.RLock()
+        self._sessions: dict[str, dict] = {}
+        self._retired_sessions: dict[tuple[str, str], list[dict]] = {}
+        self._shutdown_errors: list[str] = []
+
+    def _public(self, session: dict) -> dict:
+        submitted = str(session.get("_submitted_code") or "")
+        code = str(session.get("code") or "")
+        if submitted and code.casefold() == submitted.casefold():
+            code = ""
+        public = {
+            key: session.get(key)
+            for key in (
+                "provider",
+                "accountId",
+                "accountTitle",
+                "home",
+                "command",
+                "url",
+                "state",
+                "returncode",
+            )
+        }
+        public["code"] = code
+        public["error"] = _redact_submitted_code(
+            _signin_safe_text(session.get("error") or ""), session
+        )
+        public["message"] = _redact_submitted_code(
+            _signin_safe_text(session.get("message") or ""), session
+        )
+        deadline = session.get("_deadline")
+        if session.get("state") in {"starting", "running", "waiting"}:
+            public["expiresIn"] = (
+                max(0, math.ceil(deadline - time.monotonic()))
+                if isinstance(deadline, (int, float))
+                else SIGNIN_TIMEOUT_SECONDS
+            )
+        else:
+            public["expiresIn"] = 0
+        public["needsCode"] = bool(session.get("needsCode"))
+        public["codeSubmitted"] = bool(session.get("codeSubmitted"))
+        return public
+
+    def snapshot(self) -> dict[str, dict]:
+        with self._lock:
+            return {
+                provider: self._public(session)
+                for provider, session in self._sessions.items()
+            }
+
+    def state(self, provider: str) -> dict | None:
+        with self._lock:
+            session = self._sessions.get(provider)
+            return self._public(session) if session else None
+
+    def env_for(self, provider: str, home: str) -> dict[str, str]:
+        _cli, var, _argv = self.PROVIDERS[provider]
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in SIGNIN_ENV_REMOVE
+        }
+        env[var] = str(home)
+        return env
+
+    def _remember_retired_session_locked(self, provider: str, session: dict) -> None:
+        process = session.get("_process")
+        if process is None:
+            return
+        try:
+            if process.poll() is not None:
+                return
+        except Exception:
+            pass
+        account_id = str(session.get("accountId") or "")
+        if not account_id:
+            return
+        key = (provider, account_id)
+        retired = self._retired_sessions.setdefault(key, [])
+        if session not in retired:
+            retired.append(session)
+
+    def _forget_retired_session_locked(self, provider: str, session: dict) -> None:
+        account_id = str(session.get("accountId") or "")
+        key = (provider, account_id)
+        retired = self._retired_sessions.get(key)
+        if not retired:
+            return
+        self._retired_sessions[key] = [item for item in retired if item is not session]
+        if not self._retired_sessions[key]:
+            self._retired_sessions.pop(key, None)
+
+    def _cancel_session_locked(self, session: dict) -> None:
+        timer = session.get("_timer")
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        already_cancelled = bool(session.get("cancelled"))
+        known_code = str(session.get("code") or "")
+        session["cancelled"] = True
+        session["url"] = ""
+        session["code"] = ""
+        session["needsCode"] = False
+        session["message"] = _redact_submitted_code(
+            _redact_signin_codes(session.get("message") or "", known_code),
+            session,
+        )
+        if session.get("error"):
+            session["error"] = _redact_submitted_code(
+                _redact_signin_codes(session["error"], known_code), session
+            )
+        if session.get("state") not in {"done", "failed", "cancelled"}:
+            session["state"] = "cancelled"
+        process = session.get("_process")
+        if process is not None and not already_cancelled:
+            self._terminate_process(process)
+            self._close_process_stdin(process)
+
+    def _owns_session(self, provider: str, session: dict) -> bool:
+        with self._lock:
+            return (
+                self._sessions.get(provider) is session
+                and not session.get("cancelled")
+            )
+
+    def _start_error(self, provider: str, session: dict, message: str) -> dict:
+        with self._lock:
+            if self._sessions.get(provider) is session and not session.get("cancelled"):
+                session["state"] = "failed"
+                session["error"] = _signin_safe_text(message)
+                session["url"] = ""
+                session["code"] = ""
+                session["needsCode"] = False
+            return self._public(session)
+
+    def start(
+        self,
+        provider: str,
+        *,
+        account_id: str | None = None,
+        title: str = "",
+    ) -> dict:
+        if provider not in self.PROVIDERS:
+            raise ValueError("provider must be claude or codex")
+        if not isinstance(account_id, str) or not account_id.strip():
+            raise ValueError("account id is required for CLI sign-in")
+
+        # Install this operation's unique pending session before directory
+        # preparation. Replacing and cancelling the previous session happens
+        # atomically, so a slow earlier start cannot later take ownership.
+        cli, var, argv = self.PROVIDERS[provider]
+        session = {
+            "provider": provider,
+            "accountId": account_id.strip(),
+            "accountTitle": title,
+            "home": "",
+            "command": "",
+            "url": "",
+            "code": "",
+            "state": "starting",
+            "error": "",
+            "message": "",
+            "returncode": None,
+            "needsCode": False,
+            "codeSubmitted": False,
+            "cancelled": False,
+            "_deadline": None,
+        }
+        with self._lock:
+            previous = self._sessions.get(provider)
+            if previous is not None:
+                self._cancel_session_locked(previous)
+                self._remember_retired_session_locked(provider, previous)
+            self._sessions[provider] = session
+
+        try:
+            account = self.secrets.prepare_account(
+                provider, title=title, account_id=account_id.strip()
+            )
+        except Exception as error:
+            return self._start_error(provider, session, str(error))
+        home = str(account["home"])
+        with self._lock:
+            session["home"] = home
+            session["accountId"] = str(account.get("id") or account_id.strip())
+            session["accountTitle"] = str(account.get("title") or title)
+            if (
+                self._sessions.get(provider) is not session
+                or session.get("cancelled")
+            ):
+                return self._public(session)
+
+        homes = (
+            self.secrets._claude_homes_dir()
+            if provider == "claude"
+            else self.secrets._codex_homes_dir()
+        )
+        home_path = Path(home)
+        try:
+            validate_owned_home(homes, home_path)
+            credential_name = ".credentials.json" if provider == "claude" else "auth.json"
+            credential_path = home_path / credential_name
+            if credential_path.is_symlink():
+                raise ValueError("sign-in credential path is a symbolic link")
+            ambient_root = (
+                claude_ambient_dir() if provider == "claude" else codex_ambient_dir()
+            )
+            ambient_credential = ambient_root / credential_name
+            try:
+                if (
+                    credential_path.exists()
+                    and ambient_credential.exists()
+                    and credential_path.samefile(ambient_credential)
+                ):
+                    raise ValueError("sign-in credential path is the user's own sign-in")
+            except OSError:
+                pass
+        except Exception as error:
+            return self._start_error(provider, session, str(error))
+        if not self._owns_session(provider, session):
+            return self._public(session)
+
+        try:
+            env = self.env_for(provider, home)
+            binary = _resolve_signin_cli(cli, env)
+        except Exception as error:
+            return self._start_error(provider, session, str(error))
+        if not self._owns_session(provider, session):
+            return self._public(session)
+        if binary is None:
+            return self._start_error(
+                provider,
+                session,
+                f"{cli} CLI was not found on PATH or in ~/.local/bin, "
+                "/usr/local/bin, npm/nvm global bin",
+            )
+        launch_argv = [binary, *argv[1:]]
+        session["command"] = f"{var}={shlex.quote(home)} {shlex.join(launch_argv)}"
+
+        # Serialize the final ownership check, Popen, and process attachment
+        # with cancellation/replacement. A cancel that arrives during Popen
+        # waits for attachment and then terminates this process.
+        with self._lock:
+            if self._sessions.get(provider) is not session or session.get("cancelled"):
+                return self._public(session)
+            try:
+                process = subprocess.Popen(
+                    launch_argv,
+                    env=env,
+                    cwd=home,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+            except FileNotFoundError:
+                session["state"] = "failed"
+                session["error"] = f"{cli} CLI was not found at {binary}"
+                return self._public(session)
+            except Exception:
+                session["state"] = "failed"
+                session["error"] = f"could not start {cli} sign-in at {binary}"
+                return self._public(session)
+            session["_process"] = process
+            session["state"] = "running"
+            session["_deadline"] = time.monotonic() + SIGNIN_TIMEOUT_SECONDS
+            timer = threading.Timer(
+                SIGNIN_TIMEOUT_SECONDS,
+                self._timeout_session,
+                args=(provider, session),
+            )
+            timer.daemon = True
+            session["_timer"] = timer
+            reader = threading.Thread(
+                target=self._read_process,
+                args=(provider, session, process),
+                daemon=True,
+            )
+            session["_thread"] = reader
+        try:
+            timer.start()
+            reader.start()
+        except Exception:
+            with self._lock:
+                timer.cancel()
+                if (
+                    self._sessions.get(provider) is session
+                    and not session.get("cancelled")
+                ):
+                    session["state"] = "failed"
+                    session["error"] = f"could not monitor {cli} sign-in at {binary}"
+                self._terminate_process(process)
+                self._close_process_stdin(process)
+                return self._public(session)
+
+        wait_seconds = min(0.5, max(0.0, SIGNIN_TIMEOUT_SECONDS * 0.5))
+        wait_until = time.monotonic() + wait_seconds
+        while time.monotonic() < wait_until:
+            with self._lock:
+                if (
+                    self._sessions.get(provider) is not session
+                    or session.get("url")
+                    or session.get("code")
+                    or session.get("state") in {"done", "failed", "cancelled"}
+                ):
+                    break
+            time.sleep(0.02)
+        return self._public(session)
+
+    def _parse_line(self, provider: str, session: dict, line: str) -> None:
+        text = _ANSI_RE.sub("", line).strip()
+        if not text:
+            return
+        with self._lock:
+            submitted = str(session.get("_submitted_code") or "")
+            parse_text = text
+            if submitted:
+                parse_text = re.sub(
+                    re.escape(submitted), " ", parse_text, flags=re.IGNORECASE
+                )
+            session["message"] = _redact_submitted_code(
+                _signin_safe_text(parse_text), session
+            )
+            for raw_url in _SIGNIN_URL_RE.findall(parse_text):
+                url = _clean_signin_url(provider, raw_url)
+                if url:
+                    session["url"] = url
+                    session["needsCode"] = _signin_url_needs_code(url)
+                    break
+            code_text = _SIGNIN_URL_RE.sub(" ", parse_text)
+            match = _SIGNIN_CODE_RE.search(code_text)
+            if match:
+                code = match.group(1).replace(" ", "-").upper()
+                if code:
+                    session["code"] = code
+            bare = _SIGNIN_BARE_CODE_RE.match(code_text.strip())
+            if bare:
+                value = bare.group(1).upper()
+                if any(ch.isdigit() for ch in value) or "-" in value:
+                    session["code"] = value
+            if session.get("state") not in {"done", "failed", "cancelled"}:
+                session["state"] = "waiting" if (session.get("url") or session.get("code")) else "running"
+
+    def _read_process(self, provider: str, session: dict, process) -> None:
+        stream = getattr(process, "stdout", None)
+        last_line = ""
+        try:
+            if stream is not None:
+                for line in iter(stream.readline, ""):
+                    if isinstance(line, bytes):
+                        line = line.decode("utf-8", "replace")
+                    last_line = line
+                    self._parse_line(provider, session, line)
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            try:
+                returncode = process.wait(timeout=5)
+            except Exception:
+                returncode = getattr(process, "returncode", 1)
+        except Exception:
+            returncode = getattr(process, "returncode", 1)
+        with self._lock:
+            timer = session.get("_timer")
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+            self._close_process_stdin(process)
+            known_code = str(session.get("code") or "")
+            session["returncode"] = returncode
+            session["url"] = ""
+            session["code"] = ""
+            session["message"] = _redact_submitted_code(
+                _redact_signin_codes(session.get("message") or "", known_code),
+                session,
+            )
+            if session.get("error"):
+                session["error"] = _redact_submitted_code(
+                    _redact_signin_codes(session["error"], known_code),
+                    session,
+                )
+            if session.get("_timed_out"):
+                session["state"] = "failed"
+            elif session.get("cancelled"):
+                session["state"] = "cancelled"
+            elif returncode == 0:
+                session["state"] = "done"
+            else:
+                session["state"] = "failed"
+                reason = _signin_safe_text(
+                    _redact_submitted_code(last_line, session), limit=200
+                )
+                reason = _redact_submitted_code(
+                    _redact_signin_codes(reason, known_code), session
+                )
+                session["error"] = (
+                    f"{self.PROVIDERS[provider][0]} sign-in exited with status "
+                    f"{returncode}" + (f": {reason}" if reason else "")
+                )
+            try:
+                still_running = process.poll() is None
+            except Exception:
+                still_running = True
+            if still_running:
+                reaper = threading.Thread(
+                    target=self._wait_for_retired_process,
+                    args=(provider, session, process),
+                    daemon=True,
+                )
+                reaper.start()
+            else:
+                self._forget_retired_session_locked(provider, session)
+
+    def _wait_for_retired_process(self, provider: str, session: dict, process) -> None:
+        try:
+            process.wait()
+        except Exception:
+            return
+        with self._lock:
+            self._forget_retired_session_locked(provider, session)
+
+    @staticmethod
+    def _terminate_process(process: object) -> None:
+        try:
+            poll = getattr(process, "poll", None)
+            if poll is None or poll() is None:
+                process.terminate()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _close_process_stdin(process: object) -> None:
+        stdin = getattr(process, "stdin", None)
+        if stdin is not None:
+            try:
+                stdin.close()
+            except Exception:
+                pass
+
+    def submit_code(self, provider: str, code: str) -> dict:
+        if provider not in self.PROVIDERS:
+            raise ValueError("provider must be claude or codex")
+        if not isinstance(code, str):
+            raise ValueError("code must be a string")
+        cleaned = code.strip()
+        if not cleaned or len(cleaned) > 1024 or any(
+            ord(character) < 32 or ord(character) == 127 for character in cleaned
+        ):
+            raise ValueError("Enter the code from the browser on one line")
+        with self._lock:
+            session = self._sessions.get(provider)
+            if not session or session.get("state") not in {
+                "starting", "running", "waiting"
+            }:
+                raise ValueError("There is no active CLI sign-in")
+            if not session.get("needsCode"):
+                raise ValueError("This CLI sign-in does not accept a code")
+            process = session.get("_process")
+            stdin = getattr(process, "stdin", None) if process is not None else None
+            if stdin is None:
+                raise ValueError("The CLI is not ready for a code yet")
+            try:
+                stdin.write(cleaned + "\n")
+                stdin.flush()
+            except Exception:
+                raise ValueError(
+                    "The CLI is no longer waiting for a code; start sign-in again"
+                ) from None
+            session["_submitted_code"] = cleaned
+            session["code"] = ""
+            session["needsCode"] = False
+            session["codeSubmitted"] = True
+            return self._public(session)
+
+    def _timeout_session(self, provider: str, session: dict) -> None:
+        with self._lock:
+            if self._sessions.get(provider) is not session:
+                return
+            if session.get("state") not in {"starting", "running", "waiting"}:
+                return
+            timer = session.get("_timer")
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+            known_code = str(session.get("code") or "")
+            session["cancelled"] = True
+            session["_timed_out"] = True
+            session["url"] = ""
+            session["code"] = ""
+            session["message"] = _redact_submitted_code(
+                _redact_signin_codes(session.get("message") or "", known_code),
+                session,
+            )
+            session["state"] = "failed"
+            session["error"] = (
+                f"{self.PROVIDERS[provider][0]} CLI sign-in timed out"
+            )
+            process = session.get("_process")
+            if process is not None:
+                self._terminate_process(process)
+                self._close_process_stdin(process)
+
+    def cancel(self, provider: str) -> dict | None:
+        with self._lock:
+            session = self._sessions.get(provider)
+            if not session:
+                return None
+            self._cancel_session_locked(session)
+            return self._public(session)
+
+    def cancel_all(self) -> None:
+        with self._lock:
+            current = [
+                (provider, str(session.get("accountId") or ""))
+                for provider, session in self._sessions.items()
+            ]
+            retired = list(self._retired_sessions)
+        failures = []
+        for provider, account_id in current + retired:
+            try:
+                if account_id:
+                    self.cancel_account_and_wait(provider, account_id)
+                else:
+                    self.cancel(provider)
+            except ValueError as error:
+                failures.append(str(error))
+            except Exception:
+                failures.append("could not stop a CLI sign-in process")
+        self._shutdown_errors.extend(failures)
+
+    def cancel_account_and_wait(self, provider: str, account_id: str) -> None:
+        """Stop all CLI sessions for an account before its directory is deleted."""
+        key = (provider, account_id)
+        with self._lock:
+            sessions = list(self._retired_sessions.get(key, []))
+            current = self._sessions.get(provider)
+            if current is not None and str(current.get("accountId") or "") == account_id:
+                sessions.append(current)
+            unique_sessions = []
+            seen: set[int] = set()
+            for session in sessions:
+                if id(session) not in seen:
+                    seen.add(id(session))
+                    unique_sessions.append(session)
+                    self._cancel_session_locked(session)
+            processes = [session.get("_process") for session in unique_sessions]
+            readers = [session.get("_thread") for session in unique_sessions]
+
+        for process in processes:
+            if process is None:
+                continue
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    raise ValueError(
+                        "the CLI sign-in process did not stop; account removal was cancelled"
+                    ) from None
+            except Exception:
+                self._terminate_process(process)
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    raise ValueError(
+                        "the CLI sign-in process did not stop; account removal was cancelled"
+                    ) from None
+            if process.poll() is None:
+                raise ValueError(
+                    "the CLI sign-in process is still running; account removal was cancelled"
+                )
+        for reader in readers:
+            if reader is not None and reader is not threading.current_thread():
+                reader.join(timeout=2)
+        with self._lock:
+            self._retired_sessions.pop(key, None)
+
+    def cancel_if_removed(self, provider: str, accounts: list[dict]) -> None:
+        """Cancel active and replaced sign-ins for accounts removed from the list."""
+        passed = {
+            str(account.get("workspaceId") or "")
+            for account in accounts
+            if isinstance(account, dict) and account.get("workspaceId")
+        }
+        live = set(passed)
+        try:
+            if provider == "claude":
+                raw = load_saved_claude_accounts(self.secrets._claude_path())
+            elif provider == "codex":
+                raw = load_codex_saved_accounts(self.secrets._codex_path())
+            else:
+                raw = []
+        except Exception:
+            raw = []
+        for account in raw:
+            if not isinstance(account, dict):
+                continue
+            account_id = str(account.get("id") or "")
+            card_id = str(account.get("card_id") or "")
+            if account_id in passed or card_id in passed:
+                live.add(account_id)
+                live.add(card_id)
+        with self._lock:
+            tracked = set(self._retired_sessions)
+            session = self._sessions.get(provider)
+            if session is not None:
+                tracked.add((provider, str(session.get("accountId") or "")))
+        for tracked_provider, account_id in tracked:
+            if tracked_provider == provider and account_id and account_id not in live:
+                self.cancel_account_and_wait(provider, account_id)
+
+
 class App:
     # [gnome] keys whose file value was rejected at startup (see
     # _apply_cli_config).  Immutable and reassigned, so the class default is safe.
@@ -1303,6 +2314,7 @@ class App:
         config_dir = Path(args.config_dir).expanduser() if args.config_dir else Path.home() / ".config" / "agent-quota"
         self.cli_config_path = config_dir / CLI_CONFIG_NAME
         self.secrets = SecretStore(self.providers, config_dir)
+        self.signins = CliSignInManager(self.secrets)
         self.last_activity = time.monotonic()
         self.stop_event = threading.Event()
         self.httpd: ThreadingHTTPServer | None = None
@@ -1602,6 +2614,8 @@ class App:
             "codexAccountsError": codex_accounts_error,
             "geminiAccounts": gemini_accounts,
             "geminiAccountsError": gemini_accounts_error,
+            "cliSignIns": self.signins.snapshot() if hasattr(self, "signins") else {},
+            "signIns": self.signins.snapshot() if hasattr(self, "signins") else {},
             "zenWorkspaces": zen_workspaces,
             "zenWorkspacesError": zen_workspaces_error,
             "geminiLabels": self.secrets.gemini_labels(),
@@ -1738,6 +2752,10 @@ class App:
 
     def stop(self) -> None:
         """Stop serving; shared by /api/stop, SIGTERM/SIGINT and the idle timeout."""
+        try:
+            self.signins.cancel_all()
+        except Exception:
+            pass
         self.stop_event.set()
         if self.httpd is not None:
             threading.Thread(target=self._shutdown, daemon=True).start()
@@ -1911,6 +2929,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(HTTPStatus.OK, self.app.state())
             return
+        if route == "/api/cli-signin":
+            if not self._authorized(parsed):
+                self._error(HTTPStatus.FORBIDDEN, "invalid settings token")
+                return
+            signins = self.app.signins.snapshot()
+            self._json(HTTPStatus.OK, {"signIns": signins})
+            return
         if route in {"/layout-model.js", "/meter-layout.js", "/provider-header.js", "/reset-display.js", "/workspace-selection.js"}:
             self._static(self.app.web_dir.parent / route.removeprefix("/"), self.app.web_dir.parent)
             return
@@ -1956,6 +2981,63 @@ class Handler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.BAD_REQUEST, "JSON body must be an object")
             return
         try:
+            if route == "/api/cli-signin":
+                provider = payload.get("provider")
+                if provider not in {"claude", "codex"}:
+                    raise ValueError("provider must be claude or codex")
+                action = payload.get("action") or "start"
+                if action == "cancel":
+                    state = self.app.signins.cancel(provider)
+                elif action == "status":
+                    state = self.app.signins.state(provider)
+                elif action in {"code", "input", "submit-code"}:
+                    code = payload.get("code", payload.get("input"))
+                    if not isinstance(code, str):
+                        raise ValueError("code must be a string")
+                    state = self.app.signins.submit_code(provider, code)
+                elif action == "start":
+                    account_ref = payload.get("account")
+                    if isinstance(account_ref, dict):
+                        account_ref = account_ref.get("id") or account_ref.get("workspaceId")
+                    account_id = (
+                        payload.get("id")
+                        or payload.get("accountId")
+                        or payload.get("workspaceId")
+                        or account_ref
+                    )
+                    if account_id is not None and not isinstance(account_id, str):
+                        raise ValueError("account id must be a string")
+                    title = payload.get("title", "")
+                    if not isinstance(title, str):
+                        raise ValueError("title must be a string")
+                    state = self.app.signins.start(
+                        provider, account_id=account_id or None, title=title
+                    )
+                else:
+                    raise ValueError("action must be start, code, cancel or status")
+                try:
+                    if provider == "claude":
+                        accounts = self.app.secrets.claude_accounts()
+                    else:
+                        accounts = self.app.secrets.codex_accounts()
+                except Exception:
+                    accounts = []
+                body = {
+                    "signIn": state,
+                    "signIns": self.app.signins.snapshot(),
+                    "accounts": accounts,
+                }
+                if provider == "claude":
+                    body["claudeAccounts"] = accounts
+                else:
+                    body["codexAccounts"] = accounts
+                if isinstance(state, dict):
+                    body.update({
+                        key: value for key, value in state.items()
+                        if key not in body
+                    })
+                self._json(HTTPStatus.OK, body)
+                return
             if route == "/api/settings":
                 key = payload.get("key")
                 if not isinstance(key, str):
@@ -1987,15 +3069,37 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"accounts": accounts})
                 return
             if route == "/api/claude-accounts":
-                accounts = self.app.secrets.set_claude_accounts(
-                    payload.get("accounts"), payload.get("expected")
+                before_remove = (
+                    lambda account: self.app.signins.cancel_account_and_wait(
+                        "claude", str(account.get("id") or "")
+                    )
+                    if hasattr(self.app, "signins")
+                    else None
                 )
+                accounts = self.app.secrets.set_claude_accounts(
+                    payload.get("accounts"),
+                    payload.get("expected"),
+                    before_remove=before_remove,
+                )
+                if hasattr(self.app, "signins"):
+                    self.app.signins.cancel_if_removed("claude", accounts)
                 self._json(HTTPStatus.OK, {"accounts": accounts})
                 return
             if route == "/api/codex-accounts":
-                accounts = self.app.secrets.set_codex_accounts(
-                    payload.get("accounts"), payload.get("expected")
+                before_remove = (
+                    lambda account: self.app.signins.cancel_account_and_wait(
+                        "codex", str(account.get("id") or "")
+                    )
+                    if hasattr(self.app, "signins")
+                    else None
                 )
+                accounts = self.app.secrets.set_codex_accounts(
+                    payload.get("accounts"),
+                    payload.get("expected"),
+                    before_remove=before_remove,
+                )
+                if hasattr(self.app, "signins"):
+                    self.app.signins.cancel_if_removed("codex", accounts)
                 self._json(HTTPStatus.OK, {"accounts": accounts})
                 return
             if route == "/api/gemini-accounts":

@@ -501,9 +501,9 @@ function poolAccounts(data = state.data) {
  * Saved accounts of `providerId` as `{id, label}`: `id` is the raw
  * `workspace_id` the backend reports for the account (the server's
  * `workspaceId`), `label` its title.  Empty when the provider has no saved
- * account (OpenCode Go then uses the single auth.json key, Claude the
- * signed-in browser, Codex the browser sign-in).  Those providers keep the
- * bare card id.
+ * account (OpenCode Go then uses the single auth.json key; Claude and Codex
+ * use their CLI config directories and ambient sign-in).  Those providers
+ * keep the bare card id.
  */
 export function accountOptions(providerId, data = state.data) {
     const fields = ACCOUNT_STATE_FIELDS[providerId];
@@ -730,7 +730,7 @@ export function cardInfo(id, data = state.data) {
 /**
  * Settings that make `cardIds` exactly the cards in the popup: the provider
  * selection (a provider is on while any of its cards is) and, for Codex, the
- * `codex-workspaces` selection the Providers page toggles.  The workspace
+ * remembered `codex-workspaces` selection. The workspace
  * selection is only touched while a workspace card remains: dropping the last
  * Codex card turns the provider off and leaves the selection as it was, and
  * adding a workspace card back to a disabled Codex selects just that card.
@@ -1641,25 +1641,9 @@ export function saveSetting(key, value) {
 }
 
 /**
- * Toggle one Codex workspace on the Providers page.  The new selection is
- * derived from the current `codex-workspaces` at call time, never from a value
- * captured at render time: saveSetting applies its value locally right away,
- * so a second toggle made before the first request finishes builds on the
- * first one instead of undoing it.  Returns null when the toggle would leave
- * no workspace visible (nothing is saved); otherwise the saveSetting promise,
- * which callers should catch.
- */
-export function toggleWorkspace(workspaceId, active) {
-    const available = workspaceOptions(state.data).map(option => option.id);
-    const configured = state.settings['codex-workspaces'] ?? [];
-    const next = selectionAfterWorkspaceToggle(available, configured, workspaceId, active);
-    return next === null ? null : saveSetting('codex-workspaces', next);
-}
-
-/**
  * Show or hide one saved account card of `providerId` (`hidden-accounts`) on
- * the Providers page.  Like toggleWorkspace, the new list is derived from the
- * current setting at call time.  Returns null when the toggle would hide the
+ * the Providers page. The new list is derived from the current setting at
+ * call time.  Returns null when the toggle would hide the
  * last shown account (nothing is saved); otherwise the saveSetting promise,
  * which callers should catch.
  */
@@ -1937,7 +1921,7 @@ export async function saveGoAccounts(accounts, expected = null) {
     return saveAccounts('go', api.goAccounts, accounts, expected);
 }
 
-/** Replace the saved Claude session-key account list (see saveAccounts). */
+/** Replace the saved Claude CLI config directory list (see saveAccounts). */
 export async function saveClaudeAccounts(accounts, expected = null) {
     return saveAccounts('claude', api.claudeAccounts, accounts, expected);
 }
@@ -1947,7 +1931,7 @@ export async function saveZenWorkspaces(workspaces, expected = null) {
     return saveAccounts('zen', api.zenWorkspaces, workspaces, expected);
 }
 
-/** Replace the saved Codex account list in codex.conf (see saveAccounts). */
+/** Replace the saved Codex CLI config directory list (see saveAccounts). */
 export async function saveCodexAccounts(accounts, expected = null) {
     return saveAccounts('codex', api.codexAccounts, accounts, expected);
 }
@@ -1955,6 +1939,107 @@ export async function saveCodexAccounts(accounts, expected = null) {
 /** Replace the saved Gemini refresh tokens and titles in gemini.conf. */
 export async function saveGeminiAccounts(accounts, expected = null) {
     return saveAccounts('gemini', api.geminiAccounts, accounts, expected);
+}
+
+function applyCliSignInAccounts(provider, response) {
+    const accounts = response?.accounts
+        ?? (provider === 'claude' ? response?.claudeAccounts : response?.codexAccounts);
+    if (!Array.isArray(accounts))
+        return;
+    const field = provider === 'claude' ? 'claudeAccounts' : 'codexAccounts';
+    state.data[field] = accounts;
+    try {
+        state.layout = buildLayout();
+    } catch (_error) {
+        // A partial test state may not carry layout settings yet.
+    }
+}
+
+function cliSignInSignature(signIn) {
+    if (!signIn || typeof signIn !== 'object')
+        return JSON.stringify(signIn ?? null);
+    const copy = {...signIn};
+    delete copy.expiresIn;
+    // CLI output diagnostics do not affect the visible sign-in controls. In
+    // particular, later prompt lines must not replace an input the user is
+    // still filling in.
+    delete copy.message;
+    return JSON.stringify(copy);
+}
+
+/** Start or cancel one official CLI sign-in and remember its state. */
+export async function startCliSignIn(provider, options = {}) {
+    setSaving(1);
+    let succeeded = false;
+    try {
+        const response = await enqueue(async () => {
+            const result = await api.cliSignIn(provider, {action: 'start', ...options});
+            applyCliSignInAccounts(provider, result);
+            state.data.cliSignIns = {...(state.data.cliSignIns ?? {}), ...(result.signIns ?? {})};
+            return result;
+        });
+        succeeded = true;
+        emit('cli-signin', {provider, state: response.signIn, changed: true});
+        return response.signIn;
+    } catch (error) {
+        showToast(error.message, true);
+        throw error;
+    } finally {
+        setSaving(-1, succeeded);
+    }
+}
+
+export async function cancelCliSignIn(provider) {
+    const result = await api.cliSignIn(provider, {action: 'cancel'});
+    applyCliSignInAccounts(provider, result);
+    state.data.cliSignIns = {...(state.data.cliSignIns ?? {}), ...(result.signIns ?? {})};
+    emit('cli-signin', {provider, state: result.signIn, changed: true});
+    return result.signIn;
+}
+
+export async function submitCliSignInCode(provider, code) {
+    const result = await api.cliSignIn(provider, {action: 'code', code});
+    applyCliSignInAccounts(provider, result);
+    state.data.cliSignIns = {...(state.data.cliSignIns ?? {}), ...(result.signIns ?? {})};
+    emit('cli-signin', {provider, state: result.signIn, changed: true});
+    return result.signIn;
+}
+
+export async function refreshCliSignIn(provider) {
+    const result = await api.cliSignIn(provider, {action: 'status'});
+    applyCliSignInAccounts(provider, result);
+
+    // A status response contains the current sessions for both providers.
+    // Compare the live client snapshot immediately before merging so a poll
+    // for Codex can report a Claude transition that it observed first.
+    const before = {...(state.data.cliSignIns ?? {})};
+    const after = {...before, ...(result.signIns ?? {})};
+    if (result.signIn?.provider && !result.signIns?.[result.signIn.provider])
+        after[result.signIn.provider] = result.signIn;
+    state.data.cliSignIns = after;
+
+    const providers = new Set([...Object.keys(before), ...Object.keys(after)]);
+    let polledProviderChanged = false;
+    for (const changedProvider of providers) {
+        const next = after[changedProvider] ?? null;
+        if (cliSignInSignature(before[changedProvider]) === cliSignInSignature(next))
+            continue;
+        if (changedProvider === provider)
+            polledProviderChanged = true;
+        emit('cli-signin', {
+            provider: changedProvider,
+            state: next,
+            changed: true,
+        });
+    }
+    if (!polledProviderChanged) {
+        emit('cli-signin-countdown', {
+            provider,
+            state: after[provider] ?? result.signIn ?? null,
+            changed: false,
+        });
+    }
+    return result.signIn;
 }
 
 /** Save the Gemini plan and user labels (agy does not report them). */

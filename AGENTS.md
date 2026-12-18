@@ -8,8 +8,8 @@ Python backend.
 - `agent_quota.py` fetches providers in parallel, normalizes their metrics, and
   renders CLI/JSON output.
 - `providers/` contains isolated adapters for each service's authentication and
-  quota endpoint; shared caching, cookie loading, and time parsing live in
-  `common.py`.
+  quota endpoint. Shared caching and time parsing live in `common.py`, and
+  per-account Claude/Codex CLI config directories live in `cli_accounts.py`, `claude_accounts.py` and `codex_accounts.py`.
 - `gnome-shell-extension/` presents the CLI data in GNOME and bundles the
   backend during installation.
 
